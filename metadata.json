@@ -1,0 +1,6 @@
+{
+  "name": "TheaLearn — Coarena Adaptive Study Studio",
+  "description": "Platform pembelajaran adaptif berbasis Coarena AI dengan rotasi 6 API key otomatis, kalibrasi soal Likert 1–6 dan 10 indikator kebervariasian, ekstraksi PDF/YouTube/Gambar, Tutor AI, Flashcards, dan Mode Ujian.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

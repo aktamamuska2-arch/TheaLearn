@@ -1,0 +1,117 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", monospace;
+
+  --color-canvas: #0D061F;
+  --color-sidebar: #080315;
+  --color-surface: #1B1238;
+  --color-surface-hover: #24194A;
+  --color-border-subtle: #2E2252;
+  --color-lavender: #C4A5E8;
+  --color-lavender-deep: #A78BFA;
+  --color-emerald-glow: #4ADE80;
+  --color-coral-warn: #F87171;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #0D061F;
+    color: #F8FAFC;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Custom subtle dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #080315;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2E2252;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #463578;
+}
+
+/* 3D Flashcard flip helpers */
+.perspective-1000 {
+  perspective: 1000px;
+}
+
+.transform-style-3d {
+  transform-style: preserve-3d;
+}
+
+.backface-hidden {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.rotate-y-180 {
+  transform: rotateY(180deg);
+}
+
+/* Green glow effect matching reference correct answer card */
+.correct-card-glow {
+  box-shadow: 0 0 24px rgba(74, 222, 128, 0.36), inset 0 0 14px rgba(74, 222, 128, 0.14);
+}
+
+/* Subtle celestial aurora & fine constellation texture */
+.celestial-aura {
+  background-image:
+    radial-gradient(ellipse 65% 45% at 55% 0%, rgba(167, 139, 250, 0.13), transparent 70%),
+    radial-gradient(ellipse 45% 40% at 85% 85%, rgba(196, 165, 232, 0.08), transparent 70%),
+    radial-gradient(rgba(196, 165, 232, 0.08) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 34px 34px;
+}
+
+@keyframes barShimmer {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.progress-shimmer {
+  animation: barShimmer 2.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@keyframes starBloom {
+  0% {
+    transform: scale(0.75);
+    filter: drop-shadow(0 0 0px rgba(196, 165, 232, 0));
+  }
+  50% {
+    transform: scale(1.25);
+    filter: drop-shadow(0 0 12px rgba(250, 204, 21, 0.85));
+  }
+  100% {
+    transform: scale(1);
+    filter: drop-shadow(0 0 6px rgba(196, 165, 232, 0.5));
+  }
+}
+
+.star-unlocked-bloom {
+  animation: starBloom 0.55s cubic-bezier(0.16, 1, 0.3, 1);
+}
