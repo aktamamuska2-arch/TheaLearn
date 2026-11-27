@@ -7,6 +7,7 @@ import {
   MistakeRecord,
   QuestionItem,
   ScientificGraphSpec,
+  StudyGuideChecklistItem,
   StudyGuideData,
   StudyLanguage,
   StudySet,
@@ -15,6 +16,8 @@ import {
   WeakSpotAnalysis,
 } from '../types';
 import { getLikertMeta, VARIABILITY_INDICATORS } from '../constants/variability';
+import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
+import { computeMaterialFingerprint } from '../utils/storage';
 
 export interface ChatMessagePayload {
   role: 'system' | 'user' | 'assistant';
@@ -79,16 +82,25 @@ export async function fetchCoarenaModels(
   }
 
   const res = await fetch('/api/coarena/models', { headers });
-  const data = await res.json();
+  const parsed = await parseJsonResponseSafe<{
+    data?: CoarenaModel[];
+    error?: { message?: string };
+  } | CoarenaModel[]>(res);
 
-  if (!res.ok) {
-    throw new Error(data?.error?.message || `Gagal memuat daftar model (${res.status})`);
+  if (parsed.isHtml) {
+    throw new Error(formatHtmlBackendError('/api/coarena/models', parsed.status));
   }
 
-  const list: CoarenaModel[] = Array.isArray(data?.data)
-    ? data.data
-    : Array.isArray(data)
+  if (!parsed.ok || !parsed.data) {
+    const errObj = !Array.isArray(parsed.data) ? parsed.data?.error : undefined;
+    throw new Error(errObj?.message || `Gagal memuat daftar model (${res.status})`);
+  }
+
+  const data = parsed.data;
+  const list: CoarenaModel[] = Array.isArray(data)
     ? data
+    : Array.isArray(data?.data)
+    ? data.data
     : [];
 
   return list
@@ -160,9 +172,20 @@ export async function callCoarenaWithFailover({
         }),
       });
 
-      const data = await response.json();
+      const parsed = await parseJsonResponseSafe<{
+        choices?: Array<{ message?: { content?: string } }>;
+        coarenaRequestId?: string;
+        id?: string;
+        error?: { message?: string };
+      }>(response);
 
-      if (response.ok) {
+      if (parsed.isHtml) {
+        throw new Error(formatHtmlBackendError('/api/coarena/chat', parsed.status));
+      }
+
+      const data = parsed.data;
+
+      if (parsed.ok && data) {
         const content = data?.choices?.[0]?.message?.content;
         if (typeof content !== 'string' || !content.trim()) {
           throw new Error('Model mengembalikan respons kosong.');
@@ -220,6 +243,10 @@ export async function callCoarenaWithFailover({
       const msg = err instanceof Error ? err.message : 'Network error';
       lastErrorMessage = msg;
 
+      if (msg.includes('mengembalikan halaman HTML bukan JSON')) {
+        throw err instanceof Error ? err : new Error(msg);
+      }
+
       // Rotate on network/proxy failures too if more keys remain
       if (i < ordered.length - 1) {
         workingSlots = workingSlots.map((s) =>
@@ -274,9 +301,12 @@ export async function sendCoarenaFeedback(params: {
     }),
   });
 
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    return { ok: false, error: data?.error?.message || `HTTP ${res.status}` };
+  const parsed = await parseJsonResponseSafe<{ error?: { message?: string } }>(res);
+  if (parsed.isHtml) {
+    return { ok: false, error: formatHtmlBackendError('/api/coarena/feedback', parsed.status) };
+  }
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.data?.error?.message || `HTTP ${res.status}` };
   }
 
   return { ok: true };
@@ -323,6 +353,115 @@ function buildMaterialContext(studySet: StudySet): string {
   return parts.join('\n\n');
 }
 
+export function selectNextUncoveredChecklistItems(
+  studySet: StudySet,
+  count: number
+): StudyGuideChecklistItem[] {
+  const checklist = studySet.studyGuide?.checklist || [];
+  if (checklist.length === 0) return [];
+  const statuses = studySet.barChecklistStatuses || {};
+
+  const pending = checklist.filter((item) => !statuses[item.id] || statuses[item.id] === 'pending');
+  const needsReview = checklist.filter((item) => statuses[item.id] === 'needs_review');
+  const inProgress = checklist.filter((item) => statuses[item.id] === 'in_progress');
+  const mastered = checklist.filter((item) => statuses[item.id] === 'mastered');
+
+  const ordered = [...pending, ...needsReview, ...inProgress, ...mastered];
+  return ordered.slice(0, Math.max(1, count));
+}
+
+function splitMaterialIntoSearchableChunks(studySet: StudySet, chunkSize = 1400): Array<{ label: string; text: string }> {
+  const chunks: Array<{ label: string; text: string }> = [];
+  for (const m of studySet.materials) {
+    const content = (m.content || '').trim();
+    if (!content) continue;
+    // Prefer splitting along === HALAMAN X === markers if present, otherwise paragraph windows
+    const pageBlocks = content.split(/(?====\s*HALAMAN\s+\d+)/i);
+    for (const block of pageBlocks) {
+      if (block.length <= chunkSize) {
+        chunks.push({ label: m.title, text: block.trim() });
+      } else {
+        for (let offset = 0; offset < block.length; offset += chunkSize - 150) {
+          chunks.push({
+            label: m.title,
+            text: block.slice(offset, offset + chunkSize).trim(),
+          });
+        }
+      }
+    }
+  }
+  return chunks;
+}
+
+function retrieveMaterialContextForChecklist(
+  studySet: StudySet,
+  targetItems: StudyGuideChecklistItem[]
+): string {
+  const headerParts: string[] = [];
+  if (studySet.title.trim()) headerParts.push(`Judul Study Set: ${studySet.title}`);
+  if (studySet.promptTopic.trim()) headerParts.push(`Fokus Topik/Prompt: ${studySet.promptTopic}`);
+
+  if (targetItems.length === 0 || studySet.materials.length === 0) {
+    return buildMaterialContext(studySet);
+  }
+
+  const allChunks = splitMaterialIntoSearchableChunks(studySet, 1500);
+  if (allChunks.length === 0) {
+    return buildMaterialContext(studySet);
+  }
+
+  const terms = new Set<string>();
+  for (const item of targetItems) {
+    for (const raw of [
+      item.sectionTitle,
+      item.topic,
+      ...item.keyConcepts,
+      ...item.sourceKeywords,
+    ]) {
+      for (const word of raw.toLowerCase().split(/[\s,;:/()[\]-]+/)) {
+        if (word.length >= 3) terms.add(word);
+      }
+    }
+  }
+
+  const scored = allChunks.map((chunk, idx) => {
+    const lower = chunk.text.toLowerCase();
+    let score = 0;
+    for (const t of terms) {
+      if (lower.includes(t)) score += 1;
+    }
+    return { idx, chunk, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+
+  const selectedTexts: string[] = [];
+  let charBudget = 0;
+  for (const entry of scored) {
+    if (charBudget >= 19000) break;
+    const formatted = `[Sumber: ${entry.chunk.label}]\n${entry.chunk.text}`;
+    selectedTexts.push(formatted);
+    charBudget += formatted.length;
+  }
+
+  const sectionRefs = Array.from(new Set(targetItems.map((t) => t.sectionIndex)))
+    .map((secIdx) => {
+      const sec = studySet.studyGuide?.sections?.[secIdx];
+      if (!sec) return '';
+      return `[Acuan Study Guide Bagian ${secIdx + 1}: ${sec.title}]\n${sec.summary}\nPoin: ${sec.keyPoints.join(' | ')}`;
+    })
+    .filter(Boolean)
+    .join('\n\n');
+
+  return [
+    ...headerParts,
+    sectionRefs ? `ACUAN STUDY GUIDE TERKAIT:\n${sectionRefs}` : '',
+    `CUPLIKAN MATERI RELEVAN (DARI SELURUH SUMBER):\n${selectedTexts.join('\n\n---\n\n')}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
 function buildLanguageInstruction(lang: StudyLanguage): string {
   if (lang === 'id') {
     return 'Gunakan Bahasa Indonesia akademis yang jelas dan natural untuk seluruh soal, opsi, istilah glosarium, dan pembahasan.';
@@ -338,6 +477,7 @@ export async function generateAdaptiveQuestions(params: {
   count: number;
   likertLevel: LikertLevel;
   activeIndicators: VariabilityIndicatorId[];
+  targetChecklistItems?: StudyGuideChecklistItem[];
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
@@ -346,7 +486,17 @@ export async function generateAdaptiveQuestions(params: {
   onRotationNotice?: (msg: string) => void;
 }): Promise<{ questions: QuestionItem[]; usedSlotIndex: number; requestId: string }> {
   const { studySet, count, likertLevel, activeIndicators } = params;
-  const context = buildMaterialContext(studySet);
+
+  const targetItems =
+    params.targetChecklistItems && params.targetChecklistItems.length > 0
+      ? params.targetChecklistItems
+      : selectNextUncoveredChecklistItems(studySet, count);
+
+  const context =
+    targetItems.length > 0
+      ? retrieveMaterialContextForChecklist(studySet, targetItems)
+      : buildMaterialContext(studySet);
+
   if (!context.trim()) {
     throw new Error('Tambahkan materi atau isi topik belajar terlebih dahulu sebelum membuat soal.');
   }
@@ -362,6 +512,19 @@ export async function generateAdaptiveQuestions(params: {
     .map((q, i) => `${i + 1}. ${q.question.slice(0, 110)}`)
     .join('\n');
 
+  const checklistMandate =
+    targetItems.length > 0
+      ? `\nMANDATORY SYLLABUS CHECKLIST COVERAGE (${targetItems.length} UNCOVERED ITEMS FROM STUDY GUIDE ARCHITECT):
+You MUST distribute the ${count} questions so EVERY target checklist item below is tested without skipping any substance:
+${targetItems
+  .map(
+    (item) =>
+      `- [${item.id}] (${item.sectionTitle}) ${item.topic} — Konsep kunci: ${item.keyConcepts.join(', ')}`
+  )
+  .join('\n')}
+Include "coveredChecklistIds": ["chk-..."] on EACH question referencing the checklist item ID(s) it tests.`
+      : '';
+
   const systemPrompt = `You are an expert adaptive assessment designer.
 ${buildLanguageInstruction(studySet.language)}
 
@@ -371,6 +534,7 @@ Target Level Description: ${likertMeta.shortDescEn}
 MANDATORY VARIABILITY INDICATORS (${selectedIndObjs.length}/10 ACTIVE):
 Because higher difficulty requires rich structural and cognitive variety, you MUST actively weave the following variability indicators across the generated questions and ensure no two questions share the same framing:
 ${indicatorBlock || '- Ensure clear conceptual variation across questions.'}
+${checklistMandate}
 
 OUTPUT FORMAT:
 Return ONLY valid JSON (no markdown commentary) with this exact structure.
@@ -390,6 +554,7 @@ CRITICAL FOR ACCURACY: Always fill "reasoningScratchpad" FIRST before writing "o
         { "term": "exact keyword appearing in question or explanation", "definition": "clear 1-2 sentence definition" }
       ],
       "appliedIndicators": ["bloom_depth", "scenario_framing"],
+      "coveredChecklistIds": ["chk-1"],
       "visualGraph": null
     }
   ]
@@ -447,6 +612,7 @@ ${
       explanationBullets?: string[];
       glossaryTerms?: Array<{ term: string; definition: string }>;
       appliedIndicators?: VariabilityIndicatorId[];
+      coveredChecklistIds?: string[];
       visualGraph?: ScientificGraphSpec | null;
     }>;
   }>(result.content);
@@ -456,6 +622,9 @@ ${
   }
 
   const validIds = new Set(VARIABILITY_INDICATORS.map((v) => v.id));
+  const checklistById = new Map<string, StudyGuideChecklistItem>(
+    (studySet.studyGuide?.checklist || []).map((item) => [item.id, item])
+  );
 
   let normalized: QuestionItem[] = parsed.questions.map((raw, idx) => {
     const opts = Array.isArray(raw.options) ? raw.options.slice(0, 4).map(String) : [];
@@ -468,6 +637,22 @@ ${
     const applied = Array.isArray(raw.appliedIndicators)
       ? raw.appliedIndicators.filter((id) => validIds.has(id))
       : [];
+
+    const rawChecklistIds = Array.isArray(raw.coveredChecklistIds)
+      ? raw.coveredChecklistIds.filter((cid) => typeof cid === 'string' && checklistById.has(cid))
+      : [];
+    const fallbackItem = targetItems.length > 0 ? targetItems[idx % targetItems.length] : undefined;
+    const resolvedChecklistIds =
+      rawChecklistIds.length > 0
+        ? rawChecklistIds
+        : fallbackItem
+        ? [fallbackItem.id]
+        : undefined;
+    const resolvedChecklistLabels = resolvedChecklistIds
+      ? resolvedChecklistIds
+          .map((cid) => checklistById.get(cid)?.topic)
+          .filter((lbl): lbl is string => Boolean(lbl))
+      : undefined;
 
     const validGraph =
       raw.visualGraph &&
@@ -498,6 +683,8 @@ ${
       modelId: result.modelId,
       userAnswerIndex: null,
       userRating: null,
+      coveredChecklistIds: resolvedChecklistIds,
+      coveredChecklistLabels: resolvedChecklistLabels,
     };
   });
 
@@ -677,7 +864,49 @@ Explanation: ${originalQuestion.explanationBullets.join(' ')}`;
     userRating: null,
     isRemedial: true,
     remedialOfId: originalQuestion.id,
+    coveredChecklistIds: originalQuestion.coveredChecklistIds,
+    coveredChecklistLabels: originalQuestion.coveredChecklistLabels,
   };
+}
+
+function pickArchitectSlotIndex(slots: ApiKeySlot[], primarySlotIndex: number): number {
+  const healthy = slots.filter(
+    (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid' && s.status !== 'exhausted'
+  );
+  const separate = healthy.find((s) => s.slotIndex !== primarySlotIndex);
+  return separate?.slotIndex ?? primarySlotIndex;
+}
+
+function segmentAllMaterialsForArchitect(studySet: StudySet, maxCharsPerSegment = 13500): string[] {
+  const header = [
+    studySet.title.trim() ? `Judul Study Set: ${studySet.title}` : '',
+    studySet.promptTopic.trim() ? `Fokus Topik: ${studySet.promptTopic}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  if (studySet.materials.length === 0) {
+    return header ? [header] : [];
+  }
+
+  const allText = studySet.materials
+    .map((m, idx) => `[Materi ${idx + 1}: ${m.title} (${m.sourceType})]\n${m.content}`)
+    .join('\n\n---\n\n');
+
+  if (allText.length <= maxCharsPerSegment) {
+    return [`${header}\n\n${allText}`.trim()];
+  }
+
+  const segments: string[] = [];
+  let cursor = 0;
+  while (cursor < allText.length && segments.length < 6) {
+    const slice = allText.slice(cursor, cursor + maxCharsPerSegment);
+    segments.push(
+      `${header}\n[Segmen Materi ${segments.length + 1}]\n${slice}`.trim()
+    );
+    cursor += maxCharsPerSegment - 300;
+  }
+  return segments;
 }
 
 export async function generateStudyGuide(params: {
@@ -688,70 +917,254 @@ export async function generateStudyGuide(params: {
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
+  onProgress?: (message: string) => void;
 }): Promise<StudyGuideData> {
-  const context = buildMaterialContext(params.studySet);
-  if (!context.trim()) {
+  const segments = segmentAllMaterialsForArchitect(params.studySet);
+  if (segments.length === 0) {
     throw new Error('Tambahkan materi atau topik terlebih dahulu untuk membuat Study Guide.');
   }
 
-  const result = await callCoarenaWithFailover({
-    slots: params.slots,
-    activeSlotIndex: params.activeSlotIndex,
-    model: params.model,
-    temperature: 0.5,
-    maxTokens: 3000,
-    messages: [
-      {
-        role: 'system',
-        content: `You are an academic curriculum writer. ${buildLanguageInstruction(
-          params.studySet.language
-        )}
+  const architectSlotIdx = pickArchitectSlotIndex(params.slots, params.activeSlotIndex);
+  const fingerprint = computeMaterialFingerprint(params.studySet);
+  const keepPrimarySlot = () => {
+    // Separate Study-Guide Architect agent does not overwrite user's active Question-Generator slot
+  };
+
+  if (segments.length === 1) {
+    params.onProgress?.(
+      `Agen Arsitek (Slot ${architectSlotIdx}) menyusun Study Guide & Checklist acuan materi...`
+    );
+    const result = await callCoarenaWithFailover({
+      slots: params.slots,
+      activeSlotIndex: architectSlotIdx,
+      model: params.model,
+      temperature: 0.35,
+      maxTokens: 3600,
+      messages: [
+        {
+          role: 'system',
+          content: `You are an independent Study Guide Architect Agent whose job is to ensure 100% of the study material is mapped into an authoritative curriculum syllabus & checklist so zero concepts are skipped when quiz questions are generated.
+${buildLanguageInstruction(params.studySet.language)}
 Return ONLY valid JSON:
 {
-  "overview": "2-3 sentence executive summary of the topic",
+  "overview": "2-3 sentence executive summary of the entire material",
   "sections": [
     {
       "title": "Section title",
-      "summary": "Clear explanatory paragraph",
+      "summary": "Clear explanatory paragraph preserving formulas, rules, and key nuances",
       "keyPoints": ["Bullet 1", "Bullet 2", "Bullet 3"],
-      "glossary": [{ "term": "Keyword", "definition": "Concise definition" }]
+      "glossary": [{ "term": "Keyword", "definition": "Concise definition" }],
+      "checklistTopics": [
+        {
+          "topic": "Specific concept / competency to verify in Smart Study",
+          "keyConcepts": ["sub-concept 1", "sub-concept 2"],
+          "sourceKeywords": ["keyword1", "keyword2", "keyword3"],
+          "sourceSnippet": "1-sentence anchor from the material"
+        }
+      ]
     }
   ]
-}`,
-      },
-      {
-        role: 'user',
-        content: `Create a structured, comprehensive Study Guide (3 to 5 sections) based on:\n\n${context}`,
-      },
-    ],
-    onSlotsChange: params.onSlotsChange,
-    onActiveSlotChange: params.onActiveSlotChange,
-    onRotationNotice: params.onRotationNotice,
-  });
+}
+Rules:
+- Cover ALL parts of the material from beginning to end (create 4 to 7 sections).
+- Create 2 to 4 granular checklistTopics per section (around 8–20 total checklist items) so Smart Study can verify every concept across the material.`,
+        },
+        {
+          role: 'user',
+          content: `Build a complete, zero-omission Study Guide + Syllabus Checklist from:\n\n${segments[0]}`,
+        },
+      ],
+      onSlotsChange: params.onSlotsChange,
+      onActiveSlotChange: keepPrimarySlot,
+      onRotationNotice: params.onRotationNotice,
+    });
 
-  const parsed = extractJsonPayload<{
-    overview: string;
-    sections: Array<{
-      title: string;
-      summary: string;
-      keyPoints: string[];
-      glossary?: Array<{ term: string; definition: string }>;
-    }>;
-  }>(result.content);
+    const parsed = extractJsonPayload<{
+      overview: string;
+      sections: Array<{
+        title: string;
+        summary: string;
+        keyPoints: string[];
+        glossary?: Array<{ term: string; definition: string }>;
+        checklistTopics?: Array<{
+          topic: string;
+          keyConcepts?: string[];
+          sourceKeywords?: string[];
+          sourceSnippet?: string;
+        }>;
+      }>;
+    }>(result.content);
 
-  return {
-    overview: parsed.overview || '',
-    sections: Array.isArray(parsed.sections)
+    const sections = Array.isArray(parsed.sections)
       ? parsed.sections.map((s) => ({
           title: String(s.title || ''),
           summary: String(s.summary || ''),
           keyPoints: Array.isArray(s.keyPoints) ? s.keyPoints.map(String) : [],
           glossary: Array.isArray(s.glossary) ? s.glossary : [],
         }))
-      : [],
+      : [];
+
+    const checklist: StudyGuideChecklistItem[] = [];
+    (parsed.sections || []).forEach((s, secIdx) => {
+      const topics = Array.isArray(s.checklistTopics) && s.checklistTopics.length > 0
+        ? s.checklistTopics
+        : (s.keyPoints || []).slice(0, 3).map((kp) => ({
+            topic: kp.slice(0, 110),
+            keyConcepts: [s.title],
+            sourceKeywords: kp.split(/\s+/).filter((w) => w.length > 4).slice(0, 4),
+            sourceSnippet: kp,
+          }));
+      topics.forEach((t) => {
+        if (!t?.topic) return;
+        checklist.push({
+          id: `chk-${checklist.length + 1}`,
+          sectionIndex: secIdx,
+          sectionTitle: String(s.title || `Bagian ${secIdx + 1}`),
+          topic: String(t.topic).trim(),
+          keyConcepts: Array.isArray(t.keyConcepts) ? t.keyConcepts.map(String) : [],
+          sourceKeywords: Array.isArray(t.sourceKeywords) ? t.sourceKeywords.map(String) : [],
+          sourceSnippet: t.sourceSnippet ? String(t.sourceSnippet) : undefined,
+        });
+      });
+    });
+
+    return {
+      overview: parsed.overview || '',
+      sections,
+      checklist,
+      materialFingerprint: fingerprint,
+      architectSlot: result.usedSlotIndex,
+      architectModelId: result.modelId,
+      generatedAt: Date.now(),
+      modelId: result.modelId,
+      coarenaRequestId: result.requestId,
+    };
+  }
+
+  // Multi-segment full-coverage Architect workflow for long PDFs/materials
+  const allSections: StudyGuideData['sections'] = [];
+  const checklist: StudyGuideChecklistItem[] = [];
+  const segmentSummaries: string[] = [];
+  let lastUsedSlot = architectSlotIdx;
+  let lastModelId = params.model;
+  let lastRequestId = '';
+
+  for (let i = 0; i < segments.length; i++) {
+    params.onProgress?.(
+      `Agen Arsitek (Slot ${architectSlotIdx}) memetakan Segmen ${i + 1}/${segments.length} agar tidak ada materi terlewat...`
+    );
+
+    const segRes = await callCoarenaWithFailover({
+      slots: params.slots,
+      activeSlotIndex: architectSlotIdx,
+      model: params.model,
+      temperature: 0.3,
+      maxTokens: 2800,
+      messages: [
+        {
+          role: 'system',
+          content: `You are the Study Guide Architect Agent analyzing Segment ${i + 1} of ${segments.length} from a long study corpus.
+${buildLanguageInstruction(params.studySet.language)}
+Extract EVERY substantive topic from THIS segment so nothing is omitted.
+Return ONLY valid JSON:
+{
+  "segmentSummary": "1-2 sentence summary of this segment",
+  "sections": [
+    {
+      "title": "Section title",
+      "summary": "Clear thorough summary preserving key formulas/rules",
+      "keyPoints": ["Bullet 1", "Bullet 2"],
+      "glossary": [{ "term": "Keyword", "definition": "Definition" }],
+      "checklistTopics": [
+        {
+          "topic": "Specific concept from this segment",
+          "keyConcepts": ["sub-concept"],
+          "sourceKeywords": ["kw1", "kw2"],
+          "sourceSnippet": "1-sentence anchor"
+        }
+      ]
+    }
+  ]
+}`,
+        },
+        {
+          role: 'user',
+          content: segments[i],
+        },
+      ],
+      onSlotsChange: params.onSlotsChange,
+      onActiveSlotChange: keepPrimarySlot,
+      onRotationNotice: params.onRotationNotice,
+    });
+
+    lastUsedSlot = segRes.usedSlotIndex;
+    lastModelId = segRes.modelId;
+    lastRequestId = segRes.requestId;
+
+    const segParsed = extractJsonPayload<{
+      segmentSummary?: string;
+      sections?: Array<{
+        title: string;
+        summary: string;
+        keyPoints?: string[];
+        glossary?: Array<{ term: string; definition: string }>;
+        checklistTopics?: Array<{
+          topic: string;
+          keyConcepts?: string[];
+          sourceKeywords?: string[];
+          sourceSnippet?: string;
+        }>;
+      }>;
+    }>(segRes.content);
+
+    if (segParsed.segmentSummary) {
+      segmentSummaries.push(segParsed.segmentSummary);
+    }
+
+    for (const s of segParsed.sections || []) {
+      const secIdx = allSections.length;
+      allSections.push({
+        title: String(s.title || `Bagian ${secIdx + 1}`),
+        summary: String(s.summary || ''),
+        keyPoints: Array.isArray(s.keyPoints) ? s.keyPoints.map(String) : [],
+        glossary: Array.isArray(s.glossary) ? s.glossary : [],
+      });
+
+      const topics = Array.isArray(s.checklistTopics) && s.checklistTopics.length > 0
+        ? s.checklistTopics
+        : (s.keyPoints || []).slice(0, 2).map((kp) => ({
+            topic: kp.slice(0, 110),
+            keyConcepts: [s.title || ''],
+            sourceKeywords: kp.split(/\s+/).filter((w) => w.length > 4).slice(0, 4),
+            sourceSnippet: kp,
+          }));
+      for (const t of topics) {
+        if (!t?.topic) continue;
+        checklist.push({
+          id: `chk-${checklist.length + 1}`,
+          sectionIndex: secIdx,
+          sectionTitle: String(s.title || `Bagian ${secIdx + 1}`),
+          topic: String(t.topic).trim(),
+          keyConcepts: Array.isArray(t.keyConcepts) ? t.keyConcepts.map(String) : [],
+          sourceKeywords: Array.isArray(t.sourceKeywords) ? t.sourceKeywords.map(String) : [],
+          sourceSnippet: t.sourceSnippet ? String(t.sourceSnippet) : undefined,
+        });
+      }
+    }
+  }
+
+  return {
+    overview:
+      segmentSummaries.join(' ') ||
+      `Ringkasan kurikulum lengkap mencakup ${allSections.length} bagian dan ${checklist.length} topik acuan materi.`,
+    sections: allSections,
+    checklist,
+    materialFingerprint: fingerprint,
+    architectSlot: lastUsedSlot,
+    architectModelId: lastModelId,
     generatedAt: Date.now(),
-    modelId: result.modelId,
-    coarenaRequestId: result.requestId,
+    modelId: lastModelId,
+    coarenaRequestId: lastRequestId,
   };
 }
 
@@ -1293,3 +1706,155 @@ export async function extractImageTextWithVision(params: {
 
   return result.content;
 }
+
+export async function analyzePdfPageWithVision(params: {
+  imageDataUrl: string;
+  filename: string;
+  pageNumber: number;
+  totalPages: number;
+  selectableTextHint?: string;
+  detectedSignals: string[];
+  language: StudyLanguage;
+  slots: ApiKeySlot[];
+  activeSlotIndex: number;
+  model: string;
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+}): Promise<{
+  transcribedText: string;
+  scribbleTranscript: string;
+  aiSummaryNote: string;
+}> {
+  const hintSnippet = params.selectableTextHint?.trim()
+    ? params.selectableTextHint.trim().slice(0, 1800)
+    : '(Tidak ada lapisan teks terdeteksi atau sangat minim)';
+
+  const result = await callCoarenaWithFailover({
+    slots: params.slots,
+    activeSlotIndex: params.activeSlotIndex,
+    model: params.model,
+    temperature: 0.2,
+    maxTokens: 2200,
+    messages: [
+      {
+        role: 'system',
+        content: `You are an expert Academic Document Vision Reader & Note Organizer analyzing Page ${params.pageNumber} of ${params.totalPages} from "${params.filename}".
+${buildLanguageInstruction(params.language)}
+Your mission is TWO-FOLD:
+1. Read EVERYTHING visible on the page — printed text, equations, tables, diagram labels, margin highlights, AND messy handwritten scribbles/annotations/arrows.
+2. Produce a clean, well-structured AI study note for this page ("aiSummaryNote") that reorganizes messy scribbles without losing ANY important detail, formula, condition, or edge case.
+
+Return ONLY valid JSON:
+{
+  "transcribedText": "Complete readable transcript of printed text + structured formulas/tables on this page",
+  "scribbleTranscript": "Specific transcription of handwritten notes, arrows, margin annotations, underlines, or diagram callouts (empty string if none exist)",
+  "aiSummaryNote": "Clean bulleted/structured AI study note synthesizing every crucial substance on this page so a student understands it immediately even if the original handwriting was messy"
+}`,
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: `Signals detected on Page ${params.pageNumber}: ${params.detectedSignals.join(', ') || 'Scanned/visual page'}.
+PDF text-layer hint:
+${hintSnippet}`,
+          },
+          {
+            type: 'image_url',
+            image_url: { url: params.imageDataUrl },
+          },
+        ],
+      },
+    ],
+    onSlotsChange: params.onSlotsChange,
+    onActiveSlotChange: params.onActiveSlotChange,
+    onRotationNotice: params.onRotationNotice,
+  });
+
+  try {
+    const parsed = extractJsonPayload<{
+      transcribedText?: string;
+      scribbleTranscript?: string;
+      aiSummaryNote?: string;
+    }>(result.content);
+    return {
+      transcribedText: String(parsed.transcribedText || params.selectableTextHint || '').trim(),
+      scribbleTranscript: String(parsed.scribbleTranscript || '').trim(),
+      aiSummaryNote: String(parsed.aiSummaryNote || parsed.transcribedText || '').trim(),
+    };
+  } catch {
+    const raw = result.content.trim();
+    return {
+      transcribedText: raw || params.selectableTextHint?.trim() || '',
+      scribbleTranscript: '',
+      aiSummaryNote: raw,
+    };
+  }
+}
+
+export async function summarizeDigitalPdfPagesBatch(params: {
+  filename: string;
+  pages: Array<{ pageNumber: number; text: string }>;
+  language: StudyLanguage;
+  slots: ApiKeySlot[];
+  activeSlotIndex: number;
+  model: string;
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+}): Promise<Record<number, string>> {
+  if (params.pages.length === 0) return {};
+
+  const inputBlocks = params.pages
+    .map((p) => `--- HALAMAN ${p.pageNumber} ---\n${p.text.slice(0, 3200)}`)
+    .join('\n\n');
+
+  const result = await callCoarenaWithFailover({
+    slots: params.slots,
+    activeSlotIndex: params.activeSlotIndex,
+    model: params.model,
+    temperature: 0.25,
+    maxTokens: 2200,
+    messages: [
+      {
+        role: 'system',
+        content: `You are an Academic Note Organizer creating concise, zero-omission per-page study notes for "${params.filename}".
+${buildLanguageInstruction(params.language)}
+For each page provided, write a clear, dense study note ("aiSummaryNote") that captures all definitions, formulas, examples, and key distinctions without losing important substance.
+Return ONLY valid JSON:
+{
+  "notes": [
+    { "pageNumber": 1, "aiSummaryNote": "Structured key concepts & formulas from page 1..." }
+  ]
+}`,
+      },
+      {
+        role: 'user',
+        content: inputBlocks,
+      },
+    ],
+    onSlotsChange: params.onSlotsChange,
+    onActiveSlotChange: params.onActiveSlotChange,
+    onRotationNotice: params.onRotationNotice,
+  });
+
+  const out: Record<number, string> = {};
+  try {
+    const parsed = extractJsonPayload<{
+      notes?: Array<{ pageNumber: number; aiSummaryNote: string }>;
+    }>(result.content);
+    if (Array.isArray(parsed.notes)) {
+      for (const item of parsed.notes) {
+        if (typeof item?.pageNumber === 'number' && item?.aiSummaryNote) {
+          out[item.pageNumber] = String(item.aiSummaryNote).trim();
+        }
+      }
+    }
+  } catch {
+    // Caller falls back cleanly to formatted raw text
+  }
+  return out;
+}
+

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ApiKeySlot,
+  ChecklistItemStatus,
   CoarenaModel,
   ExamSession,
   FeedbackLogEntry,
@@ -13,6 +14,7 @@ import {
   QuestionItem,
   ResearchProject,
   SlotModelOverrides,
+  StudyGuideChecklistItem,
   StudySet,
   UiLanguage,
   VariabilityIndicatorId,
@@ -23,6 +25,7 @@ import {
   calculateBarPercent,
 } from './utils/barProgress';
 import {
+  computeMaterialFingerprint,
   loadActiveSetId,
   loadActiveSlotIndex,
   loadApiKeySlots,
@@ -55,6 +58,7 @@ import {
   generateParaphrasedRemedialQuestion,
   generateStudyGuide,
   generateWeakSpotDrillQuestions,
+  selectNextUncoveredChecklistItems,
   sendCoarenaFeedback,
 } from './services/coarenaService';
 import { exportStudySetJson } from './utils/exportImport';
@@ -277,9 +281,76 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const markQuestionsOnChecklist = useCallback(
+    (
+      existing: Record<string, ChecklistItemStatus> | undefined,
+      newQuestions: QuestionItem[]
+    ): Record<string, ChecklistItemStatus> => {
+      const next: Record<string, ChecklistItemStatus> = { ...(existing || {}) };
+      for (const q of newQuestions) {
+        for (const cid of q.coveredChecklistIds || []) {
+          if (!next[cid] || next[cid] === 'pending') {
+            next[cid] = 'in_progress';
+          }
+        }
+      }
+      return next;
+    },
+    []
+  );
+
+  const ensureStudyGuideArchitect = useCallback(
+    async (targetSet: StudySet, notifyUser = false): Promise<StudySet> => {
+      const hasSource = targetSet.materials.length > 0 || targetSet.promptTopic.trim().length > 0;
+      if (!hasSource) return targetSet;
+
+      const fingerprint = computeMaterialFingerprint(targetSet);
+      const needsArchitect =
+        !targetSet.studyGuide?.checklist ||
+        targetSet.studyGuide.checklist.length === 0 ||
+        (targetSet.studyGuide.materialFingerprint &&
+          targetSet.studyGuide.materialFingerprint !== fingerprint);
+
+      if (!needsArchitect) return targetSet;
+
+      if (notifyUser) {
+        showToast(
+          isId
+            ? 'Agen Arsitek Study Guide menyusun checklist acuan materi terlebih dahulu agar tidak ada topik terlewat...'
+            : 'Study Guide Architect Agent is mapping your full material checklist first...',
+          'info'
+        );
+      }
+
+      const guide = await generateStudyGuide({
+        studySet: targetSet,
+        slots,
+        activeSlotIndex,
+        model: selectedModel,
+        onSlotsChange: setSlots,
+        onActiveSlotChange: setActiveSlotIndex,
+        onRotationNotice: (msg) => showToast(msg, 'info'),
+      });
+
+      const updated: StudySet = {
+        ...targetSet,
+        studyGuide: guide,
+        updatedAt: Date.now(),
+      };
+      updateSetById(targetSet.id, (prev) => ({
+        ...prev,
+        studyGuide: guide,
+        updatedAt: Date.now(),
+      }));
+      return updated;
+    },
+    [slots, activeSlotIndex, selectedModel, isId, showToast, updateSetById]
+  );
+
   // Silent Background Question Prefetcher so user never waits while answering in Smart Study
   useEffect(() => {
     if (activeTab !== 'smart_study' || !activeSet) return;
+    if (activeSet.materials.length === 0 && !activeSet.promptTopic.trim()) return;
     const hasHealthyKey = slots.some(
       (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid' && s.status !== 'exhausted'
     );
@@ -300,22 +371,28 @@ export default function App() {
 
       const batchSize = Math.min(4, Math.max(2, barRemainingNeeded - unansweredAhead));
 
-      generateAdaptiveQuestions({
-        studySet: activeSet,
-        count: batchSize,
-        likertLevel: activeSet.likertLevel,
-        activeIndicators: activeSet.enabledIndicators,
-        slots,
-        activeSlotIndex,
-        model: selectedModel,
-        onSlotsChange: setSlots,
-        onActiveSlotChange: setActiveSlotIndex,
-        onRotationNotice: (msg) => showToast(msg, 'info'),
-      })
+      ensureStudyGuideArchitect(activeSet, false)
+        .then((preparedSet) => {
+          const targetChecklistItems = selectNextUncoveredChecklistItems(preparedSet, batchSize);
+          return generateAdaptiveQuestions({
+            studySet: preparedSet,
+            count: batchSize,
+            likertLevel: preparedSet.likertLevel,
+            activeIndicators: preparedSet.enabledIndicators,
+            targetChecklistItems,
+            slots,
+            activeSlotIndex,
+            model: selectedModel,
+            onSlotsChange: setSlots,
+            onActiveSlotChange: setActiveSlotIndex,
+            onRotationNotice: (msg) => showToast(msg, 'info'),
+          });
+        })
         .then((res) => {
           updateSetById(activeSet.id, (prev) => ({
             ...prev,
             questions: [...prev.questions, ...res.questions],
+            barChecklistStatuses: markQuestionsOnChecklist(prev.barChecklistStatuses, res.questions),
             updatedAt: Date.now(),
           }));
         })
@@ -337,6 +414,8 @@ export default function App() {
     isGenerating,
     updateSetById,
     showToast,
+    ensureStudyGuideArchitect,
+    markQuestionsOnChecklist,
   ]);
 
   const handleUpdateSlot = (slotIndex: number, patch: Partial<ApiKeySlot>) => {
@@ -379,11 +458,57 @@ export default function App() {
     setIsGenerating(true);
     setGenerationTarget('questions');
     try {
+      const preparedSet = await ensureStudyGuideArchitect(activeSet, true);
+      const targetChecklistItems = selectNextUncoveredChecklistItems(preparedSet, count);
+
+      const res = await generateAdaptiveQuestions({
+        studySet: preparedSet,
+        count,
+        likertLevel: preparedSet.likertLevel,
+        activeIndicators: preparedSet.enabledIndicators,
+        targetChecklistItems,
+        slots,
+        activeSlotIndex,
+        model: selectedModel,
+        onSlotsChange: setSlots,
+        onActiveSlotChange: setActiveSlotIndex,
+        onRotationNotice: (msg) => showToast(msg, 'info'),
+      });
+
+      const prevCount = preparedSet.questions.length;
+      updateSetById(activeSet.id, (prev) => ({
+        ...prev,
+        questions: [...prev.questions, ...res.questions],
+        barChecklistStatuses: markQuestionsOnChecklist(prev.barChecklistStatuses, res.questions),
+        updatedAt: Date.now(),
+      }));
+      setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: prevCount }));
+      setActiveTab('smart_study');
+      showToast(
+        isId
+          ? `${res.questions.length} soal Likert ${preparedSet.likertLevel}/6 berhasil dibuat (Slot ${res.usedSlotIndex}).`
+          : `Generated ${res.questions.length} Likert ${preparedSet.likertLevel}/6 questions (Slot ${res.usedSlotIndex}).`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal membuat soal AI.', 'error');
+    } finally {
+      setIsGenerating(false);
+      setGenerationTarget(null);
+    }
+  };
+
+  const handleDrillChecklistItem = async (item: StudyGuideChecklistItem) => {
+    if (!activeSet) return;
+    setIsGenerating(true);
+    setGenerationTarget('questions');
+    try {
       const res = await generateAdaptiveQuestions({
         studySet: activeSet,
-        count,
+        count: 3,
         likertLevel: activeSet.likertLevel,
         activeIndicators: activeSet.enabledIndicators,
+        targetChecklistItems: [item],
         slots,
         activeSlotIndex,
         model: selectedModel,
@@ -393,19 +518,28 @@ export default function App() {
       });
 
       const prevCount = activeSet.questions.length;
-      updateActiveSet({
-        questions: [...activeSet.questions, ...res.questions],
-      });
+      updateSetById(activeSet.id, (prev) => ({
+        ...prev,
+        questions: [...prev.questions, ...res.questions],
+        barChecklistStatuses: {
+          ...(prev.barChecklistStatuses || {}),
+          [item.id]: 'in_progress',
+        },
+        updatedAt: Date.now(),
+      }));
       setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: prevCount }));
       setActiveTab('smart_study');
       showToast(
         isId
-          ? `${res.questions.length} soal Likert ${activeSet.likertLevel}/6 berhasil dibuat (Slot ${res.usedSlotIndex}).`
-          : `Generated ${res.questions.length} Likert ${activeSet.likertLevel}/6 questions (Slot ${res.usedSlotIndex}).`,
+          ? `${res.questions.length} soal terfokus untuk "${item.topic}" siap dilatih.`
+          : `${res.questions.length} targeted questions for "${item.topic}" ready.`,
         'success'
       );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Gagal membuat soal AI.', 'error');
+      showToast(
+        err instanceof Error ? err.message : 'Gagal membuat soal topik checklist.',
+        'error'
+      );
     } finally {
       setIsGenerating(false);
       setGenerationTarget(null);
@@ -545,8 +679,30 @@ export default function App() {
     let finalBarCompleted = nextCompleted;
     let finalRemedialAdded = nextRemedialAdded;
 
+    const nextBarStatuses: Record<string, ChecklistItemStatus> = {
+      ...(activeSet.barChecklistStatuses || {}),
+    };
+    for (const cid of targetQ.coveredChecklistIds || []) {
+      nextBarStatuses[cid] = isCorrect ? 'mastered' : 'needs_review';
+    }
+
+    let finalBarStatuses = nextBarStatuses;
+    let nextCompletedStarsList = activeSet.completedStarChecklists || [];
+
     // Bar reached 100% -> illuminate next star! (3 stars -> Level Up!)
     if (nextCompleted >= totalInBar) {
+      const earnedStarIndex = Math.min(3, (activeSet.masteryStars || 0) + 1);
+      nextCompletedStarsList = [
+        ...nextCompletedStarsList,
+        {
+          starIndex: earnedStarIndex,
+          level: activeSet.level,
+          statuses: nextBarStatuses,
+          completedAt: Date.now(),
+        },
+      ];
+      finalBarStatuses = {};
+
       if (nextStars < 2) {
         nextStars = nextStars + 1;
         setStarCelebration({ stars: nextStars, level: nextLevel, leveledUp: false });
@@ -585,6 +741,8 @@ export default function App() {
       barCompleted: finalBarCompleted,
       barBaseTarget: baseTarget,
       barRemedialAdded: finalRemedialAdded,
+      barChecklistStatuses: finalBarStatuses,
+      completedStarChecklists: nextCompletedStarsList,
       mistakes: nextMistakes,
       questions: activeSet.questions.map((q) =>
         q.id === questionId
@@ -605,6 +763,7 @@ export default function App() {
       barCompleted: 0,
       barRemedialAdded: 0,
       xpPercent: 0,
+      barChecklistStatuses: {},
       questions: activeSet.questions.map((q) => ({
         ...q,
         userAnswerIndex: null,
@@ -1038,6 +1197,27 @@ export default function App() {
     const newSetId = `set-res-${Date.now()}`;
     const starterQuestions = project.starterQuizDraft || [];
 
+    const researchChecklist: StudyGuideChecklistItem[] = [];
+    project.reportSections.forEach((sec, secIdx) => {
+      const points = sec.keyTakeaways.length > 0 ? sec.keyTakeaways : [sec.heading];
+      points.slice(0, 3).forEach((kp) => {
+        researchChecklist.push({
+          id: `chk-res-${researchChecklist.length + 1}`,
+          sectionIndex: secIdx,
+          sectionTitle: sec.heading,
+          topic: kp.slice(0, 110),
+          keyConcepts: [sec.heading],
+          sourceKeywords: kp.split(/\s+/).filter((w) => w.length > 4).slice(0, 4),
+          sourceSnippet: kp,
+        });
+      });
+    });
+
+    const draftSetForFingerprint = {
+      promptTopic: project.query,
+      materials,
+    } as StudySet;
+
     const newStudySet: StudySet = {
       id: newSetId,
       title: project.title,
@@ -1055,6 +1235,8 @@ export default function App() {
           glossary: [],
           visualGraph: sec.visualGraph,
         })),
+        checklist: researchChecklist,
+        materialFingerprint: computeMaterialFingerprint(draftSetForFingerprint),
         generatedAt: Date.now(),
       },
       mindMap:
@@ -1476,6 +1658,8 @@ export default function App() {
                   onAnswerQuestion={handleAnswerQuestion}
                   onRateQuestion={handleRateQuestion}
                   onGenerateMoreQuestions={handleGenerateQuestions}
+                  onGenerateStudyGuide={handleGenerateStudyGuide}
+                  onDrillChecklistItem={handleDrillChecklistItem}
                   onShuffleQuestions={handleShuffleQuestions}
                   onRestartSmartStudy={handleRestartSmartStudy}
                   onOpenDifficultySettings={() => setIsDifficultyModalOpen(true)}

@@ -65,7 +65,16 @@ export function loadStudySets(): StudySet[] {
     barBaseTarget: typeof s.barBaseTarget === 'number' && s.barBaseTarget > 0 ? s.barBaseTarget : 20,
     barCompleted: typeof s.barCompleted === 'number' ? s.barCompleted : 0,
     barRemedialAdded: typeof s.barRemedialAdded === 'number' ? s.barRemedialAdded : 0,
+    barChecklistStatuses: s.barChecklistStatuses && typeof s.barChecklistStatuses === 'object' ? s.barChecklistStatuses : {},
+    completedStarChecklists: Array.isArray(s.completedStarChecklists) ? s.completedStarChecklists : [],
   }));
+}
+
+export function computeMaterialFingerprint(studySet: Pick<StudySet, 'title' | 'promptTopic' | 'materials'>): string {
+  const matSig = studySet.materials
+    .map((m) => `${m.id}:${m.charCount}`)
+    .join('|');
+  return `${studySet.title.trim()}::${studySet.promptTopic.trim().slice(0, 200)}::${matSig}`;
 }
 
 export function saveStudySets(sets: StudySet[]): void {

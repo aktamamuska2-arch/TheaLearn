@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { ApiKeySlot, CoarenaModel, SlotModelOverrides, UiLanguage } from '../types';
+import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 import {
   CheckCircle2,
   Eye,
@@ -77,7 +78,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       const res = await fetch('/api/coarena/models', {
         headers: { 'x-coarena-key': slot.apiKey.trim() },
       });
-      if (res.ok) {
+      const parsed = await parseJsonResponseSafe<{ error?: { message?: string }; data?: unknown }>(res);
+
+      if (parsed.isHtml) {
+        setTestMessage(formatHtmlBackendError('/api/coarena/models', parsed.status));
+        return;
+      }
+
+      if (parsed.ok && parsed.data) {
         onUpdateSlot(slot.slotIndex, { status: 'active', lastError: undefined });
         onSetActiveSlot(slot.slotIndex);
         setTestMessage(
@@ -86,8 +94,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             : `Slot ${slot.slotIndex} verified and activated.`
         );
       } else {
-        const data = await res.json().catch(() => ({}));
-        const errText = data?.error?.message || `HTTP ${res.status}`;
+        const errText = parsed.data?.error?.message || `HTTP ${res.status}`;
         onUpdateSlot(slot.slotIndex, {
           status: res.status === 401 || res.status === 403 ? 'invalid' : 'exhausted',
           lastError: errText,

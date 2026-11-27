@@ -1289,6 +1289,24 @@ async function startServer() {
     });
   });
 
+  // Ensure /api/* errors (e.g., Multer file size or invalid JSON body) always return JSON, never Express HTML error pages
+  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const anyErr = err as { status?: number; statusCode?: number; code?: string; message?: string };
+    const status =
+      typeof anyErr?.status === 'number'
+        ? anyErr.status
+        : typeof anyErr?.statusCode === 'number'
+        ? anyErr.statusCode
+        : anyErr?.code === 'LIMIT_FILE_SIZE'
+        ? 413
+        : 500;
+    const message =
+      anyErr?.code === 'LIMIT_FILE_SIZE'
+        ? 'Ukuran berkas melebihi batas unggahan server (15 MB).'
+        : anyErr?.message || 'Internal API error';
+    res.status(status).json({ error: message, code: anyErr?.code });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

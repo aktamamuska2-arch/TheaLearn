@@ -13,6 +13,7 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
+  PenTool,
   Plus,
   Sparkles,
   Trash2,
@@ -43,6 +44,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   onGenerateFlashcards,
 }) => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [pageViewById, setPageViewById] = useState<Record<string, 'notes' | 'raw'>>({});
   const isId = uiLang === 'id';
 
   const getSourceIcon = (type: string) => {
@@ -187,6 +189,13 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
           <div className="space-y-3">
             {studySet.materials.map((mat) => {
               const expanded = expandedId === mat.id;
+              const pageNotes = mat.pageNotes || [];
+              const hasPages = pageNotes.length > 0;
+              const visionCount = pageNotes.filter(
+                (p) => p.extractionMode === 'vision' || p.extractionMode === 'hybrid'
+              ).length;
+              const activeMode = pageViewById[mat.id] ?? (hasPages ? 'notes' : 'raw');
+
               return (
                 <div
                   key={mat.id}
@@ -199,8 +208,16 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                       </div>
                       <div className="min-w-0">
                         <p className="text-sm font-medium text-white truncate">{mat.title}</p>
-                        <p className="text-xs text-slate-400 font-mono tabular-nums">
-                          {mat.sourceType} · {mat.charCount.toLocaleString()} chars
+                        <p className="text-xs text-slate-400 font-mono tabular-nums flex flex-wrap items-center gap-1.5">
+                          <span>
+                            {mat.sourceType} · {mat.charCount.toLocaleString()} chars
+                          </span>
+                          {hasPages && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#251A4B] text-[#D8C5F3] text-[10px]">
+                              {pageNotes.length} {isId ? 'hal' : 'pages'}
+                              {visionCount > 0 ? ` · ${visionCount} Vision` : ''}
+                            </span>
+                          )}
                         </p>
                       </div>
                     </div>
@@ -234,10 +251,75 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                   </div>
 
                   {expanded && (
-                    <div className="px-4 pb-4 pt-1 border-t border-[#2E2252]/70">
-                      <pre className="whitespace-pre-wrap font-sans text-xs text-slate-300 leading-relaxed max-h-60 overflow-y-auto">
-                        {mat.content}
-                      </pre>
+                    <div className="px-4 pb-4 pt-2 border-t border-[#2E2252]/70 space-y-3">
+                      {hasPages && (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPageViewById((prev) => ({ ...prev, [mat.id]: 'notes' }))
+                            }
+                            className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
+                              activeMode === 'notes'
+                                ? 'bg-[#C4A5E8] text-[#0D061F] font-semibold'
+                                : 'bg-[#221647] text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            {isId
+                              ? `Catatan AI per Halaman (${pageNotes.length})`
+                              : `AI Page Notes (${pageNotes.length})`}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPageViewById((prev) => ({ ...prev, [mat.id]: 'raw' }))
+                            }
+                            className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
+                              activeMode === 'raw'
+                                ? 'bg-[#C4A5E8] text-[#0D061F] font-semibold'
+                                : 'bg-[#221647] text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            {isId ? 'Teks Lengkap' : 'Full Raw Text'}
+                          </button>
+                        </div>
+                      )}
+
+                      {hasPages && activeMode === 'notes' ? (
+                        <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+                          {pageNotes.map((pn) => (
+                            <div
+                              key={pn.pageNumber}
+                              className="rounded-lg bg-[#120A2A] border border-[#2C2054] p-3 space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                                <span className="text-white font-semibold">
+                                  {isId ? `Halaman ${pn.pageNumber}` : `Page ${pn.pageNumber}`}
+                                </span>
+                                <span className="text-[#C4A5E8]">
+                                  {pn.extractionMode.toUpperCase()}
+                                </span>
+                              </div>
+                              <p className="text-xs text-slate-100 whitespace-pre-wrap leading-relaxed">
+                                {pn.aiSummaryNote}
+                              </p>
+                              {pn.scribbleTranscript && (
+                                <div className="rounded bg-[#211536] border border-amber-400/30 px-2.5 py-1.5 text-[11px] text-amber-100">
+                                  <span className="font-mono text-amber-300 inline-flex items-center gap-1 mr-1.5">
+                                    <PenTool className="w-3 h-3" />
+                                    {isId ? 'Coretan:' : 'Scribbles:'}
+                                  </span>
+                                  {pn.scribbleTranscript}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <pre className="whitespace-pre-wrap font-sans text-xs text-slate-300 leading-relaxed max-h-60 overflow-y-auto">
+                          {mat.content}
+                        </pre>
+                      )}
                     </div>
                   )}
                 </div>

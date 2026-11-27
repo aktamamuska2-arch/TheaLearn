@@ -2,20 +2,28 @@ import React, { useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ApiKeySlot,
+  ChecklistItemStatus,
   QuestionItem,
+  StudyGuideChecklistItem,
   StudySet,
   TutorMessage,
   UiLanguage,
 } from '../types';
 import { VARIABILITY_INDICATORS } from '../constants/variability';
+import { computeMaterialFingerprint } from '../utils/storage';
 import { GlossaryText } from './GlossaryText';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
 import { askLearnMoreTutor } from '../services/coarenaService';
 import {
+  BookOpenCheck,
   Check,
+  ChevronDown,
+  ChevronUp,
+  ClipboardList,
   Crown,
   History,
   Loader2,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -50,6 +58,8 @@ interface SmartStudyViewProps {
   onAnswerQuestion: (questionId: string, optionIndex: number) => void;
   onRateQuestion: (questionId: string, rating: 'up' | 'down') => Promise<void>;
   onGenerateMoreQuestions: (count?: number) => Promise<void>;
+  onGenerateStudyGuide: () => Promise<void>;
+  onDrillChecklistItem: (item: StudyGuideChecklistItem) => Promise<void>;
   onShuffleQuestions: () => void;
   onRestartSmartStudy: () => void;
   onOpenDifficultySettings: () => void;
@@ -75,6 +85,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   onAnswerQuestion,
   onRateQuestion,
   onGenerateMoreQuestions,
+  onGenerateStudyGuide,
+  onDrillChecklistItem,
   onShuffleQuestions,
   onRestartSmartStudy,
   onOpenDifficultySettings,
@@ -89,6 +101,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   const [ratingBusyId, setRatingBusyId] = useState<string | null>(null);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [shuffleSpinCount, setShuffleSpinCount] = useState(0);
+  const [showChecklistPanel, setShowChecklistPanel] = useState(false);
+  const [selectedChecklistTab, setSelectedChecklistTab] = useState<string>('active');
 
   const isId = uiLang === 'id';
   const questions = studySet.questions;
@@ -100,6 +114,16 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   const completedInBar = Math.min(studySet.barCompleted || 0, totalInBar);
   const midpoint = totalInBar / 2;
   const isAcceleratedPhase = completedInBar >= midpoint;
+
+  const currentStarNumber = Math.min(3, (studySet.masteryStars || 0) + 1);
+  const checklist = studySet.studyGuide?.checklist || [];
+  const currentFingerprint = computeMaterialFingerprint(studySet);
+  const isGuideStale =
+    Boolean(studySet.studyGuide) &&
+    Boolean(studySet.studyGuide?.materialFingerprint) &&
+    studySet.studyGuide?.materialFingerprint !== currentFingerprint;
+  const activeBarStatuses = studySet.barChecklistStatuses || {};
+  const completedStarRecords = studySet.completedStarChecklists || [];
 
   const handleNext = async () => {
     if (questions.length === 0) {
@@ -115,7 +139,6 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
     const hasKey = slots.some((s) => s.apiKey.trim().length > 0);
     if (hasKey) {
       await onGenerateMoreQuestions(4);
-      onSelectIndex(questions.length);
       setShowTutorDrawer(false);
     } else {
       // Loop smoothly if offline/no key
@@ -380,6 +403,229 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
               </>
             )}
           </div>
+
+          {/* Study Guide Architect Checklist Tracker for Every Bar & Every Star */}
+          <div className="w-full max-w-3xl pt-1">
+            <div className="rounded-xl bg-[#160E32]/90 border border-[#2E2252] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <ClipboardList className="w-4 h-4 text-[#C4A5E8] shrink-0" />
+                <span className="font-semibold text-white">
+                  {isId
+                    ? `Bintang ${currentStarNumber}/3 · Checklist Acuan Materi`
+                    : `Star ${currentStarNumber}/3 · Material Checklist`}
+                </span>
+                {checklist.length > 0 ? (
+                  (() => {
+                    const masteredCount = checklist.filter(
+                      (c) => activeBarStatuses[c.id] === 'mastered'
+                    ).length;
+                    const queuedCount = checklist.filter(
+                      (c) => activeBarStatuses[c.id] === 'in_progress'
+                    ).length;
+                    const reviewCount = checklist.filter(
+                      (c) => activeBarStatuses[c.id] === 'needs_review'
+                    ).length;
+                    return (
+                      <span className="text-[11px] font-mono tabular-nums text-slate-300">
+                        <span className="text-[#4ADE80] font-semibold">
+                          {masteredCount}/{checklist.length}
+                        </span>{' '}
+                        {isId ? 'tercapai' : 'mastered'}
+                        {queuedCount > 0
+                          ? ` · ${queuedCount} ${isId ? 'di antrean' : 'queued'}`
+                          : ''}
+                        {reviewCount > 0
+                          ? ` · ${reviewCount} ${isId ? 'perlu ulang' : 'review'}`
+                          : ''}
+                      </span>
+                    );
+                  })()
+                ) : (
+                  <span className="text-[11px] text-amber-300">
+                    {isId
+                      ? 'Acuan Study Guide belum disusun (otomatis disusun sebelum buat soal)'
+                      : 'Study Guide checklist not built yet'}
+                  </span>
+                )}
+                {isGuideStale && (
+                  <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-mono">
+                    {isId ? 'Materi berubah' : 'Materials updated'}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {(checklist.length === 0 || isGuideStale) && (
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => onGenerateStudyGuide()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#271B4D] hover:bg-[#362669] border border-[#4E3B8A] text-[11px] font-medium text-[#E9D8FD] transition-colors disabled:opacity-50"
+                  >
+                    <BookOpenCheck className="w-3 h-3" />
+                    {isId
+                      ? isGuideStale
+                        ? 'Perbarui Acuan'
+                        : 'Susun Acuan'
+                      : isGuideStale
+                      ? 'Refresh Guide'
+                      : 'Build Guide'}
+                  </button>
+                )}
+
+                {checklist.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowChecklistPanel((v) => !v)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1F1540] hover:bg-[#2B1D57] border border-[#3B2B6E] text-[11px] font-medium text-slate-200 transition-colors"
+                  >
+                    {showChecklistPanel ? (
+                      <>
+                        {isId ? 'Tutup Checklist' : 'Hide Checklist'}
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      </>
+                    ) : (
+                      <>
+                        {isId ? 'Lihat Checklist' : 'Open Checklist'}
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {showChecklistPanel && checklist.length > 0 && (
+              <div className="mt-2 rounded-xl bg-[#120A2A] border border-[#2E2252] p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#251A47] pb-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedChecklistTab('active')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors ${
+                        selectedChecklistTab === 'active'
+                          ? 'bg-[#C4A5E8] text-[#0D061F] font-semibold'
+                          : 'bg-[#1D143B] text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {isId
+                        ? `Bar Aktif (Lv.${studySet.level} ★${currentStarNumber})`
+                        : `Active Bar (Lv.${studySet.level} ★${currentStarNumber})`}
+                    </button>
+                    {completedStarRecords.map((rec, idx) => {
+                      const key = `hist-${idx}`;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setSelectedChecklistTab(key)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors ${
+                            selectedChecklistTab === key
+                              ? 'bg-[#FACC15] text-[#0D061F] font-semibold'
+                              : 'bg-[#1D143B] text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          Lv.{rec.level} ★{rec.starIndex}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {studySet.studyGuide?.architectSlot && (
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {isId
+                        ? `Agen Arsitek: Slot ${studySet.studyGuide.architectSlot}`
+                        : `Architect Agent: Slot ${studySet.studyGuide.architectSlot}`}
+                      {studySet.studyGuide.architectModelId
+                        ? ` · ${studySet.studyGuide.architectModelId}`
+                        : ''}
+                    </span>
+                  )}
+                </div>
+
+                {(() => {
+                  const statusMap: Record<string, ChecklistItemStatus> =
+                    selectedChecklistTab === 'active'
+                      ? activeBarStatuses
+                      : completedStarRecords[Number(selectedChecklistTab.replace('hist-', ''))]
+                          ?.statuses || {};
+
+                  return (
+                    <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                      {checklist.map((item) => {
+                        const st: ChecklistItemStatus = statusMap[item.id] || 'pending';
+                        const badge =
+                          st === 'mastered'
+                            ? {
+                                label: isId ? 'Tercapai' : 'Mastered',
+                                cls: 'bg-[#152B2B] text-[#4ADE80] border-[#4ADE80]/40',
+                              }
+                            : st === 'needs_review'
+                            ? {
+                                label: isId ? 'Perlu Penguatan' : 'Needs Review',
+                                cls: 'bg-[#2D1426] text-amber-300 border-amber-400/40',
+                              }
+                            : st === 'in_progress'
+                            ? {
+                                label: isId ? 'Di Antrean Soal' : 'Queued',
+                                cls: 'bg-[#241848] text-[#C4A5E8] border-[#C4A5E8]/40',
+                              }
+                            : {
+                                label: isId ? 'Belum Diuji' : 'Pending',
+                                cls: 'bg-[#191135] text-slate-400 border-[#2E2252]',
+                              };
+
+                        return (
+                          <div
+                            key={item.id}
+                            className="rounded-lg bg-[#170E34] border border-[#2A1E4D] px-3 py-2 flex items-start justify-between gap-3"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[10px] font-mono text-[#C4A5E8]">
+                                  {item.sectionTitle}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${badge.cls}`}
+                                >
+                                  {badge.label}
+                                </span>
+                              </div>
+                              <p className="text-xs font-medium text-white leading-snug">
+                                {item.topic}
+                              </p>
+                              {item.sourceSnippet && (
+                                <p className="text-[11px] text-slate-400 line-clamp-1">
+                                  {item.sourceSnippet}
+                                </p>
+                              )}
+                            </div>
+
+                            {selectedChecklistTab === 'active' && (
+                              <button
+                                type="button"
+                                disabled={isGenerating}
+                                onClick={() => onDrillChecklistItem(item)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#24194A] hover:bg-[#342468] border border-[#473580] text-[11px] font-medium text-[#E9D8FD] shrink-0 transition-colors disabled:opacity-50"
+                                title={
+                                  isId
+                                    ? 'Buat soal khusus untuk topik checklist ini'
+                                    : 'Generate targeted questions for this checklist item'
+                                }
+                              >
+                                <Play className="w-3 h-3" />
+                                {isId ? 'Uji Topik' : 'Drill'}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -516,6 +762,16 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                     </span>
                   </>
                 )}
+                {activeQuestion.coveredChecklistLabels &&
+                  activeQuestion.coveredChecklistLabels.length > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-sans text-[#4ADE80] truncate max-w-xs">
+                        {isId ? 'Acuan: ' : 'Syllabus: '}
+                        {activeQuestion.coveredChecklistLabels[0]}
+                      </span>
+                    </>
+                  )}
               </div>
               {activeQuestion.generatedBySlot && (
                 <span className="font-mono text-[11px] text-slate-400">

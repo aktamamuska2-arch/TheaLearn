@@ -324,10 +324,27 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
             </div>
           ) : (
             <div className="space-y-6">
-              <div className="rounded-2xl bg-[#181032] border border-[#2E2252] p-6">
-                <h2 className="text-sm font-display font-semibold text-[#C4A5E8] mb-2">
-                  {isId ? 'Ringkasan Eksekutif' : 'Executive Overview'}
-                </h2>
+              <div className="rounded-2xl bg-[#181032] border border-[#2E2252] p-6 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-display font-semibold text-[#C4A5E8]">
+                    {isId ? 'Ringkasan Eksekutif' : 'Executive Overview'}
+                  </h2>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                    {guide.architectSlot && (
+                      <span className="px-2 py-0.5 rounded bg-[#231747] text-[#D8C5F3] border border-[#3B2B6E]">
+                        {isId
+                          ? `Agen Arsitek: Slot ${guide.architectSlot}`
+                          : `Architect: Slot ${guide.architectSlot}`}
+                      </span>
+                    )}
+                    {guide.checklist && guide.checklist.length > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-[#152B2B] text-[#4ADE80] border border-[#4ADE80]/35">
+                        {guide.checklist.length}{' '}
+                        {isId ? 'Topik Checklist Acuan Smart Study' : 'Checklist Topics'}
+                      </span>
+                    )}
+                  </div>
+                </div>
                 <p className="text-[15px] text-slate-100 leading-relaxed">{guide.overview}</p>
               </div>
 

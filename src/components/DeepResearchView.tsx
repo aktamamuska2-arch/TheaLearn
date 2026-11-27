@@ -18,6 +18,7 @@ import {
 } from '../services/researchAgentService';
 import { ExcalidrawWhiteboardPanel } from './ExcalidrawWhiteboardPanel';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
+import { extractDocumentText } from '../utils/clientFileExtractor';
 import {
   InlineTextWithGroupedCitations,
   MatrixTableCard,
@@ -201,17 +202,8 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
     if (!file) return;
     setIsUploadingFile(true);
     try {
-      const formData = new FormData();
-      formData.append('file', file);
-      const res = await fetch('/api/extract/file', {
-        method: 'POST',
-        body: formData,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error || 'Gagal mengekstrak berkas.');
-      }
-      const text = (data.extractedText || '').trim();
+      const data = await extractDocumentText(file);
+      const text = data.extractedText.trim();
       setSeedSources((prev) => [
         ...prev,
         {

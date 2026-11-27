@@ -16,6 +16,7 @@ import {
   StudyLanguage,
 } from '../types';
 import { getDefaultIndicatorsForLikert } from '../constants/variability';
+import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 
 export function getHealthySlots(slots: ApiKeySlot[]): ApiKeySlot[] {
   return slots.filter(
@@ -349,8 +350,17 @@ async function callSlotAgent(params: {
         }),
       });
 
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
+      const parsed = await parseJsonResponseSafe<{
+        choices?: Array<{ message?: { content?: string } }>;
+        error?: { message?: string };
+      }>(res);
+
+      if (parsed.isHtml) {
+        throw new Error(formatHtmlBackendError('/api/coarena/chat', parsed.status));
+      }
+
+      const data = parsed.data;
+      if (parsed.ok && data) {
         const content = data?.choices?.[0]?.message?.content;
         if (typeof content === 'string' && content.trim()) {
           params.missionCallCount[candidate.slotIndex] =
@@ -495,9 +505,19 @@ async function fetchSearchChannels(params: {
       fetchTopPages: params.fetchTopPages,
     }),
   });
-  if (!res.ok) return [];
-  const data = await res.json().catch(() => ({}));
-  return Array.isArray(data?.results) ? data.results : [];
+  const parsed = await parseJsonResponseSafe<{
+    results?: Array<{
+      sourceType: ResearchSource['sourceType'];
+      title: string;
+      url: string;
+      authorOrChannel?: string;
+      publishedAt?: string;
+      excerpt: string;
+      fullText: string;
+    }>;
+  }>(res);
+  if (!parsed.ok || parsed.isHtml || !parsed.data) return [];
+  return Array.isArray(parsed.data.results) ? parsed.data.results : [];
 }
 
 export async function fetchResearchUrlSource(
@@ -510,8 +530,21 @@ export async function fetchResearchUrlSource(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url }),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
+  const parsed = await parseJsonResponseSafe<{
+    error?: string;
+    sourceType?: ResearchSource['sourceType'];
+    isPdf?: boolean;
+    title?: string;
+    finalUrl?: string;
+    authorOrChannel?: string;
+    excerpt?: string;
+    fullText?: string;
+  }>(res);
+  if (parsed.isHtml) {
+    throw new Error(formatHtmlBackendError('/api/research/fetch-url', parsed.status));
+  }
+  const data = parsed.data;
+  if (!parsed.ok || !data) {
     throw new Error(data?.error || `Gagal mengambil URL (${res.status})`);
   }
   return {

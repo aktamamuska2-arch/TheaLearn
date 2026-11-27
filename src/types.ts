@@ -62,6 +62,15 @@ export type MaterialSourceType =
   | 'combined'
   | 'catalog';
 
+export interface ScannedPageNote {
+  pageNumber: number;
+  extractionMode: 'text' | 'vision' | 'hybrid';
+  hasHandwritingOrVisuals?: boolean;
+  rawText: string;
+  aiSummaryNote: string;
+  scribbleTranscript?: string;
+}
+
 export interface MaterialItem {
   id: string;
   sourceType: MaterialSourceType;
@@ -69,6 +78,7 @@ export interface MaterialItem {
   content: string;
   charCount: number;
   sourceUrl?: string;
+  pageNotes?: ScannedPageNote[];
   createdAt: number;
 }
 
@@ -135,6 +145,8 @@ export interface QuestionItem {
   answeredAt?: number;
   isRemedial?: boolean;
   remedialOfId?: string;
+  coveredChecklistIds?: string[];
+  coveredChecklistLabels?: string[];
 }
 
 export interface FlashcardItem {
@@ -155,9 +167,32 @@ export interface StudyGuideSection {
   visualGraph?: ScientificGraphSpec;
 }
 
+export interface StudyGuideChecklistItem {
+  id: string;
+  sectionIndex: number;
+  sectionTitle: string;
+  topic: string;
+  keyConcepts: string[];
+  sourceKeywords: string[];
+  sourceSnippet?: string;
+}
+
+export type ChecklistItemStatus = 'pending' | 'in_progress' | 'mastered' | 'needs_review';
+
+export interface BarChecklistRecord {
+  starIndex: number; // 1, 2, or 3
+  level: number;
+  statuses: Record<string, ChecklistItemStatus>;
+  completedAt: number;
+}
+
 export interface StudyGuideData {
   overview: string;
   sections: StudyGuideSection[];
+  checklist?: StudyGuideChecklistItem[];
+  materialFingerprint?: string;
+  architectSlot?: number;
+  architectModelId?: string;
   generatedAt: number;
   modelId?: string;
   coarenaRequestId?: string;
@@ -245,6 +280,8 @@ export interface StudySet {
   barRemedialAdded: number;
   likertLevel: LikertLevel;
   enabledIndicators: VariabilityIndicatorId[];
+  barChecklistStatuses?: Record<string, ChecklistItemStatus>;
+  completedStarChecklists?: BarChecklistRecord[];
   updatedAt: number;
 }
 
