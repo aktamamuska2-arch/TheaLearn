@@ -1,10 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ApiKeySlot,
+  CoarenaModel,
   ExamSession,
+  GenerationTraceEvent,
   LikertLevel,
   MistakeRecord,
   QuestionItem,
+  SlotModelOverrides,
   StudySet,
   UiLanguage,
   VariabilityIndicatorId,
@@ -34,10 +37,14 @@ interface TestViewProps {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   selectedModel: string;
+  slotModelOverrides?: SlotModelOverrides;
+  availableModels?: CoarenaModel[];
   examHistory: ExamSession[];
   onSlotsChange: (slots: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice: (msg: string) => void;
+  onTraceEvent?: (evt: GenerationTraceEvent) => void;
+  onLiveThinking?: (text: string) => void;
   onSaveExamResult: (session: ExamSession) => void;
   onRecordExamMistakes?: (mistakes: MistakeRecord[]) => void;
 }
@@ -48,10 +55,14 @@ export const TestView: React.FC<TestViewProps> = ({
   slots,
   activeSlotIndex,
   selectedModel,
+  slotModelOverrides,
+  availableModels,
   examHistory,
   onSlotsChange,
   onActiveSlotChange,
   onRotationNotice,
+  onTraceEvent,
+  onLiveThinking,
   onSaveExamResult,
   onRecordExamMistakes,
 }) => {
@@ -145,9 +156,13 @@ export const TestView: React.FC<TestViewProps> = ({
           slots,
           activeSlotIndex,
           model: selectedModel,
+          slotModelOverrides,
+          availableModels,
           onSlotsChange,
           onActiveSlotChange,
           onRotationNotice,
+          onTraceEvent,
+          onLiveThinking,
         });
         examQuestions = res.questions;
       } else {

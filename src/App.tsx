@@ -6,6 +6,7 @@ import {
   CoarenaModel,
   ExamSession,
   FeedbackLogEntry,
+  GenerationTraceEvent,
   LikertLevel,
   MaterialItem,
   MindMapNode,
@@ -73,6 +74,7 @@ import { DeepResearchView } from './components/DeepResearchView';
 import { ProvideMaterialsModal } from './components/ProvideMaterialsModal';
 import { ApiKeyManagerModal } from './components/ApiKeyManagerModal';
 import { DifficultySettingsModal } from './components/DifficultySettingsModal';
+import { ReasoningTraceDrawer } from './components/ReasoningTraceDrawer';
 import {
   AlertTriangle,
   BookOpen,
@@ -150,12 +152,56 @@ export default function App() {
   const [isGeneratingDrill, setIsGeneratingDrill] = useState(false);
   const [isBackgroundPrefetching, setIsBackgroundPrefetching] = useState(false);
   const [pendingRemedialCount, setPendingRemedialCount] = useState(0);
+  const [generationTrace, setGenerationTrace] = useState<GenerationTraceEvent[]>([]);
+  const [liveThinkingText, setLiveThinkingText] = useState('');
+  const [isReasoningPanelOpen, setIsReasoningPanelOpen] = useState(false);
   const [starCelebration, setStarCelebration] = useState<{
     stars: number;
     level: number;
     leveledUp: boolean;
   } | null>(null);
+  const reasoningSectionRef = useRef<HTMLElement | null>(null);
   const prefetchLockRef = useRef(false);
+  const prefetchCooldownUntilRef = useRef(0);
+  const slotsRef = useRef<ApiKeySlot[]>(slots);
+  const activeSlotRef = useRef<number>(activeSlotIndex);
+
+  const appendTraceEvent = useCallback((evt: GenerationTraceEvent) => {
+    setGenerationTrace((prev) => [evt, ...prev].slice(0, 60));
+  }, []);
+
+  const handleToggleReasoningPanel = useCallback(() => {
+    setIsReasoningPanelOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        window.setTimeout(() => {
+          reasoningSectionRef.current?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'start',
+          });
+        }, 50);
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    slotsRef.current = slots;
+  }, [slots]);
+
+  useEffect(() => {
+    activeSlotRef.current = activeSlotIndex;
+  }, [activeSlotIndex]);
+
+  const syncSlots = useCallback((next: ApiKeySlot[]) => {
+    slotsRef.current = next;
+    setSlots(next);
+  }, []);
+
+  const syncActiveSlot = useCallback((idx: number) => {
+    activeSlotRef.current = idx;
+    setActiveSlotIndex(idx);
+  }, []);
 
   const [toast, setToast] = useState<{
     type: 'info' | 'success' | 'error';
@@ -324,12 +370,16 @@ export default function App() {
 
       const guide = await generateStudyGuide({
         studySet: targetSet,
-        slots,
-        activeSlotIndex,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
-        onSlotsChange: setSlots,
-        onActiveSlotChange: setActiveSlotIndex,
+        slotModelOverrides,
+        availableModels,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
+        onTraceEvent: appendTraceEvent,
+        onLiveThinking: setLiveThinkingText,
       });
 
       const updated: StudySet = {
@@ -344,17 +394,18 @@ export default function App() {
       }));
       return updated;
     },
-    [slots, activeSlotIndex, selectedModel, isId, showToast, updateSetById]
+    [selectedModel, slotModelOverrides, availableModels, isId, showToast, updateSetById, syncSlots, syncActiveSlot, appendTraceEvent]
   );
 
   // Silent Background Question Prefetcher so user never waits while answering in Smart Study
   useEffect(() => {
     if (activeTab !== 'smart_study' || !activeSet) return;
     if (activeSet.materials.length === 0 && !activeSet.promptTopic.trim()) return;
-    const hasHealthyKey = slots.some(
-      (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid' && s.status !== 'exhausted'
+    if (Date.now() < prefetchCooldownUntilRef.current) return;
+    const hasConfiguredKey = slots.some(
+      (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid'
     );
-    if (!hasHealthyKey) return;
+    if (!hasConfiguredKey) return;
     if (prefetchLockRef.current || isGenerating) return;
 
     const currentIdx = questionIndexBySet[activeSet.id] ?? 0;
@@ -371,7 +422,15 @@ export default function App() {
 
       const batchSize = Math.min(4, Math.max(2, barRemainingNeeded - unansweredAhead));
 
-      ensureStudyGuideArchitect(activeSet, false)
+      const prepareSet = async (): Promise<StudySet> => {
+        try {
+          return await ensureStudyGuideArchitect(activeSet, false);
+        } catch {
+          return activeSet;
+        }
+      };
+
+      prepareSet()
         .then((preparedSet) => {
           const targetChecklistItems = selectNextUncoveredChecklistItems(preparedSet, batchSize);
           return generateAdaptiveQuestions({
@@ -380,12 +439,16 @@ export default function App() {
             likertLevel: preparedSet.likertLevel,
             activeIndicators: preparedSet.enabledIndicators,
             targetChecklistItems,
-            slots,
-            activeSlotIndex,
+            slots: slotsRef.current,
+            activeSlotIndex: activeSlotRef.current,
             model: selectedModel,
-            onSlotsChange: setSlots,
-            onActiveSlotChange: setActiveSlotIndex,
+            slotModelOverrides,
+            availableModels,
+            onSlotsChange: syncSlots,
+            onActiveSlotChange: syncActiveSlot,
             onRotationNotice: (msg) => showToast(msg, 'info'),
+            onTraceEvent: appendTraceEvent,
+            onLiveThinking: setLiveThinkingText,
           });
         })
         .then((res) => {
@@ -397,7 +460,8 @@ export default function App() {
           }));
         })
         .catch(() => {
-          // Fail silently on background prefetch; manual button still surfaces errors
+          // Back off for 60s on failure so background prefetch never loops/spams API keys
+          prefetchCooldownUntilRef.current = Date.now() + 60_000;
         })
         .finally(() => {
           prefetchLockRef.current = false;
@@ -409,13 +473,17 @@ export default function App() {
     activeSet,
     questionIndexBySet,
     slots,
-    activeSlotIndex,
     selectedModel,
+    slotModelOverrides,
+    availableModels,
     isGenerating,
     updateSetById,
     showToast,
     ensureStudyGuideArchitect,
     markQuestionsOnChecklist,
+    syncSlots,
+    syncActiveSlot,
+    appendTraceEvent,
   ]);
 
   const handleUpdateSlot = (slotIndex: number, patch: Partial<ApiKeySlot>) => {
@@ -440,13 +508,14 @@ export default function App() {
   };
 
   const handleResetAllExhausted = () => {
-    setSlots((prev) =>
-      prev.map((s) =>
+    syncSlots(
+      slotsRef.current.map((s) =>
         s.apiKey.trim() && (s.status === 'exhausted' || s.status === 'invalid')
-          ? { ...s, status: 'ready', lastError: undefined }
+          ? { ...s, status: 'ready', lastError: undefined, cooldownUntil: undefined }
           : s
       )
     );
+    prefetchCooldownUntilRef.current = 0;
     showToast(
       isId ? 'Semua status limit key direset ke Siap.' : 'Exhausted key statuses reset.',
       'info'
@@ -458,7 +527,19 @@ export default function App() {
     setIsGenerating(true);
     setGenerationTarget('questions');
     try {
-      const preparedSet = await ensureStudyGuideArchitect(activeSet, true);
+      // Decoupled Study Guide Architect: enrich if available, NEVER block question generation on failure
+      let preparedSet = activeSet;
+      try {
+        preparedSet = await ensureStudyGuideArchitect(activeSet, true);
+      } catch {
+        showToast(
+          isId
+            ? 'Study Guide Architect dilewati — langsung membuat soal dari materi.'
+            : 'Study Guide Architect skipped — generating questions directly from materials.',
+          'info'
+        );
+      }
+
       const targetChecklistItems = selectNextUncoveredChecklistItems(preparedSet, count);
 
       const res = await generateAdaptiveQuestions({
@@ -467,12 +548,16 @@ export default function App() {
         likertLevel: preparedSet.likertLevel,
         activeIndicators: preparedSet.enabledIndicators,
         targetChecklistItems,
-        slots,
-        activeSlotIndex,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
-        onSlotsChange: setSlots,
-        onActiveSlotChange: setActiveSlotIndex,
+        slotModelOverrides,
+        availableModels,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
+        onTraceEvent: appendTraceEvent,
+        onLiveThinking: setLiveThinkingText,
       });
 
       const prevCount = preparedSet.questions.length;
@@ -484,8 +569,13 @@ export default function App() {
       }));
       setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: prevCount }));
       setActiveTab('smart_study');
+      const fallbackCount = res.questions.filter((q) => q.isLocalFallback).length;
       showToast(
-        isId
+        fallbackCount === res.questions.length
+          ? isId
+            ? `${res.questions.length} soal Cadangan Lokal disiapkan dari materi.`
+            : `${res.questions.length} Local Fallback questions prepared.`
+          : isId
           ? `${res.questions.length} soal Likert ${preparedSet.likertLevel}/6 berhasil dibuat (Slot ${res.usedSlotIndex}).`
           : `Generated ${res.questions.length} Likert ${preparedSet.likertLevel}/6 questions (Slot ${res.usedSlotIndex}).`,
         'success'
@@ -509,12 +599,16 @@ export default function App() {
         likertLevel: activeSet.likertLevel,
         activeIndicators: activeSet.enabledIndicators,
         targetChecklistItems: [item],
-        slots,
-        activeSlotIndex,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
-        onSlotsChange: setSlots,
-        onActiveSlotChange: setActiveSlotIndex,
+        slotModelOverrides,
+        availableModels,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
+        onTraceEvent: appendTraceEvent,
+        onLiveThinking: setLiveThinkingText,
       });
 
       const prevCount = activeSet.questions.length;
@@ -553,18 +647,28 @@ export default function App() {
     try {
       const guide = await generateStudyGuide({
         studySet: activeSet,
-        slots,
-        activeSlotIndex,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
-        onSlotsChange: setSlots,
-        onActiveSlotChange: setActiveSlotIndex,
+        slotModelOverrides,
+        availableModels,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
+        onTraceEvent: appendTraceEvent,
+        onLiveThinking: setLiveThinkingText,
       });
       updateActiveSet({ studyGuide: guide });
       setActiveTab('study_guide');
       showToast(
-        isId ? 'Study Guide berhasil dibuat oleh AI.' : 'AI Study Guide generated.',
-        'success'
+        guide.isLocalFallback
+          ? isId
+            ? 'Study Guide Cadangan Lokal disusun otomatis dari materi Anda.'
+            : 'Local Fallback Study Guide built from your materials.'
+          : isId
+          ? 'Study Guide berhasil dibuat oleh AI.'
+          : 'AI Study Guide generated.',
+        guide.isLocalFallback ? 'info' : 'success'
       );
     } catch (err) {
       showToast(
@@ -586,11 +690,12 @@ export default function App() {
         studySet: activeSet,
         count: 8,
         likertLevel: activeSet.likertLevel,
-        slots,
-        activeSlotIndex,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
-        onSlotsChange: setSlots,
-        onActiveSlotChange: setActiveSlotIndex,
+        slotModelOverrides,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
       });
       updateActiveSet({ flashcards: [...activeSet.flashcards, ...cards] });
@@ -598,7 +703,7 @@ export default function App() {
       showToast(
         isId
           ? `${cards.length} flashcard baru ditambahkan.`
-          : `Added ${cards.length} new AI flashcards.`,
+          : `Added ${cards.length} new flashcards.`,
         'success'
       );
     } catch (err) {
@@ -614,11 +719,11 @@ export default function App() {
 
   const queueRemedialInBackground = useCallback(
     (setSnapshot: StudySet, missedQuestion: QuestionItem) => {
-      const hasHealthyKey = slots.some(
-        (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid' && s.status !== 'exhausted'
+      const hasAvailableKey = slotsRef.current.some(
+        (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid'
       );
 
-      if (!hasHealthyKey) {
+      if (!hasAvailableKey) {
         const fallbackQ = buildOfflineRemedialFallback(missedQuestion, uiLang);
         updateSetById(setSnapshot.id, (prev) => ({
           ...prev,
@@ -632,11 +737,12 @@ export default function App() {
       generateParaphrasedRemedialQuestion({
         studySet: setSnapshot,
         originalQuestion: missedQuestion,
-        slots,
-        activeSlotIndex,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
-        onSlotsChange: setSlots,
-        onActiveSlotChange: setActiveSlotIndex,
+        slotModelOverrides,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
       })
         .then((paraphrasedQ) => {
@@ -658,7 +764,7 @@ export default function App() {
           setPendingRemedialCount((c) => Math.max(0, c - 1));
         });
     },
-    [slots, activeSlotIndex, selectedModel, uiLang, updateSetById, showToast]
+    [selectedModel, slotModelOverrides, uiLang, updateSetById, showToast, syncSlots, syncActiveSlot]
   );
 
   const handleAnswerQuestion = (questionId: string, optionIndex: number) => {
@@ -808,11 +914,12 @@ export default function App() {
     try {
       const map = await generateConceptMindMap({
         studySet: activeSet,
-        slots,
-        activeSlotIndex,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
-        onSlotsChange: setSlots,
-        onActiveSlotChange: setActiveSlotIndex,
+        slotModelOverrides,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
       });
       updateActiveSet({ mindMap: map });
@@ -844,12 +951,16 @@ export default function App() {
         count: 4,
         likertLevel: activeSet.likertLevel,
         activeIndicators: activeSet.enabledIndicators,
-        slots,
-        activeSlotIndex,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
-        onSlotsChange: setSlots,
-        onActiveSlotChange: setActiveSlotIndex,
+        slotModelOverrides,
+        availableModels,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
+        onTraceEvent: appendTraceEvent,
+        onLiveThinking: setLiveThinkingText,
       });
       const prevCount = activeSet.questions.length;
       updateActiveSet({
@@ -893,11 +1004,12 @@ export default function App() {
       const analysis = await analyzeMistakePatterns({
         studySet: activeSet,
         mistakes,
-        slots,
-        activeSlotIndex,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
-        onSlotsChange: setSlots,
-        onActiveSlotChange: setActiveSlotIndex,
+        slotModelOverrides,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
       });
       updateActiveSet({ weakSpotAnalysis: analysis });
@@ -924,11 +1036,12 @@ export default function App() {
         studySet: activeSet,
         mistakes,
         count: 5,
-        slots,
-        activeSlotIndex,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
-        onSlotsChange: setSlots,
-        onActiveSlotChange: setActiveSlotIndex,
+        slotModelOverrides,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
       });
       const prevCount = activeSet.questions.length;
@@ -1292,11 +1405,12 @@ export default function App() {
         count: 5,
         likertLevel: 4,
         activeIndicators: newStudySet.enabledIndicators,
-        slots,
-        activeSlotIndex,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
-        onSlotsChange: setSlots,
-        onActiveSlotChange: setActiveSlotIndex,
+        slotModelOverrides,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
       });
       updateSetById(newSetId, (prev) => ({
@@ -1649,8 +1763,9 @@ export default function App() {
                   slots={slots}
                   activeSlotIndex={activeSlotIndex}
                   selectedModel={selectedModel}
-                  onSlotsChange={setSlots}
-                  onActiveSlotChange={setActiveSlotIndex}
+                  slotModelOverrides={slotModelOverrides}
+                  onSlotsChange={syncSlots}
+                  onActiveSlotChange={syncActiveSlot}
                   onRotationNotice={(msg) => showToast(msg, 'info')}
                   onSelectIndex={(idx) =>
                     setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: idx }))
@@ -1677,8 +1792,9 @@ export default function App() {
                   slots={slots}
                   activeSlotIndex={activeSlotIndex}
                   selectedModel={selectedModel}
-                  onSlotsChange={setSlots}
-                  onActiveSlotChange={setActiveSlotIndex}
+                  slotModelOverrides={slotModelOverrides}
+                  onSlotsChange={syncSlots}
+                  onActiveSlotChange={syncActiveSlot}
                   onRotationNotice={(msg) => showToast(msg, 'info')}
                   onGenerateStudyGuide={handleGenerateStudyGuide}
                   onGenerateMindMap={handleGenerateMindMap}
@@ -1703,10 +1819,14 @@ export default function App() {
                   slots={slots}
                   activeSlotIndex={activeSlotIndex}
                   selectedModel={selectedModel}
+                  slotModelOverrides={slotModelOverrides}
+                  availableModels={availableModels}
                   examHistory={examHistory}
-                  onSlotsChange={setSlots}
-                  onActiveSlotChange={setActiveSlotIndex}
+                  onSlotsChange={syncSlots}
+                  onActiveSlotChange={syncActiveSlot}
                   onRotationNotice={(msg) => showToast(msg, 'info')}
+                  onTraceEvent={appendTraceEvent}
+                  onLiveThinking={setLiveThinkingText}
                   onSaveExamResult={(session) =>
                     setExamHistory((prev) => [session, ...prev])
                   }
@@ -1749,6 +1869,42 @@ export default function App() {
               )}
             </motion.div>
           </AnimatePresence>
+
+          {/* Bottom Expandable AI Reasoning & Generation Trace + Floating Corner Toggle */}
+          <ReasoningTraceDrawer
+            isOpen={isReasoningPanelOpen}
+            onToggle={handleToggleReasoningPanel}
+            onClose={() => setIsReasoningPanelOpen(false)}
+            sectionRef={reasoningSectionRef}
+            uiLang={uiLang}
+            isGenerating={isGenerating}
+            isBackgroundPrefetching={isBackgroundPrefetching}
+            activeQuestion={
+              activeSet && activeSet.questions.length > 0
+                ? activeSet.questions[
+                    Math.min(
+                      questionIndexBySet[activeSet.id] ?? 0,
+                      activeSet.questions.length - 1
+                    )
+                  ]
+                : undefined
+            }
+            activeQuestionNumber={
+              activeSet && activeSet.questions.length > 0
+                ? Math.min(
+                    questionIndexBySet[activeSet.id] ?? 0,
+                    activeSet.questions.length - 1
+                  ) + 1
+                : undefined
+            }
+            liveThinkingText={liveThinkingText}
+            traceEvents={generationTrace}
+            slots={slots}
+            onClearTrace={() => {
+              setGenerationTrace([]);
+              setLiveThinkingText('');
+            }}
+          />
         </main>
       </div>
 
@@ -1890,7 +2046,7 @@ export default function App() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 8, scale: 0.96 }}
             transition={{ duration: 0.18 }}
-            className="fixed bottom-5 right-5 z-50 max-w-sm rounded-xl border px-4 py-3 text-xs font-medium shadow-2xl flex items-center justify-between gap-3 bg-[#181032] border-[#C4A5E8]/70 text-white"
+            className="fixed bottom-[72px] right-5 z-50 max-w-sm rounded-xl border px-4 py-3 text-xs font-medium shadow-2xl flex items-center justify-between gap-3 bg-[#181032] border-[#C4A5E8]/70 text-white"
           >
             <span
               className={

@@ -4,6 +4,7 @@ import {
   ApiKeySlot,
   ChecklistItemStatus,
   QuestionItem,
+  SlotModelOverrides,
   StudyGuideChecklistItem,
   StudySet,
   TutorMessage,
@@ -51,6 +52,7 @@ interface SmartStudyViewProps {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   selectedModel: string;
+  slotModelOverrides?: SlotModelOverrides;
   onSlotsChange: (slots: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice: (msg: string) => void;
@@ -78,6 +80,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   slots,
   activeSlotIndex,
   selectedModel,
+  slotModelOverrides,
   onSlotsChange,
   onActiveSlotChange,
   onRotationNotice,
@@ -167,6 +170,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
           slots,
           activeSlotIndex,
           model: selectedModel,
+          slotModelOverrides,
           onSlotsChange,
           onActiveSlotChange,
           onRotationNotice,
@@ -228,6 +232,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
         slots,
         activeSlotIndex,
         model: selectedModel,
+        slotModelOverrides,
         onSlotsChange,
         onActiveSlotChange,
         onRotationNotice,
@@ -773,11 +778,17 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                     </>
                   )}
               </div>
-              {activeQuestion.generatedBySlot && (
-                <span className="font-mono text-[11px] text-slate-400">
-                  Coarena Slot {activeQuestion.generatedBySlot}
-                  {activeQuestion.modelId ? ` · ${activeQuestion.modelId}` : ''}
+              {activeQuestion.isLocalFallback ? (
+                <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-400/35">
+                  {isId ? 'Cadangan Lokal' : 'Local Fallback'}
                 </span>
+              ) : (
+                activeQuestion.generatedBySlot && (
+                  <span className="font-mono text-[11px] text-slate-400">
+                    Coarena Slot {activeQuestion.generatedBySlot}
+                    {activeQuestion.modelId ? ` · ${activeQuestion.modelId}` : ''}
+                  </span>
+                )
               )}
             </div>
 

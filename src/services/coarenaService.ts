@@ -2,13 +2,16 @@ import {
   ApiKeySlot,
   CoarenaModel,
   FlashcardItem,
+  GenerationTraceEvent,
   LikertLevel,
   MindMapData,
   MistakeRecord,
   QuestionItem,
   ScientificGraphSpec,
+  SlotModelOverrides,
   StudyGuideChecklistItem,
   StudyGuideData,
+  StudyGuideSection,
   StudyLanguage,
   StudySet,
   TutorMessage,
@@ -17,7 +20,27 @@ import {
 } from '../types';
 import { getLikertMeta, VARIABILITY_INDICATORS } from '../constants/variability';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
+import {
+  extractThinkingFromRaw,
+  parseJsonResilient,
+  salvageArrayItems,
+} from '../utils/jsonResilient';
+import {
+  buildLocalFlashcardsFallback,
+  buildLocalQuestionsFallback,
+  buildLocalStudyGuideFallback,
+} from '../utils/localFallback';
+import {
+  getModelFallbackChain,
+  isJsonModeKnownUnsupported,
+  markModelJsonModeUnsupported,
+  rankHealthySlots,
+  recordSlotModelCall,
+} from '../utils/modelHealth';
+import { filterSemanticDuplicates } from '../utils/questionDedupe';
 import { computeMaterialFingerprint } from '../utils/storage';
+
+const SLOT_COOLDOWN_MS = 45_000;
 
 export interface ChatMessagePayload {
   role: 'system' | 'user' | 'assistant';
@@ -33,9 +56,22 @@ interface FailoverCallOptions {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  availableModels?: CoarenaModel[];
+  allowModelFallback?: boolean;
+  preferLightweightFallback?: boolean;
   messages: ChatMessagePayload[];
   temperature?: number;
   maxTokens?: number;
+  useJsonMode?: boolean;
+  stream?: boolean;
+  onStreamUpdate?: (evt: {
+    thinkingText: string;
+    contentPreview: string;
+    slotIndex: number;
+    modelId: string;
+  }) => void;
+  onTraceEvent?: (event: GenerationTraceEvent) => void;
   onSlotsChange: (updatedSlots: ApiKeySlot[]) => void;
   onActiveSlotChange: (newSlotIndex: number) => void;
   onRotationNotice?: (message: string) => void;
@@ -43,29 +79,73 @@ interface FailoverCallOptions {
 
 export interface CoarenaCallResult {
   content: string;
+  thinking: string;
   requestId: string;
   usedSlotIndex: number;
   modelId: string;
+  latencyMs: number;
 }
 
 function isQuotaOrAuthFailure(status: number, errorMsg: string): 'exhausted' | 'invalid' | null {
   const lower = errorMsg.toLowerCase();
-  if (status === 401 || status === 403 || lower.includes('invalid api key') || lower.includes('unauthorized')) {
+  if (
+    status === 401 ||
+    status === 403 ||
+    lower.includes('invalid api key') ||
+    lower.includes('unauthorized') ||
+    lower.includes('authentication')
+  ) {
     return 'invalid';
   }
   if (
     status === 429 ||
     status === 402 ||
+    status === 504 ||
+    status === 408 ||
     lower.includes('rate limit') ||
     lower.includes('quota') ||
     lower.includes('insufficient') ||
     lower.includes('credit') ||
     lower.includes('limit exceeded') ||
+    lower.includes('timeout') ||
+    lower.includes('overloaded') ||
     status >= 500
   ) {
     return 'exhausted';
   }
   return null;
+}
+
+/**
+ * Normalizes slots so expired exhausted cooldowns recover automatically to 'ready'.
+ */
+export function refreshCooledDownSlots(slots: ApiKeySlot[]): ApiKeySlot[] {
+  const now = Date.now();
+  return slots.map((s) => {
+    if (
+      s.apiKey.trim().length > 0 &&
+      s.status === 'exhausted' &&
+      typeof s.cooldownUntil === 'number' &&
+      s.cooldownUntil <= now
+    ) {
+      return {
+        ...s,
+        status: 'ready',
+        lastError: undefined,
+        cooldownUntil: undefined,
+      };
+    }
+    return s;
+  });
+}
+
+function resolveModelForSlot(
+  slotIndex: number,
+  defaultModel: string,
+  slotModelOverrides?: SlotModelOverrides
+): string {
+  const override = slotModelOverrides?.[slotIndex]?.trim();
+  return override || defaultModel;
 }
 
 export async function fetchCoarenaModels(
@@ -82,10 +162,13 @@ export async function fetchCoarenaModels(
   }
 
   const res = await fetch('/api/coarena/models', { headers });
-  const parsed = await parseJsonResponseSafe<{
-    data?: CoarenaModel[];
-    error?: { message?: string };
-  } | CoarenaModel[]>(res);
+  const parsed = await parseJsonResponseSafe<
+    | {
+        data?: CoarenaModel[];
+        error?: { message?: string };
+      }
+    | CoarenaModel[]
+  >(res);
 
   if (parsed.isHtml) {
     throw new Error(formatHtmlBackendError('/api/coarena/models', parsed.status));
@@ -108,166 +191,488 @@ export async function fetchCoarenaModels(
     .sort((a, b) => a.id.localeCompare(b.id));
 }
 
+function makeTraceId(prefix = 'tr'): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+async function readSseChatResponse(params: {
+  response: Response;
+  slotIndex: number;
+  modelId: string;
+  onStreamUpdate?: FailoverCallOptions['onStreamUpdate'];
+}): Promise<{ content: string; reasoning: string; requestId: string }> {
+  if (!params.response.body) {
+    throw new Error('Streaming response body tidak tersedia.');
+  }
+
+  const reader = params.response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let content = '';
+  let reasoning = '';
+  let requestId = '';
+  let lastNotifyAt = 0;
+
+  const notifyIfReady = (force = false) => {
+    if (!params.onStreamUpdate) return;
+    const now = Date.now();
+    if (!force && now - lastNotifyAt < 90) return;
+    lastNotifyAt = now;
+    const liveThinking = extractThinkingFromRaw(content, reasoning);
+    params.onStreamUpdate({
+      thinkingText: liveThinking,
+      contentPreview: content.slice(-420),
+      slotIndex: params.slotIndex,
+      modelId: params.modelId,
+    });
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? '';
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith(':') || line.startsWith('event:')) continue;
+      if (!line.startsWith('data:')) continue;
+      const payloadStr = line.slice(5).trim();
+      if (!payloadStr || payloadStr === '[DONE]') continue;
+
+      try {
+        const parsed = JSON.parse(payloadStr) as {
+          coarenaRequestId?: string;
+          id?: string;
+          message?: string;
+          error?: { message?: string };
+          choices?: Array<{
+            delta?: {
+              content?: string;
+              reasoning_content?: string;
+              reasoning?: string;
+            };
+            message?: {
+              content?: string;
+              reasoning_content?: string;
+              reasoning?: string;
+            };
+          }>;
+        };
+
+        if (parsed.error?.message) {
+          throw new Error(parsed.error.message);
+        }
+        if (parsed.coarenaRequestId && !requestId) {
+          requestId = parsed.coarenaRequestId;
+        }
+        if (parsed.id && !requestId) {
+          requestId = parsed.id;
+        }
+
+        const choice = parsed.choices?.[0];
+        const delta = choice?.delta || choice?.message;
+        if (delta) {
+          if (typeof delta.reasoning_content === 'string') {
+            reasoning += delta.reasoning_content;
+          }
+          if (typeof delta.reasoning === 'string') {
+            reasoning += delta.reasoning;
+          }
+          if (typeof delta.content === 'string') {
+            content += delta.content;
+          }
+          notifyIfReady(false);
+        }
+      } catch (err) {
+        if (err instanceof Error && !err.message.includes('JSON')) {
+          throw err;
+        }
+        // Ignore partial non-JSON SSE control frames
+      }
+    }
+  }
+
+  notifyIfReady(true);
+  return { content, reasoning, requestId };
+}
+
 export async function callCoarenaWithFailover({
   slots,
   activeSlotIndex,
   model,
+  slotModelOverrides,
+  availableModels,
+  allowModelFallback = true,
+  preferLightweightFallback = false,
   messages,
   temperature = 0.7,
   maxTokens = 2600,
+  useJsonMode = false,
+  stream = false,
+  onStreamUpdate,
+  onTraceEvent,
   onSlotsChange,
   onActiveSlotChange,
   onRotationNotice,
 }: FailoverCallOptions): Promise<CoarenaCallResult> {
-  const configured = slots.filter((s) => s.apiKey.trim().length > 0);
+  const refreshedSlots = refreshCooledDownSlots(slots);
+  const configured = refreshedSlots.filter((s) => s.apiKey.trim().length > 0);
   if (configured.length === 0) {
     throw new Error(
       'Belum ada API key Coarena yang diisi. Buka pengaturan API Keys (maks. 6 key) untuk menambahkan minimal 1 key.'
     );
   }
 
-  // Order candidates starting from activeSlotIndex, preferring ready/active first, then exhausted as fallback if needed
-  const ordered = [
-    ...slots.filter((s) => s.slotIndex >= activeSlotIndex),
-    ...slots.filter((s) => s.slotIndex < activeSlotIndex),
-  ].filter(
-    (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid' && s.status !== 'exhausted'
+  // Rank healthy slots favoring preferred slot first, then best health/speed score
+  let ordered = rankHealthySlots(
+    refreshedSlots,
+    activeSlotIndex,
+    model,
+    slotModelOverrides
   );
+
+  // Soft recovery: if all non-invalid keys are currently in cooldown, try the oldest-cooldown slots
+  if (ordered.length === 0) {
+    const cooldownCandidates = refreshedSlots
+      .filter((s) => s.apiKey.trim().length > 0 && s.status !== 'invalid')
+      .sort(
+        (a, b) =>
+          (a.cooldownUntil || a.lastUsedAt || 0) - (b.cooldownUntil || b.lastUsedAt || 0)
+      );
+    if (cooldownCandidates.length > 0) {
+      ordered = cooldownCandidates.slice(0, 2);
+      onRotationNotice?.(
+        `Semua slot sedang jeda kuota — mencoba pemulihan otomatis via Slot ${ordered[0].slotIndex}...`
+      );
+    }
+  }
 
   if (ordered.length === 0) {
     throw new Error(
-      'Semua API key Coarena yang tersedia berstatus Limit/Habis atau Tidak Valid. Tambahkan key baru atau reset status slot di panel API Keys.'
+      'Semua API key Coarena berstatus Tidak Valid (401/403). Periksa atau perbarui API key di pengaturan.'
     );
   }
 
-  let workingSlots = slots.map((s) => ({ ...s }));
+  // Build model fallback chain (primary + diverse healthy backup models)
+  const modelChain = allowModelFallback
+    ? getModelFallbackChain({
+        primaryModel: model,
+        availableModels,
+        slotModelOverrides,
+        preferLightweight: preferLightweightFallback,
+      })
+    : [model];
+
+  let workingSlots = refreshedSlots.map((s) => ({ ...s }));
   let lastErrorMessage = 'Permintaan gagal pada Coarena API.';
 
-  for (let i = 0; i < ordered.length; i++) {
-    const candidate = ordered[i];
+  for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
+    const currentBaseModel = modelChain[mIdx];
+    const isFallbackModelPass = mIdx > 0;
 
-    // Mark current candidate as active
-    workingSlots = workingSlots.map((s) =>
-      s.slotIndex === candidate.slotIndex
-        ? { ...s, status: 'active' }
-        : s.status === 'active'
-        ? { ...s, status: s.apiKey.trim() ? 'ready' : 'empty' }
-        : s
-    );
-    onSlotsChange(workingSlots);
-    onActiveSlotChange(candidate.slotIndex);
-
-    try {
-      const response = await fetch('/api/coarena/chat', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-coarena-key': candidate.apiKey.trim(),
-        },
-        body: JSON.stringify({
-          model,
-          messages,
-          temperature,
-          max_tokens: maxTokens,
-        }),
+    if (isFallbackModelPass) {
+      onRotationNotice?.(
+        `Model utama gagal merespons — beralih ke model cadangan: ${currentBaseModel}`
+      );
+      onTraceEvent?.({
+        id: makeTraceId(),
+        timestamp: Date.now(),
+        phase: 'model_fallback',
+        modelId: currentBaseModel,
+        title: `Fallback lintas model → ${currentBaseModel}`,
+        detail: `Model sebelumnya gagal/timeout di slot yang dicoba; beralih ke model cadangan.`,
       });
+    }
 
-      const parsed = await parseJsonResponseSafe<{
-        choices?: Array<{ message?: { content?: string } }>;
-        coarenaRequestId?: string;
-        id?: string;
-        error?: { message?: string };
-      }>(response);
+    for (let i = 0; i < ordered.length; i++) {
+      const candidate = ordered[i];
+      // On primary pass, honor per-slot override; on fallback model pass, force the backup model
+      const effectiveModel = isFallbackModelPass
+        ? currentBaseModel
+        : resolveModelForSlot(candidate.slotIndex, currentBaseModel, slotModelOverrides);
 
-      if (parsed.isHtml) {
-        throw new Error(formatHtmlBackendError('/api/coarena/chat', parsed.status));
-      }
+      // Skip if this slot was just marked invalid earlier in loop
+      const latestSlotState = workingSlots.find((s) => s.slotIndex === candidate.slotIndex);
+      if (latestSlotState?.status === 'invalid') continue;
 
-      const data = parsed.data;
+      workingSlots = workingSlots.map((s) =>
+        s.slotIndex === candidate.slotIndex
+          ? { ...s, status: 'active', cooldownUntil: undefined }
+          : s.status === 'active'
+          ? { ...s, status: s.apiKey.trim() ? 'ready' : 'empty' }
+          : s
+      );
+      onSlotsChange(workingSlots);
+      onActiveSlotChange(candidate.slotIndex);
 
-      if (parsed.ok && data) {
-        const content = data?.choices?.[0]?.message?.content;
-        if (typeof content !== 'string' || !content.trim()) {
-          throw new Error('Model mengembalikan respons kosong.');
+      const shouldSendJsonFormat = useJsonMode && !isJsonModeKnownUnsupported(effectiveModel);
+      const startedAt = Date.now();
+
+      try {
+        const endpoint = stream ? '/api/coarena/chat/stream' : '/api/coarena/chat';
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-coarena-key': candidate.apiKey.trim(),
+          },
+          body: JSON.stringify({
+            model: effectiveModel,
+            messages,
+            temperature,
+            max_tokens: maxTokens,
+            ...(shouldSendJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+          }),
+        });
+
+        const latencyMs = Date.now() - startedAt;
+        const respContentType = (response.headers.get('content-type') || '').toLowerCase();
+
+        // Streaming SSE branch
+        if (stream && response.ok && respContentType.includes('text/event-stream')) {
+          const sseRes = await readSseChatResponse({
+            response,
+            slotIndex: candidate.slotIndex,
+            modelId: effectiveModel,
+            onStreamUpdate,
+          });
+          const totalLatency = Date.now() - startedAt;
+
+          if (!sseRes.content.trim()) {
+            lastErrorMessage = 'Model mengembalikan respons stream kosong.';
+            recordSlotModelCall({
+              slotIndex: candidate.slotIndex,
+              modelId: effectiveModel,
+              ok: false,
+              latencyMs: totalLatency,
+            });
+            continue;
+          }
+
+          const thinking = extractThinkingFromRaw(sseRes.content, sseRes.reasoning);
+          recordSlotModelCall({
+            slotIndex: candidate.slotIndex,
+            modelId: effectiveModel,
+            ok: true,
+            latencyMs: totalLatency,
+          });
+
+          workingSlots = workingSlots.map((s) =>
+            s.slotIndex === candidate.slotIndex
+              ? {
+                  ...s,
+                  status: 'active',
+                  lastError: undefined,
+                  cooldownUntil: undefined,
+                  lastUsedAt: Date.now(),
+                  requestCount: (s.requestCount || 0) + 1,
+                }
+              : s
+          );
+          onSlotsChange(workingSlots);
+
+          return {
+            content: sseRes.content,
+            thinking,
+            requestId: sseRes.requestId,
+            usedSlotIndex: candidate.slotIndex,
+            modelId: effectiveModel,
+            latencyMs: totalLatency,
+          };
         }
 
-        const requestId = data?.coarenaRequestId || data?.id || '';
+        // Standard JSON response (or error JSON from /stream before headers sent)
+        const parsed = await parseJsonResponseSafe<{
+          choices?: Array<{
+            message?: {
+              content?: string;
+              reasoning_content?: string;
+              reasoning?: string;
+            };
+            finish_reason?: string;
+          }>;
+          coarenaRequestId?: string;
+          id?: string;
+          error?: { message?: string };
+        }>(response);
+
+        if (parsed.isHtml) {
+          throw new Error(formatHtmlBackendError(endpoint, parsed.status));
+        }
+
+        const data = parsed.data;
+
+        if (parsed.ok && data) {
+          const msgObj = data?.choices?.[0]?.message;
+          const content = msgObj?.content;
+          const extraReasoning =
+            typeof msgObj?.reasoning_content === 'string'
+              ? msgObj.reasoning_content
+              : typeof msgObj?.reasoning === 'string'
+              ? msgObj.reasoning
+              : undefined;
+
+          if (typeof content !== 'string' || !content.trim()) {
+            lastErrorMessage = 'Model mengembalikan respons kosong.';
+            recordSlotModelCall({
+              slotIndex: candidate.slotIndex,
+              modelId: effectiveModel,
+              ok: false,
+              latencyMs,
+            });
+            if (i < ordered.length - 1) {
+              const nextCandidate = ordered[i + 1];
+              onRotationNotice?.(
+                `Slot ${candidate.slotIndex} mengembalikan respons kosong -> beralih ke Slot ${nextCandidate.slotIndex}`
+              );
+              continue;
+            }
+            break; // Try next fallback model if available
+          }
+
+          const thinking = extractThinkingFromRaw(content, extraReasoning);
+          if (thinking && onStreamUpdate) {
+            onStreamUpdate({
+              thinkingText: thinking,
+              contentPreview: content.slice(-300),
+              slotIndex: candidate.slotIndex,
+              modelId: effectiveModel,
+            });
+          }
+
+          recordSlotModelCall({
+            slotIndex: candidate.slotIndex,
+            modelId: effectiveModel,
+            ok: true,
+            latencyMs,
+          });
+
+          const requestId = data?.coarenaRequestId || data?.id || '';
+
+          workingSlots = workingSlots.map((s) =>
+            s.slotIndex === candidate.slotIndex
+              ? {
+                  ...s,
+                  status: 'active',
+                  lastError: undefined,
+                  cooldownUntil: undefined,
+                  lastUsedAt: Date.now(),
+                  requestCount: (s.requestCount || 0) + 1,
+                }
+              : s
+          );
+          onSlotsChange(workingSlots);
+
+          return {
+            content,
+            thinking,
+            requestId,
+            usedSlotIndex: candidate.slotIndex,
+            modelId: effectiveModel,
+            latencyMs,
+          };
+        }
+
+        const errMsg = data?.error?.message || `HTTP ${response.status}`;
+        lastErrorMessage = errMsg;
+
+        if (
+          shouldSendJsonFormat &&
+          (response.status === 400 || response.status === 422) &&
+          errMsg.toLowerCase().includes('response_format')
+        ) {
+          markModelJsonModeUnsupported(effectiveModel);
+        }
+
+        recordSlotModelCall({
+          slotIndex: candidate.slotIndex,
+          modelId: effectiveModel,
+          ok: false,
+          latencyMs,
+        });
+
+        const failureKind = isQuotaOrAuthFailure(response.status, errMsg);
+
+        if (failureKind) {
+          workingSlots = workingSlots.map((s) =>
+            s.slotIndex === candidate.slotIndex
+              ? {
+                  ...s,
+                  status: failureKind,
+                  lastError: errMsg,
+                  lastUsedAt: Date.now(),
+                  cooldownUntil:
+                    failureKind === 'exhausted' ? Date.now() + SLOT_COOLDOWN_MS : undefined,
+                }
+              : s
+          );
+          onSlotsChange(workingSlots);
+
+          const nextCandidate = ordered[i + 1];
+          if (nextCandidate && onRotationNotice) {
+            onRotationNotice(
+              `Slot ${candidate.slotIndex} (${candidate.label}) ${
+                failureKind === 'invalid' ? 'tidak valid' : 'limit/timeout'
+              } -> otomatis beralih ke Slot ${nextCandidate.slotIndex} (${nextCandidate.label})`
+            );
+          }
+          continue;
+        }
+
+        // Model-specific 400/404/422 error -> rotate slot or try fallback model
+        if (i < ordered.length - 1) {
+          const nextCandidate = ordered[i + 1];
+          onRotationNotice?.(
+            `Slot ${candidate.slotIndex} (${effectiveModel}) error: ${errMsg} -> mencoba Slot ${nextCandidate.slotIndex}`
+          );
+          continue;
+        }
+      } catch (err) {
+        const latencyMs = Date.now() - startedAt;
+        const msg = err instanceof Error ? err.message : 'Network error';
+        lastErrorMessage = msg;
+
+        recordSlotModelCall({
+          slotIndex: candidate.slotIndex,
+          modelId: effectiveModel,
+          ok: false,
+          latencyMs,
+        });
+
+        if (msg.includes('mengembalikan halaman HTML bukan JSON')) {
+          throw err instanceof Error ? err : new Error(msg);
+        }
 
         workingSlots = workingSlots.map((s) =>
           s.slotIndex === candidate.slotIndex
             ? {
                 ...s,
-                status: 'active',
-                lastError: undefined,
+                status: 'exhausted',
+                lastError: msg,
                 lastUsedAt: Date.now(),
-                requestCount: (s.requestCount || 0) + 1,
+                cooldownUntil: Date.now() + SLOT_COOLDOWN_MS,
               }
             : s
         );
         onSlotsChange(workingSlots);
 
-        return {
-          content,
-          requestId,
-          usedSlotIndex: candidate.slotIndex,
-          modelId: model,
-        };
-      }
-
-      const errMsg = data?.error?.message || `HTTP ${response.status}`;
-      lastErrorMessage = errMsg;
-      const failureKind = isQuotaOrAuthFailure(response.status, errMsg);
-
-      if (failureKind) {
-        workingSlots = workingSlots.map((s) =>
-          s.slotIndex === candidate.slotIndex
-            ? { ...s, status: failureKind, lastError: errMsg, lastUsedAt: Date.now() }
-            : s
-        );
-        onSlotsChange(workingSlots);
-
-        const nextCandidate = ordered[i + 1];
-        if (nextCandidate && onRotationNotice) {
-          onRotationNotice(
-            `Slot ${candidate.slotIndex} (${candidate.label}) ${
-              failureKind === 'invalid' ? 'tidak valid' : 'limit/error'
-            } -> otomatis beralih ke Slot ${nextCandidate.slotIndex} (${nextCandidate.label})`
-          );
+        if (i < ordered.length - 1) {
+          const nextCandidate = ordered[i + 1];
+          if (onRotationNotice) {
+            onRotationNotice(
+              `Slot ${candidate.slotIndex} gagal (${msg}) -> beralih ke Slot ${nextCandidate.slotIndex}`
+            );
+          }
+          continue;
         }
-        continue;
       }
-
-      // Non-rotatable error (e.g., bad model id)
-      throw new Error(errMsg);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Network error';
-      lastErrorMessage = msg;
-
-      if (msg.includes('mengembalikan halaman HTML bukan JSON')) {
-        throw err instanceof Error ? err : new Error(msg);
-      }
-
-      // Rotate on network/proxy failures too if more keys remain
-      if (i < ordered.length - 1) {
-        workingSlots = workingSlots.map((s) =>
-          s.slotIndex === candidate.slotIndex
-            ? { ...s, status: 'exhausted', lastError: msg, lastUsedAt: Date.now() }
-            : s
-        );
-        onSlotsChange(workingSlots);
-        const nextCandidate = ordered[i + 1];
-        if (nextCandidate && onRotationNotice) {
-          onRotationNotice(
-            `Slot ${candidate.slotIndex} gagal (${msg}) -> beralih ke Slot ${nextCandidate.slotIndex}`
-          );
-        }
-        continue;
-      }
-      throw new Error(lastErrorMessage);
     }
   }
 
-  throw new Error(`Semua key cadangan gagal. Error terakhir: ${lastErrorMessage}`);
+  throw new Error(`Semua key/model cadangan gagal. Error terakhir: ${lastErrorMessage}`);
 }
 
 export async function sendCoarenaFeedback(params: {
@@ -312,27 +717,70 @@ export async function sendCoarenaFeedback(params: {
   return { ok: true };
 }
 
-function extractJsonPayload<T>(rawText: string): T {
-  const cleaned = rawText
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
+/**
+ * Tier-2 AI JSON Repair Pass: uses a standby healthy slot (or active slot)
+ * at low temperature to normalize malformed/truncated model output into strict JSON.
+ */
+async function repairJsonWithAi<T>(params: {
+  rawText: string;
+  schemaHint: string;
+  slots: ApiKeySlot[];
+  preferredSlotIndex: number;
+  model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  maxTokens?: number;
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+}): Promise<T | null> {
+  const refreshed = refreshCooledDownSlots(params.slots);
+  const standby =
+    refreshed.find(
+      (s) =>
+        s.slotIndex !== params.preferredSlotIndex &&
+        s.apiKey.trim().length > 0 &&
+        s.status !== 'invalid' &&
+        s.status !== 'exhausted'
+    ) ||
+    refreshed.find(
+      (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid'
+    );
+
+  if (!standby) return null;
 
   try {
-    return JSON.parse(cleaned) as T;
-  } catch {
-    const firstBrace = cleaned.indexOf('{');
-    const lastBrace = cleaned.lastIndexOf('}');
-    const firstBracket = cleaned.indexOf('[');
-    const lastBracket = cleaned.lastIndexOf(']');
+    const repairRes = await callCoarenaWithFailover({
+      slots: refreshed,
+      activeSlotIndex: standby.slotIndex,
+      model: params.model,
+      slotModelOverrides: params.slotModelOverrides,
+      temperature: 0.1,
+      maxTokens: params.maxTokens ?? 3200,
+      useJsonMode: true,
+      messages: [
+        {
+          role: 'system',
+          content:
+            'You are a strict JSON Repair Agent. Convert the raw AI output into valid, complete JSON matching the exact schema without markdown fences, thinking tags, or commentary. Preserve all valid content and close/fix any broken fields.',
+        },
+        {
+          role: 'user',
+          content: `Target JSON Schema:\n${params.schemaHint}\n\nMalformed/Truncated Output:\n${params.rawText.slice(
+            0,
+            9500
+          )}`,
+        },
+      ],
+      onSlotsChange: params.onSlotsChange,
+      onActiveSlotChange: () => {
+        // Keep primary active slot intact during repair pass
+      },
+      onRotationNotice: params.onRotationNotice,
+    });
 
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
-    }
-    if (firstBracket !== -1 && lastBracket > firstBracket) {
-      return JSON.parse(cleaned.slice(firstBracket, lastBracket + 1)) as T;
-    }
-    throw new Error('Respons AI tidak berformat JSON yang valid. Coba ulangi atau ganti model.');
+    return parseJsonResilient<T>(repairRes.content);
+  } catch {
+    return null;
   }
 }
 
@@ -370,12 +818,14 @@ export function selectNextUncoveredChecklistItems(
   return ordered.slice(0, Math.max(1, count));
 }
 
-function splitMaterialIntoSearchableChunks(studySet: StudySet, chunkSize = 1400): Array<{ label: string; text: string }> {
+function splitMaterialIntoSearchableChunks(
+  studySet: StudySet,
+  chunkSize = 1400
+): Array<{ label: string; text: string }> {
   const chunks: Array<{ label: string; text: string }> = [];
   for (const m of studySet.materials) {
     const content = (m.content || '').trim();
     if (!content) continue;
-    // Prefer splitting along === HALAMAN X === markers if present, otherwise paragraph windows
     const pageBlocks = content.split(/(?====\s*HALAMAN\s+\d+)/i);
     for (const block of pageBlocks) {
       if (block.length <= chunkSize) {
@@ -438,7 +888,7 @@ function retrieveMaterialContextForChecklist(
   const selectedTexts: string[] = [];
   let charBudget = 0;
   for (const entry of scored) {
-    if (charBudget >= 19000) break;
+    if (charBudget >= 17500) break;
     const formatted = `[Sumber: ${entry.chunk.label}]\n${entry.chunk.text}`;
     selectedTexts.push(formatted);
     charBudget += formatted.length;
@@ -456,7 +906,7 @@ function retrieveMaterialContextForChecklist(
   return [
     ...headerParts,
     sectionRefs ? `ACUAN STUDY GUIDE TERKAIT:\n${sectionRefs}` : '',
-    `CUPLIKAN MATERI RELEVAN (DARI SELURUH SUMBER):\n${selectedTexts.join('\n\n---\n\n')}`,
+    `CUPLIKAN MATERI RELEVAN:\n${selectedTexts.join('\n\n---\n\n')}`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -472,167 +922,51 @@ function buildLanguageInstruction(lang: StudyLanguage): string {
   return 'Match the primary language of the user topic/materials (Indonesian if the material/topic is Indonesian, English if English; preserve technical terms naturally).';
 }
 
-export async function generateAdaptiveQuestions(params: {
-  studySet: StudySet;
-  count: number;
-  likertLevel: LikertLevel;
-  activeIndicators: VariabilityIndicatorId[];
-  targetChecklistItems?: StudyGuideChecklistItem[];
-  slots: ApiKeySlot[];
-  activeSlotIndex: number;
-  model: string;
-  onSlotsChange: (s: ApiKeySlot[]) => void;
-  onActiveSlotChange: (idx: number) => void;
-  onRotationNotice?: (msg: string) => void;
-}): Promise<{ questions: QuestionItem[]; usedSlotIndex: number; requestId: string }> {
-  const { studySet, count, likertLevel, activeIndicators } = params;
-
-  const targetItems =
-    params.targetChecklistItems && params.targetChecklistItems.length > 0
-      ? params.targetChecklistItems
-      : selectNextUncoveredChecklistItems(studySet, count);
-
-  const context =
-    targetItems.length > 0
-      ? retrieveMaterialContextForChecklist(studySet, targetItems)
-      : buildMaterialContext(studySet);
-
-  if (!context.trim()) {
-    throw new Error('Tambahkan materi atau isi topik belajar terlebih dahulu sebelum membuat soal.');
-  }
-
-  const likertMeta = getLikertMeta(likertLevel);
-  const selectedIndObjs = VARIABILITY_INDICATORS.filter((v) => activeIndicators.includes(v.id));
-  const indicatorBlock = selectedIndObjs
-    .map((ind) => `- [${ind.id}] ${ind.titleEn}: ${ind.promptDirective}`)
-    .join('\n');
-
-  const existingStems = studySet.questions
-    .slice(-15)
-    .map((q, i) => `${i + 1}. ${q.question.slice(0, 110)}`)
-    .join('\n');
-
-  const checklistMandate =
-    targetItems.length > 0
-      ? `\nMANDATORY SYLLABUS CHECKLIST COVERAGE (${targetItems.length} UNCOVERED ITEMS FROM STUDY GUIDE ARCHITECT):
-You MUST distribute the ${count} questions so EVERY target checklist item below is tested without skipping any substance:
-${targetItems
-  .map(
-    (item) =>
-      `- [${item.id}] (${item.sectionTitle}) ${item.topic} — Konsep kunci: ${item.keyConcepts.join(', ')}`
-  )
-  .join('\n')}
-Include "coveredChecklistIds": ["chk-..."] on EACH question referencing the checklist item ID(s) it tests.`
-      : '';
-
-  const systemPrompt = `You are an expert adaptive assessment designer.
-${buildLanguageInstruction(studySet.language)}
-
-DIFFICULTY CALIBRATION (Likert Scale ${likertLevel}/6 — ${likertMeta.labelEn}):
-Target Level Description: ${likertMeta.shortDescEn}
-
-MANDATORY VARIABILITY INDICATORS (${selectedIndObjs.length}/10 ACTIVE):
-Because higher difficulty requires rich structural and cognitive variety, you MUST actively weave the following variability indicators across the generated questions and ensure no two questions share the same framing:
-${indicatorBlock || '- Ensure clear conceptual variation across questions.'}
-${checklistMandate}
-
-OUTPUT FORMAT:
-Return ONLY valid JSON (no markdown commentary) with this exact structure.
-CRITICAL FOR ACCURACY: Always fill "reasoningScratchpad" FIRST before writing "options" and "correctIndex" so all multi-step logic or calculations are verified before picking the answer key:
-{
-  "questions": [
-    {
-      "reasoningScratchpad": "Step-by-step logical derivation / calculation check proving exactly why one option is uniquely true and why each distractor fails",
-      "question": "Question text...",
-      "options": ["Option 1", "Option 2", "Option 3", "Option 4"],
-      "correctIndex": 0,
-      "explanationBullets": [
-        "Concise point 1 explaining why the correct answer works",
-        "Concise point 2 contrasting key mechanism or misconception"
-      ],
-      "glossaryTerms": [
-        { "term": "exact keyword appearing in question or explanation", "definition": "clear 1-2 sentence definition" }
-      ],
-      "appliedIndicators": ["bloom_depth", "scenario_framing"],
-      "coveredChecklistIds": ["chk-1"],
-      "visualGraph": null
-    }
-  ]
+interface RawAiQuestion {
+  reasoningScratchpad?: string;
+  question?: string;
+  options?: unknown[];
+  correctIndex?: number;
+  explanationBullets?: unknown[];
+  glossaryTerms?: Array<{ term?: string; definition?: string }>;
+  appliedIndicators?: VariabilityIndicatorId[];
+  coveredChecklistIds?: string[];
+  visualGraph?: ScientificGraphSpec | null;
 }
 
-Rules:
-- Exactly 4 options per question. Vary correctIndex across 0, 1, 2, 3.
-- Every glossaryTerms[].term MUST be an exact case-insensitive substring found in the question or explanationBullets.
-- appliedIndicators MUST be a subset of the active indicator IDs listed above.
-- Optional visualGraph: For Math, Physics, Chemistry, Biology, or Economics questions where a curve, Diagram Kartesius (4-quadrant coordinate plane), function plot, titration curve, velocity-time chart, or comparison bar chart genuinely clarifies the problem, set "visualGraph" to:
-  {
-    "chartType": "function_plot" | "cartesian" | "line_chart" | "bar_chart" | "scatter_chart",
-    "title": "Chart title",
-    "caption": "Short note",
-    "xLabel": "X axis (unit)",
-    "yLabel": "Y axis (unit)",
-    "xMin": -10, "xMax": 10, "yMin": -10, "yMax": 10,
-    "functions": [{ "expr": "2*x - 1", "label": "y = 2x - 1", "color": "#C4A5E8" }],
-    "series": [{ "label": "Koordinat", "points": [{ "x": 3, "y": 5, "label": "A(3,5)" }] }],
-    "markers": [{ "x": 1, "y": 1, "label": "Titik Potong" }]
-  }
-  For Diagram Kartesius, use "chartType": "cartesian" with symmetric negative-to-positive bounds (e.g. -10..10). Allowed math functions in expr: sin, cos, tan, sqrt, abs, log, ln, exp, pi, e, ^, +, -, *, /. Otherwise keep visualGraph as null.`;
-
-  const userPrompt = `Generate ${count} unique multiple-choice questions at Likert difficulty ${likertLevel}/6 from this study context:
-
-${context}
-
-${
-  existingStems
-    ? `Avoid repeating or paraphrasing these existing questions:\n${existingStems}`
-    : ''
-}`;
-
-  const result = await callCoarenaWithFailover({
-    slots: params.slots,
-    activeSlotIndex: params.activeSlotIndex,
-    model: params.model,
-    temperature: likertLevel >= 4 ? 0.65 : 0.55,
-    maxTokens: 3800,
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
-    ],
-    onSlotsChange: params.onSlotsChange,
-    onActiveSlotChange: params.onActiveSlotChange,
-    onRotationNotice: params.onRotationNotice,
-  });
-
-  const parsed = extractJsonPayload<{
-    questions: Array<{
-      reasoningScratchpad?: string;
-      question: string;
-      options: string[];
-      correctIndex: number;
-      explanationBullets?: string[];
-      glossaryTerms?: Array<{ term: string; definition: string }>;
-      appliedIndicators?: VariabilityIndicatorId[];
-      coveredChecklistIds?: string[];
-      visualGraph?: ScientificGraphSpec | null;
-    }>;
-  }>(result.content);
-
-  if (!parsed?.questions || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
-    throw new Error('AI tidak mengembalikan array soal yang valid.');
-  }
-
+function normalizeAiQuestionList(params: {
+  rawList: RawAiQuestion[];
+  studySet: StudySet;
+  likertLevel: LikertLevel;
+  activeIndicators: VariabilityIndicatorId[];
+  targetItems: StudyGuideChecklistItem[];
+  requestId: string;
+  usedSlotIndex: number;
+  modelId: string;
+  modelThinking?: string;
+}): QuestionItem[] {
   const validIds = new Set(VARIABILITY_INDICATORS.map((v) => v.id));
   const checklistById = new Map<string, StudyGuideChecklistItem>(
-    (studySet.studyGuide?.checklist || []).map((item) => [item.id, item])
+    (params.studySet.studyGuide?.checklist || []).map((item) => [item.id, item])
   );
 
-  let normalized: QuestionItem[] = parsed.questions.map((raw, idx) => {
-    const opts = Array.isArray(raw.options) ? raw.options.slice(0, 4).map(String) : [];
-    while (opts.length < 4) opts.push(`Option ${opts.length + 1}`);
-    const correctIdx =
-      typeof raw.correctIndex === 'number' && raw.correctIndex >= 0 && raw.correctIndex <= 3
-        ? raw.correctIndex
-        : 0;
+  const normalized: QuestionItem[] = [];
+
+  params.rawList.forEach((raw, idx) => {
+    const qText = String(raw?.question || '').trim();
+    if (qText.length < 8) return;
+
+    const opts = Array.isArray(raw.options)
+      ? raw.options
+          .map((o) => String(o ?? '').trim())
+          .filter(Boolean)
+          .slice(0, 4)
+      : [];
+    if (opts.length < 2) return;
+    while (opts.length < 4) opts.push(`Pilihan ${opts.length + 1}`);
+
+    const rawIdx = typeof raw.correctIndex === 'number' ? Math.round(raw.correctIndex) : 0;
+    const correctIdx = rawIdx >= 0 && rawIdx <= 3 ? rawIdx : 0;
 
     const applied = Array.isArray(raw.appliedIndicators)
       ? raw.appliedIndicators.filter((id) => validIds.has(id))
@@ -641,7 +975,8 @@ ${
     const rawChecklistIds = Array.isArray(raw.coveredChecklistIds)
       ? raw.coveredChecklistIds.filter((cid) => typeof cid === 'string' && checklistById.has(cid))
       : [];
-    const fallbackItem = targetItems.length > 0 ? targetItems[idx % targetItems.length] : undefined;
+    const fallbackItem =
+      params.targetItems.length > 0 ? params.targetItems[idx % params.targetItems.length] : undefined;
     const resolvedChecklistIds =
       rawChecklistIds.length > 0
         ? rawChecklistIds
@@ -662,53 +997,591 @@ ${
         ? raw.visualGraph
         : undefined;
 
-    return {
+    const scratchpad =
+      typeof raw.reasoningScratchpad === 'string' ? raw.reasoningScratchpad.trim() : undefined;
+
+    const bullets = Array.isArray(raw.explanationBullets)
+      ? raw.explanationBullets.map((b) => String(b ?? '').trim()).filter(Boolean)
+      : [];
+    if (bullets.length === 0 && scratchpad) {
+      bullets.push(scratchpad.slice(0, 280));
+    }
+
+    normalized.push({
       id: `q-ai-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-      question: String(raw.question || '').trim(),
+      question: qText,
       options: [opts[0], opts[1], opts[2], opts[3]],
       correctIndex: correctIdx,
-      explanationBullets: Array.isArray(raw.explanationBullets)
-        ? raw.explanationBullets.map(String).filter(Boolean)
-        : [],
+      explanationBullets: bullets,
       glossaryTerms: Array.isArray(raw.glossaryTerms)
         ? raw.glossaryTerms
             .filter((g) => g && g.term && g.definition)
             .map((g) => ({ term: String(g.term), definition: String(g.definition) }))
         : [],
-      difficultyLikert: likertLevel,
-      activeIndicators: applied.length > 0 ? applied : activeIndicators.slice(0, 4),
+      difficultyLikert: params.likertLevel,
+      activeIndicators: applied.length > 0 ? applied : params.activeIndicators.slice(0, 4),
       visualGraph: validGraph,
-      coarenaRequestId: result.requestId,
-      generatedBySlot: result.usedSlotIndex,
-      modelId: result.modelId,
+      coarenaRequestId: params.requestId,
+      generatedBySlot: params.usedSlotIndex,
+      modelId: params.modelId,
       userAnswerIndex: null,
       userRating: null,
       coveredChecklistIds: resolvedChecklistIds,
       coveredChecklistLabels: resolvedChecklistLabels,
-    };
+      reasoningScratchpad: scratchpad || undefined,
+      modelThinking: params.modelThinking?.trim() || undefined,
+    });
   });
 
-  // Blind Cross-Slot Verification for high-difficulty HOTS (Likert >= 4) when >= 2 healthy keys exist
-  const standbySlot = params.slots.find(
+  return normalized;
+}
+
+function parseQuestionsWithSalvage(rawContent: string): RawAiQuestion[] {
+  try {
+    const parsed = parseJsonResilient<{ questions?: RawAiQuestion[] } | RawAiQuestion[]>(rawContent);
+    if (Array.isArray(parsed)) {
+      return parsed;
+    }
+    if (Array.isArray(parsed?.questions) && parsed.questions.length > 0) {
+      return parsed.questions;
+    }
+  } catch {
+    // Fall through to object-by-object array salvage
+  }
+
+  const salvaged = salvageArrayItems<RawAiQuestion>(rawContent, 'questions');
+  return salvaged;
+}
+
+async function generateSingleQuestionSubBatch(params: {
+  studySet: StudySet;
+  context: string;
+  count: number;
+  likertLevel: LikertLevel;
+  activeIndicators: VariabilityIndicatorId[];
+  targetChecklistItems: StudyGuideChecklistItem[];
+  avoidStems: string[];
+  leanMode: boolean;
+  batchLabel?: string;
+  slots: ApiKeySlot[];
+  activeSlotIndex: number;
+  model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  availableModels?: CoarenaModel[];
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+  onTraceEvent?: (evt: GenerationTraceEvent) => void;
+  onStreamUpdate?: FailoverCallOptions['onStreamUpdate'];
+}): Promise<{ questions: QuestionItem[]; usedSlotIndex: number; requestId: string; modelId: string }> {
+  const { studySet, count, likertLevel, activeIndicators, targetChecklistItems, leanMode } = params;
+  const likertMeta = getLikertMeta(likertLevel);
+  const selectedIndObjs = VARIABILITY_INDICATORS.filter((v) => activeIndicators.includes(v.id));
+  const indicatorBlock = selectedIndObjs
+    .slice(0, leanMode ? 4 : 8)
+    .map((ind) => `- [${ind.id}] ${ind.titleEn}: ${ind.promptDirective}`)
+    .join('\n');
+
+  const checklistMandate =
+    targetChecklistItems.length > 0
+      ? `\nTARGET SYLLABUS TOPICS TO COVER:\n${targetChecklistItems
+          .map((item) => `- [${item.id}] (${item.sectionTitle}) ${item.topic}`)
+          .join('\n')}\nInclude "coveredChecklistIds": ["chk-..."] on each question.`
+      : '';
+
+  const schemaExample = leanMode
+    ? `{
+  "questions": [
+    {
+      "reasoningScratchpad": "1 sentence proving why the answer is uniquely correct",
+      "question": "Clear question stem",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correctIndex": 0,
+      "explanationBullets": ["Why the answer is correct", "Why key distractor fails"],
+      "glossaryTerms": [{ "term": "keyword", "definition": "short definition" }],
+      "appliedIndicators": ["bloom_depth"],
+      "coveredChecklistIds": ["chk-1"]
+    }
+  ]
+}`
+    : `{
+  "questions": [
+    {
+      "reasoningScratchpad": "Brief 1-2 sentence verification proving the unique right option",
+      "question": "Question text...",
+      "options": ["Option 1", "Option 2", "Option 3", "Option 4"],
+      "correctIndex": 0,
+      "explanationBullets": [
+        "Concise point 1 explaining why the correct answer works",
+        "Concise point 2 contrasting key mechanism or misconception"
+      ],
+      "glossaryTerms": [
+        { "term": "exact keyword in question or explanation", "definition": "1-2 sentence definition" }
+      ],
+      "appliedIndicators": ["bloom_depth", "scenario_framing"],
+      "coveredChecklistIds": ["chk-1"],
+      "visualGraph": null
+    }
+  ]
+}`;
+
+  const systemPrompt = `You are an expert adaptive assessment designer.
+${buildLanguageInstruction(studySet.language)}
+
+DIFFICULTY CALIBRATION (Likert ${likertLevel}/6 — ${likertMeta.labelEn}):
+${likertMeta.shortDescEn}
+
+VARIABILITY INDICATORS:
+${indicatorBlock || '- Ensure clear conceptual variation across questions.'}
+${checklistMandate}
+
+OUTPUT FORMAT — Return ONLY a single valid JSON object (no markdown fences, no commentary, escape backslashes like \\\\frac in LaTeX):
+${schemaExample}
+
+Rules:
+- Exactly 4 options per question. Vary correctIndex across 0, 1, 2, 3.
+- Every glossaryTerms[].term MUST appear in the question or explanationBullets.
+- Keep strings concise so JSON never truncates.${
+    leanMode
+      ? '\n- Do NOT include visualGraph or overly long prose.'
+      : '\n- Keep visualGraph as null unless a math/science plot genuinely clarifies the question (allowed chartType: function_plot, cartesian, line_chart, bar_chart, scatter_chart).'
+  }`;
+
+  const avoidBlock =
+    params.avoidStems.length > 0
+      ? `\nAvoid repeating or paraphrasing these existing questions:\n${params.avoidStems
+          .slice(-14)
+          .map((s, i) => `${i + 1}. ${s.slice(0, 100)}`)
+          .join('\n')}`
+      : '';
+
+  const userPrompt = `Generate ${count} unique multiple-choice question(s) at Likert ${likertLevel}/6 from this study context:\n\n${params.context.slice(
+    0,
+    leanMode ? 10500 : 18500
+  )}${avoidBlock}`;
+
+  const batchLabel = params.batchLabel || `${count} soal`;
+
+  params.onTraceEvent?.({
+    id: makeTraceId(),
+    timestamp: Date.now(),
+    phase: 'dispatch',
+    slotIndex: params.activeSlotIndex,
+    modelId: resolveModelForSlot(params.activeSlotIndex, params.model, params.slotModelOverrides),
+    batchLabel,
+    title: `Mengirim ${batchLabel} (${leanMode ? 'Mode Ringkas' : 'Streaming SSE'})`,
+    detail: `Memulai generasi melalui Slot ${params.activeSlotIndex} pada tingkat kesulitan Likert ${likertLevel}/6.`,
+  });
+
+  const result = await callCoarenaWithFailover({
+    slots: params.slots,
+    activeSlotIndex: params.activeSlotIndex,
+    model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
+    availableModels: params.availableModels,
+    allowModelFallback: true,
+    preferLightweightFallback: leanMode,
+    temperature: likertLevel >= 4 ? 0.6 : 0.5,
+    maxTokens: leanMode ? 2400 : 3800,
+    useJsonMode: true,
+    stream: true,
+    onStreamUpdate: params.onStreamUpdate,
+    onTraceEvent: params.onTraceEvent,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+    onSlotsChange: params.onSlotsChange,
+    onActiveSlotChange: params.onActiveSlotChange,
+    onRotationNotice: params.onRotationNotice,
+  });
+
+  if (result.thinking) {
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'stream_thinking',
+      slotIndex: result.usedSlotIndex,
+      modelId: result.modelId,
+      batchLabel,
+      title: `Jejak berpikir model tertangkap (${result.thinking.length} karakter)`,
+      detail: result.thinking.slice(0, 220),
+      latencyMs: result.latencyMs,
+    });
+  }
+
+  let rawQuestions = parseQuestionsWithSalvage(result.content);
+
+  // Tier 2: AI JSON Repair pass if 0 questions salvaged
+  if (rawQuestions.length === 0) {
+    params.onRotationNotice?.(
+      'Output JSON soal terpotong/tidak valid — menjalankan pemulihan JSON otomatis...'
+    );
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'parse_repair',
+      slotIndex: result.usedSlotIndex,
+      modelId: result.modelId,
+      batchLabel,
+      title: 'Output terpotong — menjalankan Agen Perbaikan JSON (Tier 2)',
+      detail: 'Memanfaatkan slot cadangan suhu rendah untuk menormalkan struktur JSON.',
+    });
+    const repaired = await repairJsonWithAi<{ questions?: RawAiQuestion[] }>({
+      rawText: result.content,
+      schemaHint:
+        '{"questions":[{"reasoningScratchpad":"string","question":"string","options":["A","B","C","D"],"correctIndex":0,"explanationBullets":["string"],"glossaryTerms":[{"term":"string","definition":"string"}]}]}',
+      slots: params.slots,
+      preferredSlotIndex: result.usedSlotIndex,
+      model: params.model,
+      slotModelOverrides: params.slotModelOverrides,
+      maxTokens: 2800,
+      onSlotsChange: params.onSlotsChange,
+      onActiveSlotChange: params.onActiveSlotChange,
+      onRotationNotice: params.onRotationNotice,
+    });
+    if (repaired && Array.isArray(repaired.questions)) {
+      rawQuestions = repaired.questions;
+    } else {
+      rawQuestions = salvageArrayItems<RawAiQuestion>(result.content, 'questions');
+    }
+  }
+
+  const normalized = normalizeAiQuestionList({
+    rawList: rawQuestions,
+    studySet,
+    likertLevel,
+    activeIndicators,
+    targetItems: targetChecklistItems,
+    requestId: result.requestId,
+    usedSlotIndex: result.usedSlotIndex,
+    modelId: result.modelId,
+    modelThinking: result.thinking,
+  });
+
+  params.onTraceEvent?.({
+    id: makeTraceId(),
+    timestamp: Date.now(),
+    phase: normalized.length > 0 ? 'complete' : 'parse_repair',
+    slotIndex: result.usedSlotIndex,
+    modelId: result.modelId,
+    batchLabel,
+    title: `${normalized.length}/${count} soal selesai via Slot ${result.usedSlotIndex}`,
+    detail: `Model ${result.modelId} merespons dalam ${(result.latencyMs / 1000).toFixed(1)}d.`,
+    latencyMs: result.latencyMs,
+  });
+
+  return {
+    questions: normalized.slice(0, count),
+    usedSlotIndex: result.usedSlotIndex,
+    requestId: result.requestId,
+    modelId: result.modelId,
+  };
+}
+
+export async function generateAdaptiveQuestions(params: {
+  studySet: StudySet;
+  count: number;
+  likertLevel: LikertLevel;
+  activeIndicators: VariabilityIndicatorId[];
+  targetChecklistItems?: StudyGuideChecklistItem[];
+  slots: ApiKeySlot[];
+  activeSlotIndex: number;
+  model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  availableModels?: CoarenaModel[];
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+  onTraceEvent?: (evt: GenerationTraceEvent) => void;
+  onLiveThinking?: (text: string) => void;
+}): Promise<{ questions: QuestionItem[]; usedSlotIndex: number; requestId: string }> {
+  const { studySet, count, likertLevel, activeIndicators } = params;
+
+  const targetItems =
+    params.targetChecklistItems && params.targetChecklistItems.length > 0
+      ? params.targetChecklistItems
+      : selectNextUncoveredChecklistItems(studySet, count);
+
+  const context =
+    targetItems.length > 0
+      ? retrieveMaterialContextForChecklist(studySet, targetItems)
+      : buildMaterialContext(studySet);
+
+  if (!context.trim()) {
+    throw new Error('Tambahkan materi atau isi topik belajar terlebih dahulu sebelum membuat soal.');
+  }
+
+  // Track latest slot state locally across concurrent/sequential batches so stale closures never occur
+  let liveSlots = refreshCooledDownSlots(params.slots);
+  let liveActiveSlot = params.activeSlotIndex;
+  const syncSlots = (next: ApiKeySlot[]) => {
+    // Merge status changes safely across parallel workers
+    liveSlots = liveSlots.map((prev) => {
+      const updated = next.find((n) => n.slotIndex === prev.slotIndex);
+      return updated ?? prev;
+    });
+    params.onSlotsChange(liveSlots);
+  };
+  const syncActiveSlot = (idx: number) => {
+    liveActiveSlot = idx;
+    params.onActiveSlotChange(idx);
+  };
+
+  const configuredCount = liveSlots.filter((s) => s.apiKey.trim().length > 0).length;
+  if (configuredCount === 0) {
+    throw new Error(
+      'Belum ada API key Coarena yang diisi. Buka pengaturan API Keys (maks. 6 key) untuk menambahkan minimal 1 key.'
+    );
+  }
+
+  const healthyRanked = rankHealthySlots(
+    liveSlots,
+    liveActiveSlot,
+    params.model,
+    params.slotModelOverrides
+  );
+
+  // Split requests > 4 into safe chunks (max 4 questions per call)
+  const chunkSizes: number[] = [];
+  let remaining = Math.max(1, count);
+  while (remaining > 0) {
+    const chunk = Math.min(4, remaining);
+    chunkSizes.push(chunk);
+    remaining -= chunk;
+  }
+
+  const avoidStems = studySet.questions.slice(-16).map((q) => q.question);
+  const thinkingSegmentsBySlot: Record<number, string> = {};
+  const emitLiveThinkingMerged = (evt: {
+    thinkingText: string;
+    contentPreview: string;
+    slotIndex: number;
+    modelId: string;
+  }) => {
+    if (!params.onLiveThinking) return;
+    if (evt.thinkingText) {
+      thinkingSegmentsBySlot[evt.slotIndex] = `[Slot ${evt.slotIndex} · ${evt.modelId}]\n${evt.thinkingText}`;
+    } else if (evt.contentPreview) {
+      thinkingSegmentsBySlot[evt.slotIndex] = `[Slot ${evt.slotIndex} · ${evt.modelId} — menyusun JSON]\n${evt.contentPreview}`;
+    }
+    params.onLiveThinking(Object.values(thinkingSegmentsBySlot).join('\n\n---\n\n'));
+  };
+
+  const batchResults: QuestionItem[][] = chunkSizes.map(() => []);
+  let lastUsedSlot = liveActiveSlot;
+  let lastRequestId = '';
+
+  const runChunkWorker = async (bIdx: number, assignedSlotIndex: number) => {
+    const batchTarget = chunkSizes[bIdx];
+    const batchChecklist = targetItems.slice(
+      (bIdx * 4) % Math.max(1, targetItems.length),
+      ((bIdx * 4) % Math.max(1, targetItems.length)) + batchTarget
+    );
+    const batchLabel =
+      chunkSizes.length > 1 ? `Batch ${bIdx + 1}/${chunkSizes.length} (${batchTarget} soal)` : `${batchTarget} soal`;
+
+    let batchQuestions: QuestionItem[] = [];
+
+    try {
+      const res = await generateSingleQuestionSubBatch({
+        studySet,
+        context,
+        count: batchTarget,
+        likertLevel,
+        activeIndicators,
+        targetChecklistItems: batchChecklist,
+        avoidStems,
+        leanMode: false,
+        batchLabel,
+        slots: liveSlots,
+        activeSlotIndex: assignedSlotIndex,
+        model: params.model,
+        slotModelOverrides: params.slotModelOverrides,
+        availableModels: params.availableModels,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
+        onRotationNotice: params.onRotationNotice,
+        onTraceEvent: params.onTraceEvent,
+        onStreamUpdate: emitLiveThinkingMerged,
+      });
+      batchQuestions = res.questions;
+      lastUsedSlot = res.usedSlotIndex;
+      lastRequestId = res.requestId;
+    } catch {
+      batchQuestions = [];
+    }
+
+    // Tier 3: Adaptive Split-Batch Halving (e.g., 4 -> 2+2 or 2 -> 1+1) with leanMode + lightweight model preference
+    const shortfall = batchTarget - batchQuestions.length;
+    if (shortfall > 0) {
+      const subSize = Math.max(1, Math.ceil(shortfall / 2));
+      const subCounts = shortfall > 1 ? [subSize, shortfall - subSize].filter((n) => n > 0) : [1];
+      if (batchQuestions.length === 0) {
+        params.onRotationNotice?.(
+          `Batch ${batchTarget} soal dipecah ke mode ringkas (${subCounts.join(' + ')}) agar JSON stabil...`
+        );
+        params.onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'model_fallback',
+          slotIndex: assignedSlotIndex,
+          batchLabel,
+          title: `Pemecahan batch adaptif (${subCounts.join(' + ')})`,
+          detail: 'Mengaktifkan mode ringkas dan rantai model ringan cadangan.',
+        });
+      }
+
+      for (const sc of subCounts) {
+        try {
+          const subRes = await generateSingleQuestionSubBatch({
+            studySet,
+            context,
+            count: sc,
+            likertLevel,
+            activeIndicators,
+            targetChecklistItems: batchChecklist,
+            avoidStems: [...avoidStems, ...batchQuestions.map((q) => q.question)],
+            leanMode: true,
+            batchLabel: `${batchLabel} · Sub ${sc}`,
+            slots: liveSlots,
+            activeSlotIndex: assignedSlotIndex,
+            model: params.model,
+            slotModelOverrides: params.slotModelOverrides,
+            availableModels: params.availableModels,
+            onSlotsChange: syncSlots,
+            onActiveSlotChange: syncActiveSlot,
+            onRotationNotice: params.onRotationNotice,
+            onTraceEvent: params.onTraceEvent,
+            onStreamUpdate: emitLiveThinkingMerged,
+          });
+          batchQuestions = [...batchQuestions, ...subRes.questions];
+          lastUsedSlot = subRes.usedSlotIndex;
+          lastRequestId = subRes.requestId;
+        } catch {
+          // Proceed to next sub-batch or Tier 4 local fallback
+        }
+      }
+    }
+
+    batchResults[bIdx] = batchQuestions;
+  };
+
+  // True Multi-Key Pooling: Round-Robin + Concurrency-Bounded Parallel Workers when multiple chunks & slots exist
+  if (chunkSizes.length > 1 && healthyRanked.length >= 2) {
+    const concurrency = Math.min(3, healthyRanked.length, chunkSizes.length);
+    const roundRobinPreview = chunkSizes
+      .map((_, bIdx) => `B${bIdx + 1}→Slot ${healthyRanked[bIdx % healthyRanked.length].slotIndex}`)
+      .join(' · ');
+
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'parallel',
+      title: `Eksekusi paralel ${concurrency} worker lintas ${healthyRanked.length} API key`,
+      detail: `Distribusi round-robin: ${roundRobinPreview}`,
+    });
+
+    let cursor = 0;
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (cursor < chunkSizes.length) {
+        const bIdx = cursor++;
+        const assignedSlot = healthyRanked[bIdx % healthyRanked.length].slotIndex;
+        await runChunkWorker(bIdx, assignedSlot);
+      }
+    });
+    await Promise.all(workers);
+  } else {
+    // Single batch or single healthy key: round-robin if healthy keys > 1
+    for (let bIdx = 0; bIdx < chunkSizes.length; bIdx++) {
+      const assignedSlot =
+        healthyRanked.length > 0
+          ? healthyRanked[bIdx % healthyRanked.length].slotIndex
+          : liveActiveSlot;
+      await runChunkWorker(bIdx, assignedSlot);
+    }
+  }
+
+  const rawCollected = batchResults.flat();
+
+  // Semantic Deduplication across parallel/sequential batches & existing studySet questions
+  const { kept: dedupedQuestions, droppedCount } = filterSemanticDuplicates(
+    rawCollected,
+    studySet.questions,
+    0.62
+  );
+  if (droppedCount > 0) {
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'dedupe',
+      title: `Deduplikasi semantik menyaring ${droppedCount} soal yang terlalu mirip`,
+      detail: `Memastikan seluruh soal memiliki variasi konsep & stem yang berbeda.`,
+    });
+  }
+
+  // Tier 4: Deterministic Local Fallback for any remaining shortfall
+  let finalQuestions = dedupedQuestions.slice(0, count);
+  if (finalQuestions.length < count) {
+    const missing = count - finalQuestions.length;
+    const localFill = buildLocalQuestionsFallback({
+      studySet,
+      count: missing,
+      likertLevel,
+      activeIndicators,
+      targetChecklistItems: targetItems,
+    });
+    finalQuestions = [...finalQuestions, ...localFill];
+    params.onRotationNotice?.(
+      finalQuestions.length === missing
+        ? `Model/API key gagal menghasilkan JSON soal — ${missing} soal disusun lewat Cadangan Lokal agar latihan tetap berjalan.`
+        : `${missing} soal tambahan dilengkapi lewat Cadangan Lokal karena sebagian batch AI gagal.`
+    );
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'local_fallback',
+      title: `${missing} soal disusun oleh Cadangan Lokal`,
+      detail: 'Menggunakan 4 arketipe soal berbasis konsep, isian analitis, mekanisme, & kontras dari materi.',
+    });
+  }
+
+  // Non-blocking Blind Cross-Slot Verification for high-difficulty HOTS (Likert >= 4) on small AI batches
+  const aiOnly = finalQuestions.filter((q) => !q.isLocalFallback);
+  const standbySlot = liveSlots.find(
     (s) =>
-      s.slotIndex !== result.usedSlotIndex &&
+      s.slotIndex !== lastUsedSlot &&
       s.apiKey.trim().length > 0 &&
       s.status !== 'invalid' &&
       s.status !== 'exhausted'
   );
-  if (likertLevel >= 4 && standbySlot && normalized.length > 0) {
+  if (likertLevel >= 4 && standbySlot && aiOnly.length > 0 && aiOnly.length <= 4) {
     try {
-      const blindPayload = normalized.map((q, idx) => ({
+      params.onTraceEvent?.({
+        id: makeTraceId(),
+        timestamp: Date.now(),
+        phase: 'verify_hots',
+        slotIndex: standbySlot.slotIndex,
+        modelId: resolveModelForSlot(standbySlot.slotIndex, params.model, params.slotModelOverrides),
+        title: `Verifikasi silang blind HOTS oleh Slot ${standbySlot.slotIndex}`,
+        detail: `Mengecek ulang ${aiOnly.length} soal Likert ${likertLevel}/6 tanpa melihat kunci asli.`,
+      });
+
+      const blindPayload = aiOnly.map((q, idx) => ({
         index: idx,
         question: q.question,
         options: q.options,
       }));
       const verifyRes = await callCoarenaWithFailover({
-        slots: params.slots,
+        slots: liveSlots,
         activeSlotIndex: standbySlot.slotIndex,
         model: params.model,
+        slotModelOverrides: params.slotModelOverrides,
+        availableModels: params.availableModels,
+        allowModelFallback: false,
         temperature: 0.15,
-        maxTokens: 2000,
+        maxTokens: 1800,
+        useJsonMode: true,
         messages: [
           {
             role: 'system',
@@ -718,10 +1591,10 @@ Return ONLY valid JSON:
   "checks": [
     {
       "index": 0,
-      "derivation": "Step-by-step solution checking every option",
+      "derivation": "Brief step-by-step verification",
       "chosenIndex": 0,
       "isAmbiguous": false,
-      "note": "Brief justification if an option is flawed or unambiguous"
+      "note": "Brief justification if corrected"
     }
   ]
 }`,
@@ -731,14 +1604,14 @@ Return ONLY valid JSON:
             content: `Verify these ${blindPayload.length} questions:\n${JSON.stringify(blindPayload)}`,
           },
         ],
-        onSlotsChange: params.onSlotsChange,
+        onSlotsChange: syncSlots,
         onActiveSlotChange: () => {
           // Keep user's primary active slot intact
         },
         onRotationNotice: params.onRotationNotice,
       });
 
-      const verifyParsed = extractJsonPayload<{
+      const verifyParsed = parseJsonResilient<{
         checks?: Array<{
           index: number;
           derivation?: string;
@@ -749,31 +1622,55 @@ Return ONLY valid JSON:
       }>(verifyRes.content);
 
       if (Array.isArray(verifyParsed?.checks)) {
-        normalized = normalized.map((q, idx) => {
+        const aiIds = new Set(aiOnly.map((q) => q.id));
+        let aiCounter = 0;
+        let correctedCount = 0;
+        finalQuestions = finalQuestions.map((q) => {
+          if (!aiIds.has(q.id)) return q;
+          const idx = aiCounter++;
           const chk = verifyParsed.checks!.find((c) => c.index === idx);
           if (!chk || typeof chk.chosenIndex !== 'number') return q;
-          if (chk.chosenIndex >= 0 && chk.chosenIndex <= 3 && chk.chosenIndex !== q.correctIndex && !chk.isAmbiguous) {
+          const derivationText = chk.derivation?.trim() || chk.note?.trim();
+          if (
+            chk.chosenIndex >= 0 &&
+            chk.chosenIndex <= 3 &&
+            chk.chosenIndex !== q.correctIndex &&
+            !chk.isAmbiguous
+          ) {
+            correctedCount++;
             return {
               ...q,
               correctIndex: chk.chosenIndex,
+              verificationDerivation: derivationText,
               explanationBullets: [
                 ...(chk.note ? [`[Verifikasi Silang] ${chk.note}`] : []),
                 ...q.explanationBullets,
               ],
             };
           }
-          return q;
+          return derivationText ? { ...q, verificationDerivation: derivationText } : q;
+        });
+
+        params.onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'verify_hots',
+          slotIndex: verifyRes.usedSlotIndex,
+          modelId: verifyRes.modelId,
+          title: `Verifikasi HOTS selesai (${correctedCount} kunci dikoreksi)`,
+          detail: `Derivasi verifikasi tersimpan pada masing-masing soal.`,
+          latencyMs: verifyRes.latencyMs,
         });
       }
     } catch {
-      // Blind cross-check is a non-blocking safeguard; keep author questions on timeout/failure
+      // Blind cross-check is strictly non-blocking
     }
   }
 
   return {
-    questions: normalized,
-    usedSlotIndex: result.usedSlotIndex,
-    requestId: result.requestId,
+    questions: finalQuestions,
+    usedSlotIndex: lastUsedSlot,
+    requestId: lastRequestId,
   };
 }
 
@@ -783,6 +1680,7 @@ export async function generateParaphrasedRemedialQuestion(params: {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
+  slotModelOverrides?: SlotModelOverrides;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -792,13 +1690,13 @@ export async function generateParaphrasedRemedialQuestion(params: {
   const systemPrompt = `You are an adaptive remediation tutor creating a reinforcement follow-up question.
 ${buildLanguageInstruction(studySet.language)}
 
-The student just answered the original question INCORRECTLY. You MUST generate 1 NEW question testing the EXACT SAME core concept/learning objective, following these strict rules:
-1. PARAPHRASE COMPLETELY: Rewrite the scenario, sentence structure, and option wording from a fresh angle so the student cannot rely on surface memorization.
-2. CHANGE NUMBERS & QUANTITIES: If the original question contains ANY numbers, percentages, volumes, temperatures, pH, counts, timings, ratios, or calculations, you MUST change those numerical values to fresh realistic numbers and accurately recalculate the correct answer and distractors.
-3. Preserve difficulty level Likert ${originalQuestion.difficultyLikert}/6 and apply variability indicators: ${originalQuestion.activeIndicators.join(', ')}.
-4. Return ONLY valid JSON matching (fill "reasoningScratchpad" FIRST so recalculated numbers and correctIndex are guaranteed accurate):
+The student just answered the original question INCORRECTLY. Generate 1 NEW question testing the EXACT SAME core concept/learning objective:
+1. PARAPHRASE COMPLETELY: Rewrite scenario and option wording from a fresh angle.
+2. CHANGE NUMBERS & QUANTITIES: If the original question contains numbers, change them to fresh values and recalculate accurately.
+3. Preserve Likert ${originalQuestion.difficultyLikert}/6.
+4. Return ONLY valid JSON:
 {
-  "reasoningScratchpad": "Step-by-step recalculation with the new numbers proving the exact right option",
+  "reasoningScratchpad": "Brief recalculation proving the exact right option",
   "question": "Paraphrased question text...",
   "options": ["Option 1", "Option 2", "Option 3", "Option 4"],
   "correctIndex": 0,
@@ -816,8 +1714,10 @@ Explanation: ${originalQuestion.explanationBullets.join(' ')}`;
     slots: params.slots,
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
     temperature: 0.55,
     maxTokens: 1900,
+    useJsonMode: true,
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
@@ -827,26 +1727,29 @@ Explanation: ${originalQuestion.explanationBullets.join(' ')}`;
     onRotationNotice: params.onRotationNotice,
   });
 
-  const parsed = extractJsonPayload<{
-    question: string;
-    options: string[];
-    correctIndex: number;
-    explanationBullets?: string[];
-    glossaryTerms?: Array<{ term: string; definition: string }>;
+  const parsed = parseJsonResilient<{
+    reasoningScratchpad?: string;
+    question?: string;
+    options?: unknown[];
+    correctIndex?: number;
+    explanationBullets?: unknown[];
+    glossaryTerms?: Array<{ term?: string; definition?: string }>;
   }>(result.content);
 
-  const opts = Array.isArray(parsed.options) ? parsed.options.slice(0, 4).map(String) : [];
-  while (opts.length < 4) opts.push(`Option ${opts.length + 1}`);
-  const correctIdx =
-    typeof parsed.correctIndex === 'number' && parsed.correctIndex >= 0 && parsed.correctIndex <= 3
-      ? parsed.correctIndex
-      : 0;
+  const opts = Array.isArray(parsed.options)
+    ? parsed.options.slice(0, 4).map((o) => String(o ?? '').trim()).filter(Boolean)
+    : [];
+  while (opts.length < 4) opts.push(`Pilihan ${opts.length + 1}`);
+  const rawIdx = typeof parsed.correctIndex === 'number' ? Math.round(parsed.correctIndex) : 0;
+  const correctIdx = rawIdx >= 0 && rawIdx <= 3 ? rawIdx : 0;
 
   return {
     id: `q-rem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     question: String(parsed.question || originalQuestion.question).trim(),
     options: [opts[0], opts[1], opts[2], opts[3]],
     correctIndex: correctIdx,
+    reasoningScratchpad: parsed.reasoningScratchpad?.trim() || undefined,
+    modelThinking: result.thinking?.trim() || undefined,
     explanationBullets: Array.isArray(parsed.explanationBullets)
       ? parsed.explanationBullets.map(String).filter(Boolean)
       : originalQuestion.explanationBullets,
@@ -870,14 +1773,17 @@ Explanation: ${originalQuestion.explanationBullets.join(' ')}`;
 }
 
 function pickArchitectSlotIndex(slots: ApiKeySlot[], primarySlotIndex: number): number {
-  const healthy = slots.filter(
+  const healthy = refreshCooledDownSlots(slots).filter(
     (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid' && s.status !== 'exhausted'
   );
   const separate = healthy.find((s) => s.slotIndex !== primarySlotIndex);
-  return separate?.slotIndex ?? primarySlotIndex;
+  return separate?.slotIndex ?? healthy[0]?.slotIndex ?? primarySlotIndex;
 }
 
-function segmentAllMaterialsForArchitect(studySet: StudySet, maxCharsPerSegment = 13500): string[] {
+function segmentAllMaterialsForArchitect(
+  studySet: StudySet,
+  maxCharsPerSegment = 11500
+): string[] {
   const header = [
     studySet.title.trim() ? `Judul Study Set: ${studySet.title}` : '',
     studySet.promptTopic.trim() ? `Fokus Topik: ${studySet.promptTopic}` : '',
@@ -901,53 +1807,146 @@ function segmentAllMaterialsForArchitect(studySet: StudySet, maxCharsPerSegment 
   let cursor = 0;
   while (cursor < allText.length && segments.length < 6) {
     const slice = allText.slice(cursor, cursor + maxCharsPerSegment);
-    segments.push(
-      `${header}\n[Segmen Materi ${segments.length + 1}]\n${slice}`.trim()
-    );
+    segments.push(`${header}\n[Segmen Materi ${segments.length + 1}]\n${slice}`.trim());
     cursor += maxCharsPerSegment - 300;
   }
   return segments;
 }
 
-export async function generateStudyGuide(params: {
-  studySet: StudySet;
+interface RawStudyGuideSection {
+  title?: string;
+  summary?: string;
+  keyPoints?: unknown[];
+  glossary?: Array<{ term?: string; definition?: string }>;
+  checklistTopics?: Array<{
+    topic?: string;
+    keyConcepts?: unknown[];
+    sourceKeywords?: unknown[];
+    sourceSnippet?: string;
+  }>;
+}
+
+interface RawStudyGuidePayload {
+  overview?: string;
+  segmentSummary?: string;
+  sections?: RawStudyGuideSection[];
+}
+
+function parseStudyGuidePayloadWithSalvage(rawContent: string): RawStudyGuidePayload {
+  try {
+    const parsed = parseJsonResilient<RawStudyGuidePayload>(rawContent);
+    if (parsed && Array.isArray(parsed.sections) && parsed.sections.length > 0) {
+      return parsed;
+    }
+  } catch {
+    // Fall back to section-by-section salvage
+  }
+
+  const salvagedSections = salvageArrayItems<RawStudyGuideSection>(rawContent, 'sections');
+  return {
+    sections: salvagedSections,
+  };
+}
+
+function appendParsedSectionsToGuide(
+  rawSections: RawStudyGuideSection[],
+  allSections: StudyGuideSection[],
+  checklist: StudyGuideChecklistItem[]
+): void {
+  for (const s of rawSections) {
+    const title = String(s?.title || '').trim();
+    const summary = String(s?.summary || '').trim();
+    const keyPoints = Array.isArray(s?.keyPoints)
+      ? s.keyPoints.map((kp) => String(kp ?? '').trim()).filter(Boolean)
+      : [];
+
+    if (!title && !summary && keyPoints.length === 0) continue;
+
+    const secIdx = allSections.length;
+    const resolvedTitle = title || `Bagian ${secIdx + 1}`;
+    const glossary = Array.isArray(s.glossary)
+      ? s.glossary
+          .filter((g) => g && g.term && g.definition)
+          .map((g) => ({ term: String(g.term).trim(), definition: String(g.definition).trim() }))
+      : [];
+
+    allSections.push({
+      title: resolvedTitle,
+      summary: summary || keyPoints.slice(0, 2).join(' '),
+      keyPoints: keyPoints.length > 0 ? keyPoints : summary ? [summary.slice(0, 180)] : [],
+      glossary,
+    });
+
+    const topics =
+      Array.isArray(s.checklistTopics) && s.checklistTopics.length > 0
+        ? s.checklistTopics
+        : keyPoints.slice(0, 3).map((kp) => ({
+            topic: kp.slice(0, 110),
+            keyConcepts: [resolvedTitle],
+            sourceKeywords: kp
+              .split(/\s+/)
+              .filter((w) => w.length > 4)
+              .slice(0, 4),
+            sourceSnippet: kp,
+          }));
+
+    for (const t of topics) {
+      const topicStr = String(t?.topic || '').trim();
+      if (!topicStr) continue;
+      checklist.push({
+        id: `chk-${checklist.length + 1}`,
+        sectionIndex: secIdx,
+        sectionTitle: resolvedTitle,
+        topic: topicStr,
+        keyConcepts: Array.isArray(t.keyConcepts)
+          ? t.keyConcepts.map((c) => String(c ?? '').trim()).filter(Boolean)
+          : [resolvedTitle],
+        sourceKeywords: Array.isArray(t.sourceKeywords)
+          ? t.sourceKeywords.map((k) => String(k ?? '').trim()).filter(Boolean)
+          : [],
+        sourceSnippet: t.sourceSnippet ? String(t.sourceSnippet) : undefined,
+      });
+    }
+  }
+}
+
+async function generateStudyGuideChunkResilient(params: {
+  segmentText: string;
+  segmentIndex: number;
+  totalSegments: number;
+  language: StudyLanguage;
+  leanMode: boolean;
   slots: ApiKeySlot[];
-  activeSlotIndex: number;
+  preferredSlot: number;
   model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  availableModels?: CoarenaModel[];
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
-  onProgress?: (message: string) => void;
-}): Promise<StudyGuideData> {
-  const segments = segmentAllMaterialsForArchitect(params.studySet);
-  if (segments.length === 0) {
-    throw new Error('Tambahkan materi atau topik terlebih dahulu untuk membuat Study Guide.');
-  }
-
-  const architectSlotIdx = pickArchitectSlotIndex(params.slots, params.activeSlotIndex);
-  const fingerprint = computeMaterialFingerprint(params.studySet);
-  const keepPrimarySlot = () => {
-    // Separate Study-Guide Architect agent does not overwrite user's active Question-Generator slot
-  };
-
-  if (segments.length === 1) {
-    params.onProgress?.(
-      `Agen Arsitek (Slot ${architectSlotIdx}) menyusun Study Guide & Checklist acuan materi...`
-    );
-    const result = await callCoarenaWithFailover({
-      slots: params.slots,
-      activeSlotIndex: architectSlotIdx,
-      model: params.model,
-      temperature: 0.35,
-      maxTokens: 3600,
-      messages: [
-        {
-          role: 'system',
-          content: `You are an independent Study Guide Architect Agent whose job is to ensure 100% of the study material is mapped into an authoritative curriculum syllabus & checklist so zero concepts are skipped when quiz questions are generated.
-${buildLanguageInstruction(params.studySet.language)}
-Return ONLY valid JSON:
-{
-  "overview": "2-3 sentence executive summary of the entire material",
+  onTraceEvent?: (evt: GenerationTraceEvent) => void;
+  onStreamUpdate?: FailoverCallOptions['onStreamUpdate'];
+}): Promise<{
+  overview?: string;
+  sections: RawStudyGuideSection[];
+  usedSlotIndex: number;
+  modelId: string;
+  requestId: string;
+}> {
+  const schemaBlock = params.leanMode
+    ? `{
+  "overview": "1-2 sentence summary",
+  "sections": [
+    {
+      "title": "Section title",
+      "summary": "Clear concise paragraph",
+      "keyPoints": ["Bullet 1", "Bullet 2", "Bullet 3"],
+      "glossary": [{ "term": "Keyword", "definition": "Short definition" }]
+    }
+  ]
+}`
+    : `{
+  "overview": "2 sentence executive summary of the material",
   "sections": [
     {
       "title": "Section title",
@@ -956,206 +1955,276 @@ Return ONLY valid JSON:
       "glossary": [{ "term": "Keyword", "definition": "Concise definition" }],
       "checklistTopics": [
         {
-          "topic": "Specific concept / competency to verify in Smart Study",
+          "topic": "Specific concept to verify in Smart Study",
           "keyConcepts": ["sub-concept 1", "sub-concept 2"],
-          "sourceKeywords": ["keyword1", "keyword2", "keyword3"],
-          "sourceSnippet": "1-sentence anchor from the material"
+          "sourceKeywords": ["keyword1", "keyword2"]
         }
       ]
     }
   ]
-}
+}`;
+
+  const systemPrompt = `You are a Study Guide Architect Agent mapping study material into a structured syllabus.
+${buildLanguageInstruction(params.language)}
+Return ONLY a single valid JSON object (no markdown fences, no commentary, escape backslashes like \\\\frac in math):
+${schemaBlock}
 Rules:
-- Cover ALL parts of the material from beginning to end (create 4 to 7 sections).
-- Create 2 to 4 granular checklistTopics per section (around 8–20 total checklist items) so Smart Study can verify every concept across the material.`,
-        },
-        {
-          role: 'user',
-          content: `Build a complete, zero-omission Study Guide + Syllabus Checklist from:\n\n${segments[0]}`,
-        },
-      ],
-      onSlotsChange: params.onSlotsChange,
-      onActiveSlotChange: keepPrimarySlot,
-      onRotationNotice: params.onRotationNotice,
-    });
+- Create ${params.leanMode ? '2 to 4 concise' : '3 to 6 thorough'} sections covering the material evenly.
+- ${params.leanMode ? 'Keep summaries & bullets crisp so JSON never truncates.' : 'Include 2-3 checklistTopics per section.'}`;
 
-    const parsed = extractJsonPayload<{
-      overview: string;
-      sections: Array<{
-        title: string;
-        summary: string;
-        keyPoints: string[];
-        glossary?: Array<{ term: string; definition: string }>;
-        checklistTopics?: Array<{
-          topic: string;
-          keyConcepts?: string[];
-          sourceKeywords?: string[];
-          sourceSnippet?: string;
-        }>;
-      }>;
-    }>(result.content);
+  const result = await callCoarenaWithFailover({
+    slots: params.slots,
+    activeSlotIndex: params.preferredSlot,
+    model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
+    availableModels: params.availableModels,
+    allowModelFallback: true,
+    preferLightweightFallback: params.leanMode,
+    temperature: 0.3,
+    maxTokens: params.leanMode ? 2800 : 4200,
+    useJsonMode: true,
+    stream: true,
+    onStreamUpdate: params.onStreamUpdate,
+    onTraceEvent: params.onTraceEvent,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      {
+        role: 'user',
+        content: `Build a Study Guide from Segment ${params.segmentIndex + 1}/${
+          params.totalSegments
+        }:\n\n${params.segmentText}`,
+      },
+    ],
+    onSlotsChange: params.onSlotsChange,
+    onActiveSlotChange: params.onActiveSlotChange,
+    onRotationNotice: params.onRotationNotice,
+  });
 
-    const sections = Array.isArray(parsed.sections)
-      ? parsed.sections.map((s) => ({
-          title: String(s.title || ''),
-          summary: String(s.summary || ''),
-          keyPoints: Array.isArray(s.keyPoints) ? s.keyPoints.map(String) : [],
-          glossary: Array.isArray(s.glossary) ? s.glossary : [],
-        }))
-      : [];
-
-    const checklist: StudyGuideChecklistItem[] = [];
-    (parsed.sections || []).forEach((s, secIdx) => {
-      const topics = Array.isArray(s.checklistTopics) && s.checklistTopics.length > 0
-        ? s.checklistTopics
-        : (s.keyPoints || []).slice(0, 3).map((kp) => ({
-            topic: kp.slice(0, 110),
-            keyConcepts: [s.title],
-            sourceKeywords: kp.split(/\s+/).filter((w) => w.length > 4).slice(0, 4),
-            sourceSnippet: kp,
-          }));
-      topics.forEach((t) => {
-        if (!t?.topic) return;
-        checklist.push({
-          id: `chk-${checklist.length + 1}`,
-          sectionIndex: secIdx,
-          sectionTitle: String(s.title || `Bagian ${secIdx + 1}`),
-          topic: String(t.topic).trim(),
-          keyConcepts: Array.isArray(t.keyConcepts) ? t.keyConcepts.map(String) : [],
-          sourceKeywords: Array.isArray(t.sourceKeywords) ? t.sourceKeywords.map(String) : [],
-          sourceSnippet: t.sourceSnippet ? String(t.sourceSnippet) : undefined,
-        });
-      });
-    });
-
-    return {
-      overview: parsed.overview || '',
-      sections,
-      checklist,
-      materialFingerprint: fingerprint,
-      architectSlot: result.usedSlotIndex,
-      architectModelId: result.modelId,
-      generatedAt: Date.now(),
+  if (result.thinking) {
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'stream_thinking',
+      slotIndex: result.usedSlotIndex,
       modelId: result.modelId,
-      coarenaRequestId: result.requestId,
-    };
+      batchLabel: `Study Guide Segmen ${params.segmentIndex + 1}`,
+      title: `Jejak berpikir Arsitek Study Guide (${result.thinking.length} karakter)`,
+      detail: result.thinking.slice(0, 220),
+      latencyMs: result.latencyMs,
+    });
   }
 
-  // Multi-segment full-coverage Architect workflow for long PDFs/materials
-  const allSections: StudyGuideData['sections'] = [];
-  const checklist: StudyGuideChecklistItem[] = [];
-  const segmentSummaries: string[] = [];
-  let lastUsedSlot = architectSlotIdx;
-  let lastModelId = params.model;
-  let lastRequestId = '';
+  let parsed = parseStudyGuidePayloadWithSalvage(result.content);
 
-  for (let i = 0; i < segments.length; i++) {
-    params.onProgress?.(
-      `Agen Arsitek (Slot ${architectSlotIdx}) memetakan Segmen ${i + 1}/${segments.length} agar tidak ada materi terlewat...`
+  // Tier 2: AI JSON Repair if 0 sections salvaged
+  if (!parsed.sections || parsed.sections.length === 0) {
+    params.onRotationNotice?.(
+      'JSON Study Guide tidak valid/terpotong — menjalankan auto-repair JSON...'
     );
-
-    const segRes = await callCoarenaWithFailover({
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'parse_repair',
+      slotIndex: result.usedSlotIndex,
+      modelId: result.modelId,
+      batchLabel: `Study Guide Segmen ${params.segmentIndex + 1}`,
+      title: 'Study Guide terpotong — menjalankan Agen Perbaikan JSON (Tier 2)',
+      detail: 'Memanfaatkan slot cadangan untuk memperbaiki struktur sections.',
+    });
+    const repaired = await repairJsonWithAi<RawStudyGuidePayload>({
+      rawText: result.content,
+      schemaHint:
+        '{"overview":"string","sections":[{"title":"string","summary":"string","keyPoints":["string"],"glossary":[{"term":"string","definition":"string"}]}]}',
       slots: params.slots,
-      activeSlotIndex: architectSlotIdx,
+      preferredSlotIndex: result.usedSlotIndex,
       model: params.model,
-      temperature: 0.3,
-      maxTokens: 2800,
-      messages: [
-        {
-          role: 'system',
-          content: `You are the Study Guide Architect Agent analyzing Segment ${i + 1} of ${segments.length} from a long study corpus.
-${buildLanguageInstruction(params.studySet.language)}
-Extract EVERY substantive topic from THIS segment so nothing is omitted.
-Return ONLY valid JSON:
-{
-  "segmentSummary": "1-2 sentence summary of this segment",
-  "sections": [
-    {
-      "title": "Section title",
-      "summary": "Clear thorough summary preserving key formulas/rules",
-      "keyPoints": ["Bullet 1", "Bullet 2"],
-      "glossary": [{ "term": "Keyword", "definition": "Definition" }],
-      "checklistTopics": [
-        {
-          "topic": "Specific concept from this segment",
-          "keyConcepts": ["sub-concept"],
-          "sourceKeywords": ["kw1", "kw2"],
-          "sourceSnippet": "1-sentence anchor"
-        }
-      ]
-    }
-  ]
-}`,
-        },
-        {
-          role: 'user',
-          content: segments[i],
-        },
-      ],
+      slotModelOverrides: params.slotModelOverrides,
+      maxTokens: 3200,
       onSlotsChange: params.onSlotsChange,
-      onActiveSlotChange: keepPrimarySlot,
+      onActiveSlotChange: params.onActiveSlotChange,
       onRotationNotice: params.onRotationNotice,
     });
-
-    lastUsedSlot = segRes.usedSlotIndex;
-    lastModelId = segRes.modelId;
-    lastRequestId = segRes.requestId;
-
-    const segParsed = extractJsonPayload<{
-      segmentSummary?: string;
-      sections?: Array<{
-        title: string;
-        summary: string;
-        keyPoints?: string[];
-        glossary?: Array<{ term: string; definition: string }>;
-        checklistTopics?: Array<{
-          topic: string;
-          keyConcepts?: string[];
-          sourceKeywords?: string[];
-          sourceSnippet?: string;
-        }>;
-      }>;
-    }>(segRes.content);
-
-    if (segParsed.segmentSummary) {
-      segmentSummaries.push(segParsed.segmentSummary);
-    }
-
-    for (const s of segParsed.sections || []) {
-      const secIdx = allSections.length;
-      allSections.push({
-        title: String(s.title || `Bagian ${secIdx + 1}`),
-        summary: String(s.summary || ''),
-        keyPoints: Array.isArray(s.keyPoints) ? s.keyPoints.map(String) : [],
-        glossary: Array.isArray(s.glossary) ? s.glossary : [],
-      });
-
-      const topics = Array.isArray(s.checklistTopics) && s.checklistTopics.length > 0
-        ? s.checklistTopics
-        : (s.keyPoints || []).slice(0, 2).map((kp) => ({
-            topic: kp.slice(0, 110),
-            keyConcepts: [s.title || ''],
-            sourceKeywords: kp.split(/\s+/).filter((w) => w.length > 4).slice(0, 4),
-            sourceSnippet: kp,
-          }));
-      for (const t of topics) {
-        if (!t?.topic) continue;
-        checklist.push({
-          id: `chk-${checklist.length + 1}`,
-          sectionIndex: secIdx,
-          sectionTitle: String(s.title || `Bagian ${secIdx + 1}`),
-          topic: String(t.topic).trim(),
-          keyConcepts: Array.isArray(t.keyConcepts) ? t.keyConcepts.map(String) : [],
-          sourceKeywords: Array.isArray(t.sourceKeywords) ? t.sourceKeywords.map(String) : [],
-          sourceSnippet: t.sourceSnippet ? String(t.sourceSnippet) : undefined,
-        });
-      }
+    if (repaired && Array.isArray(repaired.sections) && repaired.sections.length > 0) {
+      parsed = repaired;
     }
   }
 
   return {
+    overview: parsed.overview || parsed.segmentSummary,
+    sections: parsed.sections || [],
+    usedSlotIndex: result.usedSlotIndex,
+    modelId: result.modelId,
+    requestId: result.requestId,
+  };
+}
+
+export async function generateStudyGuide(params: {
+  studySet: StudySet;
+  slots: ApiKeySlot[];
+  activeSlotIndex: number;
+  model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  availableModels?: CoarenaModel[];
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+  onProgress?: (message: string) => void;
+  onTraceEvent?: (evt: GenerationTraceEvent) => void;
+  onLiveThinking?: (text: string) => void;
+}): Promise<StudyGuideData> {
+  const segments = segmentAllMaterialsForArchitect(params.studySet);
+  if (segments.length === 0) {
+    throw new Error('Tambahkan materi atau topik terlebih dahulu untuk membuat Study Guide.');
+  }
+
+  let liveSlots = refreshCooledDownSlots(params.slots);
+  const configuredCount = liveSlots.filter((s) => s.apiKey.trim().length > 0).length;
+  if (configuredCount === 0) {
+    throw new Error(
+      'Belum ada API key Coarena yang diisi. Buka pengaturan API Keys (maks. 6 key) untuk menambahkan minimal 1 key.'
+    );
+  }
+
+  const syncSlots = (next: ApiKeySlot[]) => {
+    liveSlots = next;
+    params.onSlotsChange(next);
+  };
+  const keepPrimarySlot = () => {
+    // Separate Study-Guide Architect agent preserves user's active Question-Generator slot
+  };
+
+  const architectSlotIdx = pickArchitectSlotIndex(liveSlots, params.activeSlotIndex);
+  const fingerprint = computeMaterialFingerprint(params.studySet);
+
+  const allSections: StudyGuideSection[] = [];
+  const checklist: StudyGuideChecklistItem[] = [];
+  const overviews: string[] = [];
+  let lastUsedSlot = architectSlotIdx;
+  let lastModelId = params.model;
+  let lastRequestId = '';
+
+  const handleStreamUpdate: FailoverCallOptions['onStreamUpdate'] = (evt) => {
+    if (!params.onLiveThinking) return;
+    if (evt.thinkingText) {
+      params.onLiveThinking(`[Arsitek Study Guide · Slot ${evt.slotIndex} · ${evt.modelId}]\n${evt.thinkingText}`);
+    } else if (evt.contentPreview) {
+      params.onLiveThinking(`[Arsitek Study Guide · Slot ${evt.slotIndex} — menyusun JSON]\n${evt.contentPreview}`);
+    }
+  };
+
+  for (let i = 0; i < segments.length; i++) {
+    const segMsg =
+      segments.length > 1
+        ? `Agen Arsitek (Slot ${architectSlotIdx}) memetakan Segmen ${i + 1}/${segments.length}...`
+        : `Agen Arsitek (Slot ${architectSlotIdx}) menyusun Study Guide & Checklist acuan materi...`;
+    params.onProgress?.(segMsg);
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'dispatch',
+      slotIndex: architectSlotIdx,
+      modelId: resolveModelForSlot(architectSlotIdx, params.model, params.slotModelOverrides),
+      batchLabel: `Study Guide ${i + 1}/${segments.length}`,
+      title: segMsg,
+    });
+
+    let chunkSuccess = false;
+
+    try {
+      const chunkRes = await generateStudyGuideChunkResilient({
+        segmentText: segments[i],
+        segmentIndex: i,
+        totalSegments: segments.length,
+        language: params.studySet.language,
+        leanMode: false,
+        slots: liveSlots,
+        preferredSlot: architectSlotIdx,
+        model: params.model,
+        slotModelOverrides: params.slotModelOverrides,
+        availableModels: params.availableModels,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: keepPrimarySlot,
+        onRotationNotice: params.onRotationNotice,
+        onTraceEvent: params.onTraceEvent,
+        onStreamUpdate: handleStreamUpdate,
+      });
+
+      if (chunkRes.sections.length > 0) {
+        if (chunkRes.overview) overviews.push(chunkRes.overview);
+        appendParsedSectionsToGuide(chunkRes.sections, allSections, checklist);
+        lastUsedSlot = chunkRes.usedSlotIndex;
+        lastModelId = chunkRes.modelId;
+        lastRequestId = chunkRes.requestId;
+        chunkSuccess = true;
+      }
+    } catch {
+      chunkSuccess = false;
+    }
+
+    // Tier 3: Split segment into 2 smaller lean sub-batches if primary segment call failed
+    if (!chunkSuccess) {
+      params.onRotationNotice?.(
+        `Segmen ${i + 1} dipecah menjadi 2 sub-batch ringkas agar Study Guide tetap berhasil...`
+      );
+      const segText = segments[i];
+      const mid = Math.floor(segText.length / 2);
+      const subChunks =
+        segText.length > 1600
+          ? [segText.slice(0, mid + 150), segText.slice(Math.max(0, mid - 150))]
+          : [segText];
+
+      for (let subIdx = 0; subIdx < subChunks.length; subIdx++) {
+        try {
+          const subRes = await generateStudyGuideChunkResilient({
+            segmentText: subChunks[subIdx],
+            segmentIndex: i,
+            totalSegments: segments.length,
+            language: params.studySet.language,
+            leanMode: true,
+            slots: liveSlots,
+            preferredSlot: architectSlotIdx,
+            model: params.model,
+            slotModelOverrides: params.slotModelOverrides,
+            availableModels: params.availableModels,
+            onSlotsChange: syncSlots,
+            onActiveSlotChange: keepPrimarySlot,
+            onRotationNotice: params.onRotationNotice,
+            onTraceEvent: params.onTraceEvent,
+            onStreamUpdate: handleStreamUpdate,
+          });
+          if (subRes.sections.length > 0) {
+            if (subRes.overview) overviews.push(subRes.overview);
+            appendParsedSectionsToGuide(subRes.sections, allSections, checklist);
+            lastUsedSlot = subRes.usedSlotIndex;
+            lastModelId = subRes.modelId;
+            lastRequestId = subRes.requestId;
+            chunkSuccess = true;
+          }
+        } catch {
+          // Proceed to next sub-chunk or deterministic fallback
+        }
+      }
+    }
+  }
+
+  // Tier 4: Deterministic Local Fallback if all AI segments failed completely
+  if (allSections.length === 0) {
+    params.onRotationNotice?.(
+      'Semua jalur AI Study Guide gagal/limit — menyusun Study Guide Cadangan Lokal langsung dari materi Anda.'
+    );
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'local_fallback',
+      title: 'Study Guide disusun oleh Cadangan Lokal',
+      detail: 'Menyusun bagian dan checklist acuan materi secara deterministik.',
+    });
+    return buildLocalStudyGuideFallback(params.studySet);
+  }
+
+  return {
     overview:
-      segmentSummaries.join(' ') ||
+      overviews.join(' ') ||
       `Ringkasan kurikulum lengkap mencakup ${allSections.length} bagian dan ${checklist.length} topik acuan materi.`,
     sections: allSections,
     checklist,
@@ -1175,6 +2244,7 @@ export async function generateFlashcards(params: {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
+  slotModelOverrides?: SlotModelOverrides;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -1184,18 +2254,28 @@ export async function generateFlashcards(params: {
     throw new Error('Tambahkan materi atau topik terlebih dahulu untuk membuat Flashcards.');
   }
 
-  const result = await callCoarenaWithFailover({
-    slots: params.slots,
-    activeSlotIndex: params.activeSlotIndex,
-    model: params.model,
-    temperature: 0.65,
-    maxTokens: 2600,
-    messages: [
-      {
-        role: 'system',
-        content: `You create active-recall flashcards. ${buildLanguageInstruction(
-          params.studySet.language
-        )}
+  const configuredCount = params.slots.filter((s) => s.apiKey.trim().length > 0).length;
+  if (configuredCount === 0) {
+    throw new Error(
+      'Belum ada API key Coarena yang diisi. Buka pengaturan API Keys (maks. 6 key) untuk menambahkan minimal 1 key.'
+    );
+  }
+
+  try {
+    const result = await callCoarenaWithFailover({
+      slots: params.slots,
+      activeSlotIndex: params.activeSlotIndex,
+      model: params.model,
+      slotModelOverrides: params.slotModelOverrides,
+      temperature: 0.6,
+      maxTokens: 2800,
+      useJsonMode: true,
+      messages: [
+        {
+          role: 'system',
+          content: `You create active-recall flashcards. ${buildLanguageInstruction(
+            params.studySet.language
+          )}
 Target cognitive difficulty: Likert ${params.likertLevel}/6.
 Return ONLY valid JSON:
 {
@@ -1203,34 +2283,77 @@ Return ONLY valid JSON:
     { "front": "Prompt or question", "back": "Clear concise answer", "hint": "Optional memory cue" }
   ]
 }`,
-      },
-      {
-        role: 'user',
-        content: `Generate ${params.count} diverse active-recall flashcards from:\n\n${context}`,
-      },
-    ],
-    onSlotsChange: params.onSlotsChange,
-    onActiveSlotChange: params.onActiveSlotChange,
-    onRotationNotice: params.onRotationNotice,
-  });
+        },
+        {
+          role: 'user',
+          content: `Generate ${params.count} diverse active-recall flashcards from:\n\n${context.slice(
+            0,
+            18000
+          )}`,
+        },
+      ],
+      onSlotsChange: params.onSlotsChange,
+      onActiveSlotChange: params.onActiveSlotChange,
+      onRotationNotice: params.onRotationNotice,
+    });
 
-  const parsed = extractJsonPayload<{
-    flashcards: Array<{ front: string; back: string; hint?: string }>;
-  }>(result.content);
+    let rawCards: Array<{ front?: string; back?: string; hint?: string }> = [];
+    try {
+      const parsed = parseJsonResilient<{
+        flashcards?: Array<{ front?: string; back?: string; hint?: string }>;
+      }>(result.content);
+      if (Array.isArray(parsed?.flashcards)) {
+        rawCards = parsed.flashcards;
+      }
+    } catch {
+      rawCards = salvageArrayItems<{ front?: string; back?: string; hint?: string }>(
+        result.content,
+        'flashcards'
+      );
+    }
 
-  if (!Array.isArray(parsed?.flashcards)) {
-    throw new Error('Format flashcard dari AI tidak valid.');
+    if (rawCards.length === 0) {
+      const repaired = await repairJsonWithAi<{
+        flashcards?: Array<{ front?: string; back?: string; hint?: string }>;
+      }>({
+        rawText: result.content,
+        schemaHint: '{"flashcards":[{"front":"string","back":"string","hint":"string"}]}',
+        slots: params.slots,
+        preferredSlotIndex: result.usedSlotIndex,
+        model: params.model,
+        slotModelOverrides: params.slotModelOverrides,
+        onSlotsChange: params.onSlotsChange,
+        onActiveSlotChange: params.onActiveSlotChange,
+        onRotationNotice: params.onRotationNotice,
+      });
+      if (repaired && Array.isArray(repaired.flashcards)) {
+        rawCards = repaired.flashcards;
+      }
+    }
+
+    const mapped = rawCards
+      .filter((fc) => fc && fc.front && fc.back)
+      .map((fc, idx) => ({
+        id: `fc-ai-${Date.now()}-${idx}`,
+        front: String(fc.front || '').trim(),
+        back: String(fc.back || '').trim(),
+        hint: fc.hint ? String(fc.hint).trim() : undefined,
+        difficultyLikert: params.likertLevel,
+        mastery: 'new' as const,
+        reviewCount: 0,
+      }));
+
+    if (mapped.length > 0) {
+      return mapped;
+    }
+  } catch {
+    // Fall through to local fallback
   }
 
-  return parsed.flashcards.map((fc, idx) => ({
-    id: `fc-ai-${Date.now()}-${idx}`,
-    front: String(fc.front || '').trim(),
-    back: String(fc.back || '').trim(),
-    hint: fc.hint ? String(fc.hint).trim() : undefined,
-    difficultyLikert: params.likertLevel,
-    mastery: 'new',
-    reviewCount: 0,
-  }));
+  params.onRotationNotice?.(
+    'Flashcard AI gagal diparsing — menyusun Flashcards Cadangan Lokal dari materi.'
+  );
+  return buildLocalFlashcardsFallback(params.studySet, params.count, params.likertLevel);
 }
 
 export async function askLearnMoreTutor(params: {
@@ -1241,6 +2364,7 @@ export async function askLearnMoreTutor(params: {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
+  slotModelOverrides?: SlotModelOverrides;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -1292,6 +2416,7 @@ If the student asks for a visual graph/chart/curve or Diagram Kartesius (or if p
     slots: params.slots,
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
     temperature: 0.6,
     maxTokens: 1800,
     messages,
@@ -1306,7 +2431,7 @@ If the student asks for a visual graph/chart/curve or Diagram Kartesius (or if p
   const graphMatch = result.content.match(/```graph-spec\s*([\s\S]*?)```/i);
   if (graphMatch) {
     try {
-      const parsed = JSON.parse(graphMatch[1].trim()) as ScientificGraphSpec;
+      const parsed = parseJsonResilient<ScientificGraphSpec>(graphMatch[1].trim());
       if (parsed && parsed.title && (parsed.functions || parsed.series)) {
         visualGraph = parsed;
         cleanReply = result.content.replace(graphMatch[0], '').trim();
@@ -1329,6 +2454,7 @@ export async function generateGraphFromPrompt(params: {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
+  slotModelOverrides?: SlotModelOverrides;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -1337,8 +2463,10 @@ export async function generateGraphFromPrompt(params: {
     slots: params.slots,
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
     temperature: 0.35,
-    maxTokens: 1500,
+    maxTokens: 1600,
+    useJsonMode: true,
     messages: [
       {
         role: 'system',
@@ -1365,7 +2493,7 @@ Return ONLY valid JSON matching ScientificGraphSpec:
     { "x": 5, "y": 100, "label": "Peak" }
   ]
 }
-Use "chartType": "cartesian" whenever plotting a 4-quadrant Diagram Kartesius (coordinate points, linear/quadratic equations across quadrants I-IV, intersections). Allowed math tokens in expr: x, +, -, *, /, ^, pi, e, sin, cos, tan, asin, acos, atan, sqrt, abs, log, ln, exp, floor, ceil, round.`,
+Use "chartType": "cartesian" whenever plotting a 4-quadrant Diagram Kartesius. Allowed math tokens in expr: x, +, -, *, /, ^, pi, e, sin, cos, tan, asin, acos, atan, sqrt, abs, log, ln, exp, floor, ceil, round.`,
       },
       {
         role: 'user',
@@ -1377,7 +2505,7 @@ Use "chartType": "cartesian" whenever plotting a 4-quadrant Diagram Kartesius (c
     onRotationNotice: params.onRotationNotice,
   });
 
-  const parsed = extractJsonPayload<ScientificGraphSpec>(result.content);
+  const parsed = parseJsonResilient<ScientificGraphSpec>(result.content);
   if (!parsed || !parsed.title || (!parsed.functions && !parsed.series)) {
     throw new Error('AI gagal menyusun spesifikasi grafik yang valid.');
   }
@@ -1389,6 +2517,7 @@ export async function generateConceptMindMap(params: {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
+  slotModelOverrides?: SlotModelOverrides;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -1402,8 +2531,10 @@ export async function generateConceptMindMap(params: {
     slots: params.slots,
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
     temperature: 0.45,
-    maxTokens: 2400,
+    maxTokens: 2600,
+    useJsonMode: true,
     messages: [
       {
         role: 'system',
@@ -1426,7 +2557,7 @@ Rules:
       },
       {
         role: 'user',
-        content: `Build an interactive Concept Mind Map from:\n\n${context}`,
+        content: `Build an interactive Concept Mind Map from:\n\n${context.slice(0, 18000)}`,
       },
     ],
     onSlotsChange: params.onSlotsChange,
@@ -1434,12 +2565,29 @@ Rules:
     onRotationNotice: params.onRotationNotice,
   });
 
-  const parsed = extractJsonPayload<{
-    title: string;
-    rootId: string;
-    nodes: Array<{ id: string; label: string; category?: string; summary: string; stage?: number }>;
-    edges: Array<{ from: string; to: string; label?: string }>;
-  }>(result.content);
+  let parsed: {
+    title?: string;
+    rootId?: string;
+    nodes?: Array<{ id: string; label: string; category?: string; summary: string; stage?: number }>;
+    edges?: Array<{ from: string; to: string; label?: string }>;
+  } = {};
+
+  try {
+    parsed = parseJsonResilient(result.content);
+  } catch {
+    const salvagedNodes = salvageArrayItems<{
+      id: string;
+      label: string;
+      category?: string;
+      summary: string;
+      stage?: number;
+    }>(result.content, 'nodes');
+    const salvagedEdges = salvageArrayItems<{ from: string; to: string; label?: string }>(
+      result.content,
+      'edges'
+    );
+    parsed = { nodes: salvagedNodes, edges: salvagedEdges };
+  }
 
   if (!Array.isArray(parsed?.nodes) || parsed.nodes.length === 0) {
     throw new Error('Format Peta Konsep dari AI tidak valid.');
@@ -1461,6 +2609,7 @@ export async function analyzeMistakePatterns(params: {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
+  slotModelOverrides?: SlotModelOverrides;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -1483,8 +2632,10 @@ export async function analyzeMistakePatterns(params: {
     slots: params.slots,
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
     temperature: 0.4,
-    maxTokens: 2000,
+    maxTokens: 2200,
+    useJsonMode: true,
     messages: [
       {
         role: 'system',
@@ -1513,9 +2664,9 @@ Return ONLY valid JSON:
     onRotationNotice: params.onRotationNotice,
   });
 
-  const parsed = extractJsonPayload<{
-    summary: string;
-    patterns: Array<{
+  const parsed = parseJsonResilient<{
+    summary?: string;
+    patterns?: Array<{
       concept: string;
       frequency: number;
       misconception: string;
@@ -1538,6 +2689,7 @@ export async function generateWeakSpotDrillQuestions(params: {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
+  slotModelOverrides?: SlotModelOverrides;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -1565,27 +2717,28 @@ export async function generateWeakSpotDrillQuestions(params: {
     slots: params.slots,
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
-    temperature: 0.6,
+    slotModelOverrides: params.slotModelOverrides,
+    temperature: 0.55,
     maxTokens: 3400,
+    useJsonMode: true,
     messages: [
       {
         role: 'system',
         content: `You are an adaptive remediation designer creating a Weak-Spot Drill.
 ${buildLanguageInstruction(params.studySet.language)}
 Target difficulty: Likert ${likertLevel}/6.
-Generate ${params.count} fresh, varied multiple-choice questions that directly target the misconceptions shown in the student's missed questions below (paraphrase scenarios and vary any numbers).
-Return ONLY valid JSON (always fill "reasoningScratchpad" first before options/correctIndex):
+Generate ${params.count} fresh, varied multiple-choice questions targeting the misconceptions below.
+Return ONLY valid JSON:
 {
   "questions": [
     {
-      "reasoningScratchpad": "Step-by-step derivation verifying the exact correct option",
+      "reasoningScratchpad": "Brief verification of the exact correct option",
       "question": "Question text...",
       "options": ["Option 1", "Option 2", "Option 3", "Option 4"],
       "correctIndex": 0,
       "explanationBullets": ["Point 1", "Point 2"],
       "glossaryTerms": [{ "term": "keyword", "definition": "definition" }],
-      "appliedIndicators": ["bloom_depth", "plausible_distractors"],
-      "visualGraph": null
+      "appliedIndicators": ["bloom_depth", "plausible_distractors"]
     }
   ]
 }`,
@@ -1600,65 +2753,24 @@ Return ONLY valid JSON (always fill "reasoningScratchpad" first before options/c
     onRotationNotice: params.onRotationNotice,
   });
 
-  const parsed = extractJsonPayload<{
-    questions: Array<{
-      question: string;
-      options: string[];
-      correctIndex: number;
-      explanationBullets?: string[];
-      glossaryTerms?: Array<{ term: string; definition: string }>;
-      appliedIndicators?: VariabilityIndicatorId[];
-      visualGraph?: ScientificGraphSpec | null;
-    }>;
-  }>(result.content);
+  const rawQuestions = parseQuestionsWithSalvage(result.content);
+  const normalized = normalizeAiQuestionList({
+    rawList: rawQuestions,
+    studySet: params.studySet,
+    likertLevel,
+    activeIndicators,
+    targetItems: [],
+    requestId: result.requestId,
+    usedSlotIndex: result.usedSlotIndex,
+    modelId: result.modelId,
+    modelThinking: result.thinking,
+  }).map((q) => ({ ...q, isRemedial: true }));
 
-  if (!Array.isArray(parsed?.questions) || parsed.questions.length === 0) {
+  if (normalized.length === 0) {
     throw new Error('Gagal membangkitkan soal Weak-Spot Drill.');
   }
 
-  const validIds = new Set(VARIABILITY_INDICATORS.map((v) => v.id));
-
-  const questions: QuestionItem[] = parsed.questions.map((raw, idx) => {
-    const opts = Array.isArray(raw.options) ? raw.options.slice(0, 4).map(String) : [];
-    while (opts.length < 4) opts.push(`Option ${opts.length + 1}`);
-    const correctIdx =
-      typeof raw.correctIndex === 'number' && raw.correctIndex >= 0 && raw.correctIndex <= 3
-        ? raw.correctIndex
-        : 0;
-    const applied = Array.isArray(raw.appliedIndicators)
-      ? raw.appliedIndicators.filter((id) => validIds.has(id))
-      : [];
-
-    const validGraph =
-      raw.visualGraph &&
-      typeof raw.visualGraph === 'object' &&
-      raw.visualGraph.title &&
-      (Array.isArray(raw.visualGraph.functions) || Array.isArray(raw.visualGraph.series))
-        ? raw.visualGraph
-        : undefined;
-
-    return {
-      id: `q-drill-${Date.now()}-${idx}`,
-      question: String(raw.question || '').trim(),
-      options: [opts[0], opts[1], opts[2], opts[3]],
-      correctIndex: correctIdx,
-      explanationBullets: Array.isArray(raw.explanationBullets)
-        ? raw.explanationBullets.map(String).filter(Boolean)
-        : [],
-      glossaryTerms: Array.isArray(raw.glossaryTerms) ? raw.glossaryTerms : [],
-      difficultyLikert: likertLevel,
-      activeIndicators: applied.length > 0 ? applied : activeIndicators.slice(0, 4),
-      visualGraph: validGraph,
-      coarenaRequestId: result.requestId,
-      generatedBySlot: result.usedSlotIndex,
-      modelId: result.modelId,
-      userAnswerIndex: null,
-      userRating: null,
-      isRemedial: true,
-    };
-  });
-
-  return { questions, usedSlotIndex: result.usedSlotIndex };
+  return { questions: normalized, usedSlotIndex: result.usedSlotIndex };
 }
 
 export async function extractImageTextWithVision(params: {
@@ -1668,6 +2780,7 @@ export async function extractImageTextWithVision(params: {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
+  slotModelOverrides?: SlotModelOverrides;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -1676,6 +2789,7 @@ export async function extractImageTextWithVision(params: {
     slots: params.slots,
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
     temperature: 0.2,
     maxTokens: 2000,
     messages: [
@@ -1718,6 +2832,7 @@ export async function analyzePdfPageWithVision(params: {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
+  slotModelOverrides?: SlotModelOverrides;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -1734,22 +2849,20 @@ export async function analyzePdfPageWithVision(params: {
     slots: params.slots,
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
     temperature: 0.2,
     maxTokens: 2200,
+    useJsonMode: true,
     messages: [
       {
         role: 'system',
         content: `You are an expert Academic Document Vision Reader & Note Organizer analyzing Page ${params.pageNumber} of ${params.totalPages} from "${params.filename}".
 ${buildLanguageInstruction(params.language)}
-Your mission is TWO-FOLD:
-1. Read EVERYTHING visible on the page — printed text, equations, tables, diagram labels, margin highlights, AND messy handwritten scribbles/annotations/arrows.
-2. Produce a clean, well-structured AI study note for this page ("aiSummaryNote") that reorganizes messy scribbles without losing ANY important detail, formula, condition, or edge case.
-
 Return ONLY valid JSON:
 {
   "transcribedText": "Complete readable transcript of printed text + structured formulas/tables on this page",
   "scribbleTranscript": "Specific transcription of handwritten notes, arrows, margin annotations, underlines, or diagram callouts (empty string if none exist)",
-  "aiSummaryNote": "Clean bulleted/structured AI study note synthesizing every crucial substance on this page so a student understands it immediately even if the original handwriting was messy"
+  "aiSummaryNote": "Clean bulleted/structured AI study note synthesizing every crucial substance on this page"
 }`,
       },
       {
@@ -1774,7 +2887,7 @@ ${hintSnippet}`,
   });
 
   try {
-    const parsed = extractJsonPayload<{
+    const parsed = parseJsonResilient<{
       transcribedText?: string;
       scribbleTranscript?: string;
       aiSummaryNote?: string;
@@ -1801,6 +2914,7 @@ export async function summarizeDigitalPdfPagesBatch(params: {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
+  slotModelOverrides?: SlotModelOverrides;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -1815,14 +2929,15 @@ export async function summarizeDigitalPdfPagesBatch(params: {
     slots: params.slots,
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
     temperature: 0.25,
     maxTokens: 2200,
+    useJsonMode: true,
     messages: [
       {
         role: 'system',
         content: `You are an Academic Note Organizer creating concise, zero-omission per-page study notes for "${params.filename}".
 ${buildLanguageInstruction(params.language)}
-For each page provided, write a clear, dense study note ("aiSummaryNote") that captures all definitions, formulas, examples, and key distinctions without losing important substance.
 Return ONLY valid JSON:
 {
   "notes": [
@@ -1842,7 +2957,7 @@ Return ONLY valid JSON:
 
   const out: Record<number, string> = {};
   try {
-    const parsed = extractJsonPayload<{
+    const parsed = parseJsonResilient<{
       notes?: Array<{ pageNumber: number; aiSummaryNote: string }>;
     }>(result.content);
     if (Array.isArray(parsed.notes)) {
@@ -1853,8 +2968,15 @@ Return ONLY valid JSON:
       }
     }
   } catch {
-    // Caller falls back cleanly to formatted raw text
+    const salvaged = salvageArrayItems<{ pageNumber?: number; aiSummaryNote?: string }>(
+      result.content,
+      'notes'
+    );
+    for (const item of salvaged) {
+      if (typeof item?.pageNumber === 'number' && item?.aiSummaryNote) {
+        out[item.pageNumber] = String(item.aiSummaryNote).trim();
+      }
+    }
   }
   return out;
 }
-

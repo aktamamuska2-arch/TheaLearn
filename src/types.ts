@@ -44,6 +44,7 @@ export interface ApiKeySlot {
   status: ApiKeyStatus;
   lastError?: string;
   lastUsedAt?: number;
+  cooldownUntil?: number;
   requestCount: number;
 }
 
@@ -147,6 +148,10 @@ export interface QuestionItem {
   remedialOfId?: string;
   coveredChecklistIds?: string[];
   coveredChecklistLabels?: string[];
+  isLocalFallback?: boolean;
+  reasoningScratchpad?: string;
+  modelThinking?: string;
+  verificationDerivation?: string;
 }
 
 export interface FlashcardItem {
@@ -157,6 +162,7 @@ export interface FlashcardItem {
   difficultyLikert: LikertLevel;
   mastery: 'new' | 'learning' | 'known';
   reviewCount: number;
+  isLocalFallback?: boolean;
 }
 
 export interface StudyGuideSection {
@@ -196,6 +202,7 @@ export interface StudyGuideData {
   generatedAt: number;
   modelId?: string;
   coarenaRequestId?: string;
+  isLocalFallback?: boolean;
 }
 
 export interface MindMapNode {
@@ -431,3 +438,41 @@ export interface ResearchProject {
   createdAt: number;
   updatedAt: number;
 }
+
+export interface SlotModelHealthMetric {
+  key: string;
+  slotIndex: number;
+  modelId: string;
+  successCount: number;
+  failureCount: number;
+  avgLatencyMs: number;
+  lastLatencyMs: number;
+  lastFailureAt?: number;
+  lastSuccessAt?: number;
+  supportsJsonMode?: boolean;
+}
+
+export type GenerationTracePhase =
+  | 'dispatch'
+  | 'parallel'
+  | 'stream_thinking'
+  | 'model_fallback'
+  | 'parse_repair'
+  | 'dedupe'
+  | 'verify_hots'
+  | 'local_fallback'
+  | 'complete'
+  | 'error';
+
+export interface GenerationTraceEvent {
+  id: string;
+  timestamp: number;
+  phase: GenerationTracePhase;
+  slotIndex?: number;
+  modelId?: string;
+  batchLabel?: string;
+  title: string;
+  detail?: string;
+  latencyMs?: number;
+}
+

@@ -98,19 +98,30 @@ export function loadApiKeySlots(): ApiKeySlot[] {
   if (!saved || !Array.isArray(saved) || saved.length !== 6) {
     return createInitialSlots();
   }
-  return saved.map((slot, idx) => ({
-    slotIndex: idx + 1,
-    label: slot.label || `Key ${idx + 1}`,
-    apiKey: typeof slot.apiKey === 'string' ? slot.apiKey : '',
-    status: slot.apiKey?.trim()
-      ? slot.status === 'empty'
-        ? 'ready'
-        : slot.status
-      : 'empty',
-    lastError: slot.lastError,
-    lastUsedAt: slot.lastUsedAt,
-    requestCount: typeof slot.requestCount === 'number' ? slot.requestCount : 0,
-  }));
+  const now = Date.now();
+  return saved.map((slot, idx) => {
+    const hasKey = typeof slot.apiKey === 'string' && slot.apiKey.trim().length > 0;
+    const cooldownExpired =
+      slot.status === 'exhausted' &&
+      typeof slot.cooldownUntil === 'number' &&
+      slot.cooldownUntil <= now;
+    const status = !hasKey
+      ? 'empty'
+      : slot.status === 'empty' || cooldownExpired
+      ? 'ready'
+      : slot.status;
+
+    return {
+      slotIndex: idx + 1,
+      label: slot.label || `Key ${idx + 1}`,
+      apiKey: typeof slot.apiKey === 'string' ? slot.apiKey : '',
+      status,
+      lastError: cooldownExpired ? undefined : slot.lastError,
+      lastUsedAt: slot.lastUsedAt,
+      cooldownUntil: cooldownExpired ? undefined : slot.cooldownUntil,
+      requestCount: typeof slot.requestCount === 'number' ? slot.requestCount : 0,
+    };
+  });
 }
 
 export function saveApiKeySlots(slots: ApiKeySlot[]): void {

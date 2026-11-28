@@ -17,6 +17,7 @@ import {
 } from '../types';
 import { getDefaultIndicatorsForLikert } from '../constants/variability';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
+import { parseJsonResilient } from '../utils/jsonResilient';
 
 export function getHealthySlots(slots: ApiKeySlot[]): ApiKeySlot[] {
   return slots.filter(
@@ -218,84 +219,6 @@ function pickLeastLoadedDeputySlot(
     if (loadA !== loadB) return loadA - loadB;
     return (a.requestCount || 0) - (b.requestCount || 0);
   })[0];
-}
-
-function tryCloseTruncatedJson(fragment: string): string {
-  let text = fragment.trim().replace(/,\s*$/, '');
-  const stack: string[] = [];
-  let inString = false;
-  let escape = false;
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (escape) {
-      escape = false;
-      continue;
-    }
-    if (ch === '\\') {
-      escape = true;
-      continue;
-    }
-    if (ch === '"') {
-      inString = !inString;
-      continue;
-    }
-    if (inString) continue;
-    if (ch === '{') stack.push('}');
-    else if (ch === '[') stack.push(']');
-    else if (ch === '}' || ch === ']') {
-      if (stack.length > 0 && stack[stack.length - 1] === ch) {
-        stack.pop();
-      }
-    }
-  }
-
-  if (inString) text += '"';
-  text = text.replace(/,\s*$/, '');
-  while (stack.length > 0) {
-    text += stack.pop();
-  }
-  return text;
-}
-
-function parseJsonResilient<T>(rawText: string): T {
-  const cleaned = rawText
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-
-  const candidates: string[] = [cleaned];
-  const firstBrace = cleaned.indexOf('{');
-  const lastBrace = cleaned.lastIndexOf('}');
-  if (firstBrace !== -1) {
-    if (lastBrace > firstBrace) {
-      candidates.push(cleaned.slice(firstBrace, lastBrace + 1));
-    }
-    candidates.push(tryCloseTruncatedJson(cleaned.slice(firstBrace)));
-  }
-
-  const firstBracket = cleaned.indexOf('[');
-  const lastBracket = cleaned.lastIndexOf(']');
-  if (firstBracket !== -1 && lastBracket > firstBracket) {
-    candidates.push(cleaned.slice(firstBracket, lastBracket + 1));
-  }
-
-  for (const cand of candidates) {
-    const variants = [
-      cand,
-      // Remove trailing commas before } or ]
-      cand.replace(/,\s*([}\]])/g, '$1'),
-    ];
-    for (const v of variants) {
-      try {
-        return JSON.parse(v) as T;
-      } catch {
-        // try next variant
-      }
-    }
-  }
-
-  throw new Error('JSON tidak valid dari respons agen.');
 }
 
 async function callSlotAgent(params: {

@@ -821,7 +821,7 @@ async function startServer() {
     }
 
     const body = req.body;
-    if (!body || typeof body !== 'object' || !body.model || !Array.isArray(body.messages)) {
+    if (!body || typeof body !== 'object' || typeof body.model !== 'string' || !body.model.trim() || !Array.isArray(body.messages)) {
       res.status(400).json({
         error: {
           message: 'Request body must include model and messages array.',
@@ -830,21 +830,34 @@ async function startServer() {
       return;
     }
 
-    try {
+    const temperature =
+      typeof body.temperature === 'number' && Number.isFinite(body.temperature)
+        ? Math.max(0, Math.min(2, body.temperature))
+        : 0.7;
+    const maxTokens =
+      typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)
+        ? Math.max(64, Math.min(16000, Math.round(body.max_tokens)))
+        : 2400;
+
+    const executeUpstream = async (includeResponseFormat: boolean) => {
+      const payload: Record<string, unknown> = {
+        model: body.model.trim(),
+        messages: body.messages,
+        temperature,
+        max_tokens: maxTokens,
+      };
+      if (includeResponseFormat && body.response_format && typeof body.response_format === 'object') {
+        payload.response_format = body.response_format;
+      }
+
       const upstream = await fetch(`${COARENA_OPENAI_BASE}/chat/completions`, {
         method: 'POST',
-        signal: AbortSignal.timeout(55000),
+        signal: AbortSignal.timeout(85000),
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${apiKey}`,
         },
-        body: JSON.stringify({
-          model: body.model,
-          messages: body.messages,
-          temperature: typeof body.temperature === 'number' ? body.temperature : 0.7,
-          max_tokens: typeof body.max_tokens === 'number' ? body.max_tokens : 2400,
-          ...(body.response_format ? { response_format: body.response_format } : {}),
-        }),
+        body: JSON.stringify(payload),
       });
 
       const coarenaRequestId =
@@ -860,21 +873,258 @@ async function startServer() {
         data = { error: { message: text || `Upstream returned status ${upstream.status}` } };
       }
 
-      if (upstream.ok) {
-        const replyId = typeof data.id === 'string' ? data.id : '';
-        res.status(upstream.status).json({
-          ...data,
-          coarenaRequestId: coarenaRequestId || replyId,
+      return { upstream, data, coarenaRequestId };
+    };
+
+    try {
+      const hasResponseFormat = Boolean(body.response_format && typeof body.response_format === 'object');
+      let attempt = await executeUpstream(hasResponseFormat);
+
+      // If upstream model rejects response_format (400/422), automatically retry without it
+      if (
+        hasResponseFormat &&
+        !attempt.upstream.ok &&
+        (attempt.upstream.status === 400 || attempt.upstream.status === 422)
+      ) {
+        const errText = JSON.stringify(attempt.data || {}).toLowerCase();
+        if (
+          errText.includes('response_format') ||
+          errText.includes('json_object') ||
+          errText.includes('unsupported') ||
+          errText.includes('not supported') ||
+          errText.includes('invalid_request')
+        ) {
+          attempt = await executeUpstream(false);
+        }
+      }
+
+      if (attempt.upstream.ok) {
+        const replyId = typeof attempt.data.id === 'string' ? attempt.data.id : '';
+        res.status(attempt.upstream.status).json({
+          ...attempt.data,
+          coarenaRequestId: attempt.coarenaRequestId || replyId,
         });
       } else {
-        res.status(upstream.status).json(data);
+        res.status(attempt.upstream.status).json(attempt.data);
       }
     } catch (error) {
-      res.status(502).json({
+      const isTimeout =
+        error instanceof Error &&
+        (error.name === 'TimeoutError' ||
+          error.name === 'AbortError' ||
+          error.message.toLowerCase().includes('aborted') ||
+          error.message.toLowerCase().includes('timeout'));
+      res.status(isTimeout ? 504 : 502).json({
         error: {
-          message: error instanceof Error ? error.message : 'Network error reaching Coarena API',
+          message: isTimeout
+            ? 'Permintaan ke Coarena AI melebihi batas waktu (85 detik).'
+            : error instanceof Error
+            ? error.message
+            : 'Network error reaching Coarena API',
+          code: isTimeout ? 'upstream_timeout' : 'upstream_network_error',
         },
       });
+    }
+  });
+
+  // Coarena chat completions SSE streaming proxy
+  app.post('/api/coarena/chat/stream', async (req, res) => {
+    const apiKey = typeof req.headers['x-coarena-key'] === 'string' ? req.headers['x-coarena-key'].trim() : '';
+    if (!apiKey) {
+      res.status(401).json({
+        error: {
+          message: 'Coarena API key is missing in x-coarena-key header.',
+          code: 'missing_api_key',
+        },
+      });
+      return;
+    }
+
+    const body = req.body;
+    if (!body || typeof body !== 'object' || typeof body.model !== 'string' || !body.model.trim() || !Array.isArray(body.messages)) {
+      res.status(400).json({
+        error: {
+          message: 'Request body must include model and messages array.',
+        },
+      });
+      return;
+    }
+
+    const temperature =
+      typeof body.temperature === 'number' && Number.isFinite(body.temperature)
+        ? Math.max(0, Math.min(2, body.temperature))
+        : 0.7;
+    const maxTokens =
+      typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)
+        ? Math.max(64, Math.min(16000, Math.round(body.max_tokens)))
+        : 2400;
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 95000);
+    const onReqClose = () => {
+      if (!res.writableEnded) {
+        controller.abort(new Error('client_closed'));
+      }
+    };
+    req.on('close', onReqClose);
+
+    const openUpstreamStream = async (includeResponseFormat: boolean) => {
+      const payload: Record<string, unknown> = {
+        model: body.model.trim(),
+        messages: body.messages,
+        temperature,
+        max_tokens: maxTokens,
+        stream: true,
+      };
+      if (includeResponseFormat && body.response_format && typeof body.response_format === 'object') {
+        payload.response_format = body.response_format;
+      }
+
+      return fetch(`${COARENA_OPENAI_BASE}/chat/completions`, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream, application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(payload),
+      });
+    };
+
+    try {
+      const hasResponseFormat = Boolean(body.response_format && typeof body.response_format === 'object');
+      let upstream = await openUpstreamStream(hasResponseFormat);
+
+      if (
+        hasResponseFormat &&
+        !upstream.ok &&
+        (upstream.status === 400 || upstream.status === 422)
+      ) {
+        const errText = await upstream.text();
+        const lower = errText.toLowerCase();
+        if (
+          lower.includes('response_format') ||
+          lower.includes('json_object') ||
+          lower.includes('unsupported') ||
+          lower.includes('not supported') ||
+          lower.includes('invalid_request')
+        ) {
+          upstream = await openUpstreamStream(false);
+        } else {
+          let errData: Record<string, unknown>;
+          try {
+            errData = JSON.parse(errText);
+          } catch {
+            errData = { error: { message: errText || `Upstream returned status ${upstream.status}` } };
+          }
+          res.status(upstream.status).json(errData);
+          return;
+        }
+      }
+
+      if (!upstream.ok) {
+        const errText = await upstream.text();
+        let errData: Record<string, unknown>;
+        try {
+          errData = JSON.parse(errText);
+        } catch {
+          errData = { error: { message: errText || `Upstream returned status ${upstream.status}` } };
+        }
+        res.status(upstream.status).json(errData);
+        return;
+      }
+
+      const coarenaRequestId =
+        upstream.headers.get('x-coarena-request-id') ||
+        upstream.headers.get('x-request-id') ||
+        '';
+      const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      res.write(`event: meta\ndata: ${JSON.stringify({ coarenaRequestId })}\n\n`);
+
+      // Handle upstreams that ignore stream=true and return a single application/json body
+      if (contentType.includes('application/json') || !upstream.body) {
+        const text = await upstream.text();
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = null;
+        }
+        const msgObj = (parsed?.choices as Array<{ message?: Record<string, unknown> }> | undefined)?.[0]?.message;
+        const deltaPayload = {
+          id: parsed?.id || coarenaRequestId,
+          choices: [
+            {
+              delta: {
+                content: typeof msgObj?.content === 'string' ? msgObj.content : text,
+                ...(typeof msgObj?.reasoning_content === 'string'
+                  ? { reasoning_content: msgObj.reasoning_content }
+                  : {}),
+                ...(typeof msgObj?.reasoning === 'string'
+                  ? { reasoning: msgObj.reasoning }
+                  : {}),
+              },
+              finish_reason: 'stop',
+            },
+          ],
+        };
+        res.write(`data: ${JSON.stringify(deltaPayload)}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.length > 0 && !res.writableEnded) {
+          res.write(decoder.decode(value, { stream: true }));
+        }
+      }
+      if (!res.writableEnded) {
+        const tail = decoder.decode();
+        if (tail) res.write(tail);
+        res.end();
+      }
+    } catch (error) {
+      if (!res.headersSent) {
+        const isTimeout =
+          error instanceof Error &&
+          (error.name === 'TimeoutError' ||
+            error.name === 'AbortError' ||
+            error.message.toLowerCase().includes('aborted') ||
+            error.message.toLowerCase().includes('timeout'));
+        res.status(isTimeout ? 504 : 502).json({
+          error: {
+            message: isTimeout
+              ? 'Streaming ke Coarena AI melebihi batas waktu (95 detik).'
+              : error instanceof Error
+              ? error.message
+              : 'Network error reaching Coarena API stream',
+            code: isTimeout ? 'upstream_timeout' : 'upstream_network_error',
+          },
+        });
+      } else if (!res.writableEnded) {
+        res.write(
+          `event: error\ndata: ${JSON.stringify({
+            message: error instanceof Error ? error.message : 'Stream interrupted',
+          })}\n\n`
+        );
+        res.end();
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      req.off('close', onReqClose);
     }
   });
 

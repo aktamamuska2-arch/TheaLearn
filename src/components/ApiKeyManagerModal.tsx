@@ -124,13 +124,24 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             {isId ? 'Siap (Cadangan)' : 'Ready (Standby)'}
           </span>
         );
-      case 'exhausted':
+      case 'exhausted': {
+        const remainSec =
+          slot.cooldownUntil && slot.cooldownUntil > Date.now()
+            ? Math.ceil((slot.cooldownUntil - Date.now()) / 1000)
+            : 0;
         return (
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-400">
             <AlertTriangle className="w-3.5 h-3.5" />
-            {isId ? 'Limit / Habis' : 'Rate Limited / Exhausted'}
+            {remainSec > 0
+              ? isId
+                ? `Jeda (${remainSec}d)`
+                : `Cooldown (${remainSec}s)`
+              : isId
+              ? 'Limit / Siap Coba Ulang'
+              : 'Rate Limited (Auto-Retry)'}
           </span>
         );
+      }
       case 'invalid':
         return (
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#F87171]">
@@ -252,6 +263,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                             apiKey: val,
                             status: val.trim() ? 'ready' : 'empty',
                             lastError: undefined,
+                            cooldownUntil: undefined,
                           });
                         }}
                         placeholder="ca_... / sk-..."

@@ -3,6 +3,7 @@ import {
   ApiKeySlot,
   MindMapNode,
   ScientificGraphSpec,
+  SlotModelOverrides,
   StudySet,
   UiLanguage,
 } from '../types';
@@ -28,6 +29,7 @@ interface StudyGuideViewProps {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   selectedModel: string;
+  slotModelOverrides?: SlotModelOverrides;
   onSlotsChange: (slots: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice: (msg: string) => void;
@@ -161,6 +163,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
   slots,
   activeSlotIndex,
   selectedModel,
+  slotModelOverrides,
   onSlotsChange,
   onActiveSlotChange,
   onRotationNotice,
@@ -213,6 +216,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
         slots,
         activeSlotIndex,
         model: selectedModel,
+        slotModelOverrides,
         onSlotsChange,
         onActiveSlotChange,
         onRotationNotice,
@@ -330,6 +334,11 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                     {isId ? 'Ringkasan Eksekutif' : 'Executive Overview'}
                   </h2>
                   <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                    {guide.isLocalFallback && (
+                      <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-400/40">
+                        {isId ? 'Mode Cadangan Lokal' : 'Local Fallback'}
+                      </span>
+                    )}
                     {guide.architectSlot && (
                       <span className="px-2 py-0.5 rounded bg-[#231747] text-[#D8C5F3] border border-[#3B2B6E]">
                         {isId
