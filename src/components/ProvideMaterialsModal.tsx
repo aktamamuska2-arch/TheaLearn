@@ -16,6 +16,7 @@ import {
 } from '../utils/pdfVisionScanner';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 import {
+  BookOpen,
   CheckCircle2,
   ClipboardPaste,
   Eye,
@@ -31,7 +32,6 @@ import {
   Minimize2,
   PenTool,
   ScanSearch,
-  Sparkles,
   UploadCloud,
   X,
   Youtube,
@@ -402,19 +402,19 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
   const getPageStatusBadge = (status: string) => {
     switch (status) {
       case 'inspecting':
-        return { label: isId ? 'Inspeksi...' : 'Inspecting...', cls: 'bg-[#261A4D] text-[#C4A5E8]' };
+        return { label: isId ? 'Inspeksi...' : 'Inspecting...', cls: 'text-[#E8A838]' };
       case 'rendering':
-        return { label: isId ? 'Render Halaman...' : 'Rendering...', cls: 'bg-[#261A4D] text-sky-300' };
+        return { label: isId ? 'Render Halaman...' : 'Rendering...', cls: 'text-[#60A5FA]' };
       case 'vision_ocr':
-        return { label: isId ? 'Vision Membaca...' : 'Vision OCR...', cls: 'bg-[#2C1954] text-amber-300' };
+        return { label: isId ? 'Vision Membaca...' : 'Vision OCR...', cls: 'text-[#FBBF24]' };
       case 'ai_notes':
-        return { label: isId ? 'Catatan AI...' : 'AI Notes...', cls: 'bg-[#261A4D] text-[#C4A5E8]' };
+        return { label: isId ? 'Catatan AI...' : 'AI Notes...', cls: 'text-[#E8A838]' };
       case 'done':
-        return { label: isId ? 'Selesai' : 'Done', cls: 'bg-[#152B2B] text-[#4ADE80]' };
+        return { label: isId ? 'Selesai' : 'Done', cls: 'text-[#34D399]' };
       case 'error':
-        return { label: isId ? 'Gagal' : 'Error', cls: 'bg-[#2D1426] text-[#F87171]' };
+        return { label: isId ? 'Gagal' : 'Error', cls: 'text-[#F87171]' };
       default:
-        return { label: isId ? 'Antre' : 'Queued', cls: 'bg-[#191135] text-slate-400' };
+        return { label: isId ? 'Antre' : 'Queued', cls: 'text-[#94969C]' };
     }
   };
 
@@ -426,15 +426,15 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
       <div
-        className={`w-full rounded-2xl bg-[#110829] border border-[#2E2252] shadow-2xl p-6 relative transition-all duration-200 max-h-[92vh] flex flex-col ${
-          isProcessExpanded ? 'max-w-[820px]' : 'max-w-[560px]'
+        className={`w-full rounded-xl bg-[#17191C] border border-[#272A30] shadow-2xl p-6 relative transition-all duration-200 max-h-[92vh] flex flex-col ${
+          isProcessExpanded ? 'max-w-[820px]' : 'max-w-[580px]'
         }`}
       >
         {/* Close X */}
         <button
           type="button"
           onClick={handleCloseModal}
-          className="absolute right-4 top-4 text-slate-300 hover:text-white p-1.5 rounded-lg hover:bg-[#1E1340] transition-colors"
+          className="absolute right-4 top-4 text-[#94969C] hover:text-[#F4F3EF] p-1.5 rounded-lg hover:bg-[#1E2025] transition-colors"
           aria-label="Close modal"
         >
           <X className="w-5 h-5" />
@@ -442,11 +442,11 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
 
         {/* Title */}
         <div className="flex items-center gap-2 mb-4 shrink-0">
-          <h2 className="text-xl font-display font-semibold text-white">
+          <h2 className="text-xl font-display font-semibold text-[#F4F3EF]">
             Provide your materials
           </h2>
           <span
-            className="text-slate-300 hover:text-white cursor-help"
+            className="text-[#94969C] hover:text-[#F4F3EF] cursor-help"
             title={
               isId
                 ? 'PDF dipindai secara transparan per halaman (teks + Vision OCR untuk coretan/scan + Catatan AI halaman).'
@@ -458,7 +458,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
         </div>
 
         {/* 5 Tabs */}
-        <div className="flex flex-wrap items-center gap-2 mb-4 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 mb-4 pb-4 border-b border-[#272A30] shrink-0">
           {tabs.map((tab) => {
             const active = activeTab === tab.id;
             return (
@@ -471,10 +471,10 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                   setErrorMsg(null);
                   setStatusMsg(null);
                 }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-colors whitespace-nowrap shrink-0 border ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 border ${
                   active
-                    ? 'bg-[#EAE4F8] text-[#110829] border-[#EAE4F8] font-semibold'
-                    : 'bg-transparent text-slate-200 border-[#4A3B7A] hover:border-[#8B74CE]'
+                    ? 'bg-[#E8A838] text-[#111214] border-[#E8A838] font-semibold'
+                    : 'bg-[#0E0F11] text-[#94969C] border-[#272A30] hover:text-[#F4F3EF] hover:border-[#343840]'
                 }`}
               >
                 {tab.icon}
@@ -486,23 +486,23 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
 
         <div className="overflow-y-auto pr-0.5 space-y-4 flex-1">
           {errorMsg && (
-            <div className="rounded-xl bg-[#2D1426] border border-[#F87171]/40 px-3.5 py-2.5 text-xs text-[#FCA5A5]">
+            <div className="rounded-lg bg-[#261214] border border-[#F87171]/40 px-3.5 py-2.5 text-xs text-[#F87171]">
               {errorMsg}
             </div>
           )}
 
           {/* Transparent Expandable "Processing..." Inspector Banner */}
           {(statusMsg || scanSession) && (
-            <div className="rounded-xl bg-[#181036] border border-[#C4A5E8]/45 p-3.5 space-y-3">
+            <div className="rounded-lg bg-[#0E0F11] border border-[#343840] p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
                   {isProcessing ? (
-                    <Loader2 className="w-4 h-4 text-[#C4A5E8] animate-spin shrink-0" />
+                    <Loader2 className="w-4 h-4 text-[#E8A838] animate-spin shrink-0" />
                   ) : (
-                    <CheckCircle2 className="w-4 h-4 text-[#4ADE80] shrink-0" />
+                    <CheckCircle2 className="w-4 h-4 text-[#34D399] shrink-0" />
                   )}
                   <div className="min-w-0">
-                    <p className="text-xs font-semibold text-white truncate">
+                    <p className="text-xs font-semibold text-[#F4F3EF] truncate">
                       {isProcessing
                         ? isId
                           ? 'Processing... Memindai Dokumen'
@@ -511,7 +511,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                         ? `Pemindaian Selesai · ${scanSession?.totalPages ?? 0} Halaman`
                         : `Scan Complete · ${scanSession?.totalPages ?? 0} Pages`}
                     </p>
-                    <p className="text-[11px] text-[#D8C5F3] truncate">
+                    <p className="text-[11px] text-[#D4D3CE] truncate">
                       {scanSession?.currentStepLabel || statusMsg}
                     </p>
                   </div>
@@ -522,7 +522,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setIsProcessExpanded((v) => !v)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#271B4D] hover:bg-[#362669] border border-[#4E3B8A] text-[11px] font-medium text-[#E9D8FD] transition-colors"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#343840] text-[11px] font-medium text-[#E8A838] transition-colors"
                     >
                       {isProcessExpanded ? (
                         <>
@@ -541,7 +541,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                     <button
                       type="button"
                       onClick={() => abortControllerRef.current?.abort()}
-                      className="px-2.5 py-1 rounded-lg bg-[#2D1426] hover:bg-[#411C37] border border-[#F87171]/40 text-[11px] font-medium text-[#FCA5A5] transition-colors"
+                      className="px-2.5 py-1 rounded-lg bg-[#261214] hover:bg-[#35181B] border border-[#F87171]/40 text-[11px] font-medium text-[#F87171] transition-colors"
                     >
                       {isId ? 'Batalkan' : 'Cancel'}
                     </button>
@@ -552,13 +552,13 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
               {/* Progress Bar */}
               {scanSession && scanSession.totalPages > 0 && (
                 <div className="space-y-1">
-                  <div className="h-2 w-full rounded-full bg-[#0E0722] overflow-hidden border border-[#2E2252]">
+                  <div className="h-1.5 w-full rounded-full bg-[#17191C] overflow-hidden border border-[#272A30]">
                     <div
-                      className="h-full bg-gradient-to-r from-[#A78BFA] via-[#C4A5E8] to-[#4ADE80] transition-all duration-300"
+                      className="h-full bg-[#E8A838] transition-all duration-300"
                       style={{ width: `${Math.max(4, progressPct)}%` }}
                     />
                   </div>
-                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400">
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[#94969C]">
                     <span>
                       {scanSession.completedPages}/{scanSession.totalPages}{' '}
                       {isId ? 'halaman diproses' : 'pages processed'}
@@ -570,28 +570,29 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
 
               {/* Expanded Live Page-by-Page Transparency Inspector */}
               {scanSession && isProcessExpanded && (
-                <div className="pt-2 border-t border-[#2E2252] space-y-2.5 max-h-[380px] overflow-y-auto pr-1">
+                <div className="pt-2 border-t border-[#272A30] divide-y divide-[#272A30] max-h-[380px] overflow-y-auto pr-1">
                   {scanSession.pages.map((p) => {
                     const badge = getPageStatusBadge(p.status);
                     const showFullText = Boolean(expandedPageText[p.pageNumber]);
                     return (
                       <div
                         key={p.pageNumber}
-                        className="rounded-xl bg-[#110829] border border-[#2E2252] p-3 space-y-2"
+                        className="py-3 first:pt-1 last:pb-1 space-y-2"
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-mono font-bold text-white">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                          <div className="flex flex-wrap items-center gap-2 text-[#94969C]">
+                            <span className="text-xs font-bold text-[#F4F3EF]">
                               {isId ? `Hal. ${p.pageNumber}` : `Page ${p.pageNumber}`}
                             </span>
+                            <span>·</span>
                             <span
-                              className={`px-2 py-0.5 rounded-md text-[10px] font-mono ${
+                              className={
                                 p.route === 'vision'
-                                  ? 'bg-[#2C1A4D] text-[#E9D8FD]'
+                                  ? 'text-[#E8A838]'
                                   : p.route === 'hybrid'
-                                  ? 'bg-[#1B2C3E] text-sky-300'
-                                  : 'bg-[#1D153B] text-slate-300'
-                              }`}
+                                  ? 'text-[#60A5FA]'
+                                  : 'text-[#D4D3CE]'
+                              }
                             >
                               {p.route === 'vision'
                                 ? 'Vision OCR'
@@ -599,18 +600,16 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                                 ? 'Hybrid (Teks + Vision)'
                                 : 'Teks Digital'}
                             </span>
-                            {p.detectedSignals.map((sig, sIdx) => (
-                              <span
-                                key={sIdx}
-                                className="px-2 py-0.5 rounded-md bg-[#191136] text-[10px] text-slate-300 border border-[#2C2054]"
-                              >
-                                {sig}
-                              </span>
-                            ))}
+                            {p.detectedSignals.length > 0 && (
+                              <>
+                                <span>·</span>
+                                <span className="text-[#94969C]">
+                                  {p.detectedSignals.join(', ')}
+                                </span>
+                              </>
+                            )}
                           </div>
-                          <span
-                            className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold ${badge.cls}`}
-                          >
+                          <span className={`font-semibold ${badge.cls}`}>
                             {badge.label}
                           </span>
                         </div>
@@ -620,34 +619,34 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                             <img
                               src={p.thumbnailUrl}
                               alt={`Preview halaman ${p.pageNumber}`}
-                              className="w-20 h-28 object-cover rounded-lg border border-[#3B2B6E] shrink-0 bg-white"
+                              className="w-20 h-28 object-cover rounded-lg border border-[#343840] shrink-0 bg-white"
                             />
                           )}
 
                           <div className="flex-1 min-w-0 space-y-2">
                             {p.aiSummaryNote && (
-                              <div className="rounded-lg bg-[#1A113A] border border-[#C4A5E8]/35 p-2.5">
-                                <p className="text-[10px] font-mono uppercase tracking-wider text-[#C4A5E8] mb-1 flex items-center gap-1">
-                                  <Sparkles className="w-3 h-3" />
+                              <div className="border-l-2 border-[#E8A838] pl-3 py-0.5">
+                                <p className="text-[11px] font-mono text-[#E8A838] mb-0.5 flex items-center gap-1">
+                                  <BookOpen className="w-3 h-3" />
                                   {isId
                                     ? `Catatan AI Halaman ${p.pageNumber}`
                                     : `AI Page Note ${p.pageNumber}`}
                                 </p>
-                                <p className="text-xs text-slate-100 whitespace-pre-wrap leading-relaxed">
+                                <p className="text-xs text-[#D4D3CE] whitespace-pre-wrap leading-relaxed prose-measure">
                                   {p.aiSummaryNote}
                                 </p>
                               </div>
                             )}
 
                             {p.scribbleTranscript && (
-                              <div className="rounded-lg bg-[#241838] border border-amber-400/35 p-2.5">
-                                <p className="text-[10px] font-mono uppercase tracking-wider text-amber-300 mb-1 flex items-center gap-1">
+                              <div className="border-l-2 border-[#FBBF24] pl-3 py-0.5">
+                                <p className="text-[11px] font-mono text-[#FBBF24] mb-0.5 flex items-center gap-1">
                                   <PenTool className="w-3 h-3" />
                                   {isId
                                     ? 'Transkrip Coretan / Anotasi'
                                     : 'Handwriting / Annotation Transcript'}
                                 </p>
-                                <p className="text-xs text-amber-100 whitespace-pre-wrap leading-relaxed">
+                                <p className="text-xs text-[#D4D3CE] whitespace-pre-wrap leading-relaxed prose-measure">
                                   {p.scribbleTranscript}
                                 </p>
                               </div>
@@ -663,7 +662,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                                       [p.pageNumber]: !prev[p.pageNumber],
                                     }))
                                   }
-                                  className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-white"
+                                  className="inline-flex items-center gap-1 text-[11px] text-[#94969C] hover:text-[#F4F3EF]"
                                 >
                                   <Eye className="w-3 h-3" />
                                   {showFullText
@@ -675,7 +674,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                                     : `View extracted text (${p.transcribedText.length} chars)`}
                                 </button>
                                 {showFullText && (
-                                  <pre className="mt-1.5 rounded-lg bg-[#0B051C] border border-[#271C4B] p-2 text-[11px] text-slate-300 whitespace-pre-wrap font-sans max-h-32 overflow-y-auto">
+                                  <pre className="mt-1.5 rounded-lg bg-[#17191C] border border-[#272A30] p-2.5 text-[11px] text-[#D4D3CE] whitespace-pre-wrap font-sans max-h-32 overflow-y-auto">
                                     {p.transcribedText}
                                   </pre>
                                 )}
@@ -683,7 +682,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                             )}
 
                             {p.errorMessage && (
-                              <p className="text-[11px] text-[#FCA5A5]">{p.errorMessage}</p>
+                              <p className="text-[11px] text-[#F87171]">{p.errorMessage}</p>
                             )}
                           </div>
                         </div>
@@ -695,8 +694,8 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
 
               {/* Confirm / Discard after transparent PDF inspection */}
               {pendingMaterials && !isProcessing && (
-                <div className="pt-2 border-t border-[#2E2252] flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-[11px] text-slate-300">
+                <div className="pt-3 border-t border-[#272A30] flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] text-[#D4D3CE]">
                     {isId
                       ? 'Periksa Catatan AI tiap halaman di atas (klik Perbesar Proses), lalu simpan ke Study Set.'
                       : 'Review AI page notes above, then save to your Study Set.'}
@@ -708,14 +707,14 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                         resetPdfInspector();
                         setStatusMsg(null);
                       }}
-                      className="px-3 py-1.5 rounded-lg bg-[#221647] hover:bg-[#2E205E] text-xs text-slate-200"
+                      className="px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs text-[#D4D3CE]"
                     >
                       {isId ? 'Buang' : 'Discard'}
                     </button>
                     <button
                       type="button"
                       onClick={handleConfirmPendingMaterials}
-                      className="px-4 py-1.5 rounded-lg bg-[#C4A5E8] hover:bg-[#d2b8f0] text-[#0D061F] text-xs font-semibold"
+                      className="px-4 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold"
                     >
                       {isId ? 'Simpan ke Materi Study Set' : 'Save to Study Set'}
                     </button>
@@ -727,16 +726,16 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
 
           {/* Tab Body */}
           {activeTab === 'upload' && !pendingMaterials && (
-            <div className="space-y-3">
+            <div className="space-y-4">
               {/* Transparent PDF Scan Mode Selector */}
-              <div className="rounded-xl bg-[#150C31] border border-[#2E2252] p-3 space-y-2">
+              <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-white flex items-center gap-1.5">
-                    <ScanSearch className="w-3.5 h-3.5 text-[#C4A5E8]" />
+                  <span className="text-xs font-semibold text-[#F4F3EF] flex items-center gap-1.5">
+                    <ScanSearch className="w-3.5 h-3.5 text-[#E8A838]" />
                     {isId ? 'Mode Pemindaian PDF & Coretan' : 'PDF & Scribble Scan Mode'}
                   </span>
                   {!hasHealthyKey && (
-                    <span className="text-[10px] text-amber-300 font-mono">
+                    <span className="text-[11px] text-[#FBBF24] font-mono">
                       {isId ? 'Key AI belum aktif → mode teks' : 'No AI key → text only'}
                     </span>
                   )}
@@ -777,12 +776,12 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                         onClick={() => setPdfScanMode(mode.id)}
                         className={`text-left rounded-lg p-2.5 border transition-colors ${
                           active
-                            ? 'bg-[#24174D] border-[#C4A5E8] text-white'
-                            : 'bg-[#100826] border-[#2B1F4E] text-slate-300 hover:border-[#5D4999]'
+                            ? 'bg-[#1E2025] border-[#E8A838] text-[#F4F3EF]'
+                            : 'bg-[#0E0F11] border-[#272A30] text-[#D4D3CE] hover:border-[#343840]'
                         }`}
                       >
                         <p className="text-[11px] font-semibold">{mode.title}</p>
-                        <p className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                        <p className="text-[11px] text-[#94969C] mt-0.5 leading-snug">
                           {mode.desc}
                         </p>
                       </button>
@@ -805,10 +804,10 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                 onClick={() => !isProcessing && fileInputRef.current?.click()}
                 className={`cursor-pointer rounded-xl border-2 border-dashed px-6 py-9 text-center transition-colors ${
                   isProcessing
-                    ? 'border-[#38296B] bg-[#130A2B] opacity-60 cursor-wait'
+                    ? 'border-[#272A30] bg-[#0E0F11] opacity-60 cursor-wait'
                     : isDragging
-                    ? 'border-[#C4A5E8] bg-[#211547]'
-                    : 'border-[#53438A] bg-[#140B2F] hover:border-[#8D78CF]'
+                    ? 'border-[#E8A838] bg-[#1E2025]'
+                    : 'border-[#343840] bg-[#0E0F11] hover:border-[#E8A838]'
                 }`}
               >
                 <input
@@ -819,19 +818,19 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                   className="hidden"
                   onChange={(e) => handleFiles(e.target.files)}
                 />
-                <div className="flex items-center justify-center gap-3 text-white mb-2">
-                  <UploadCloud className="w-10 h-10 text-slate-100 shrink-0" />
+                <div className="flex items-center justify-center gap-3 text-[#F4F3EF] mb-2">
+                  <UploadCloud className="w-10 h-10 text-[#E8A838] shrink-0" />
                   <div className="text-left">
-                    <p className="text-sm text-slate-100">
+                    <p className="text-sm text-[#F4F3EF]">
                       <strong className="font-semibold">Click</strong> to select or{' '}
                       <strong className="font-semibold">drag and drop</strong> to add files
                     </p>
-                    <div className="flex items-center gap-2 mt-1.5 text-slate-300">
+                    <div className="flex items-center gap-2 mt-1.5 text-[#94969C]">
                       <FileAudio className="w-4 h-4" />
                       <FileVideo className="w-4 h-4" />
                       <FileText className="w-4 h-4" />
                       <FileImage className="w-4 h-4" />
-                      <span className="text-[11px] text-slate-400">
+                      <span className="text-[11px] text-[#94969C]">
                         PDF (Hybrid Vision), DOCX, TXT, CSV, PNG/JPG
                       </span>
                     </div>
@@ -843,7 +842,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
 
           {activeTab === 'youtube' && (
             <form onSubmit={handleExtractYouTube} className="space-y-3">
-              <label className="block text-xs text-slate-300">
+              <label className="block text-xs text-[#D4D3CE]">
                 {isId
                   ? 'Tempel link video YouTube (sistem akan mengekstrak judul & transkrip subtitle secara otomatis):'
                   : 'Paste a YouTube video URL to extract title and captions:'}
@@ -854,12 +853,12 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                 value={youtubeUrl}
                 onChange={(e) => setYoutubeUrl(e.target.value)}
                 placeholder="https://www.youtube.com/watch?v=..."
-                className="w-full rounded-xl bg-[#0A051A] border border-[#3B2B6E] focus:border-[#C4A5E8] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none"
+                className="w-full rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3.5 py-2.5 text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={isProcessing}
-                className="w-full py-2.5 rounded-xl bg-[#C4A5E8] hover:bg-[#d2b8f0] text-[#0D061F] font-semibold text-xs transition-colors disabled:opacity-60"
+                className="w-full py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] font-semibold text-xs transition-colors disabled:opacity-60"
               >
                 {isProcessing
                   ? isId
@@ -879,7 +878,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                 value={pasteTitle}
                 onChange={(e) => setPasteTitle(e.target.value)}
                 placeholder={isId ? 'Judul catatan (opsional)...' : 'Note title (optional)...'}
-                className="w-full rounded-xl bg-[#0A051A] border border-[#3B2B6E] focus:border-[#C4A5E8] px-3.5 py-2 text-sm text-white placeholder:text-slate-500 focus:outline-none"
+                className="w-full rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3.5 py-2 text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
               />
               <textarea
                 rows={5}
@@ -890,11 +889,11 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                     ? 'Tempel ringkasan materi, teks buku, atau catatan kuliah di sini...'
                     : 'Paste lecture notes, textbook paragraphs, or raw study text here...'
                 }
-                className="w-full rounded-xl bg-[#0A051A] border border-[#3B2B6E] focus:border-[#C4A5E8] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none resize-none"
+                className="w-full rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3.5 py-2.5 text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none resize-none"
               />
               <button
                 type="submit"
-                className="w-full py-2.5 rounded-xl bg-[#C4A5E8] hover:bg-[#d2b8f0] text-[#0D061F] font-semibold text-xs transition-colors"
+                className="w-full py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] font-semibold text-xs transition-colors"
               >
                 {isId ? 'Tambahkan Materi Teks' : 'Add Text Material'}
               </button>
@@ -903,28 +902,26 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
 
           {activeTab === 'combine' && (
             <div className="space-y-3">
-              <p className="text-xs text-slate-300">
+              <p className="text-xs text-[#D4D3CE]">
                 {isId
                   ? 'Gabungkan materi dari Study Set lain yang tersimpan di browser:'
                   : 'Combine materials from other saved Study Sets:'}
               </p>
               {otherSets.length === 0 ? (
-                <div className="rounded-xl bg-[#160D33] border border-[#2E2252] p-4 text-xs text-slate-400">
+                <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-4 text-xs text-[#94969C]">
                   {isId
                     ? 'Belum ada Study Set lain yang tersedia untuk digabungkan.'
                     : 'No other Study Sets available to combine.'}
                 </div>
               ) : (
-                <div className="max-h-44 overflow-y-auto space-y-2">
+                <div className="max-h-44 overflow-y-auto rounded-lg bg-[#0E0F11] border border-[#272A30] divide-y divide-[#272A30]">
                   {otherSets.map((setItem) => {
                     const checked = selectedCombineIds.includes(setItem.id);
                     return (
                       <label
                         key={setItem.id}
-                        className={`flex items-center justify-between gap-3 rounded-xl p-3 border cursor-pointer transition-colors ${
-                          checked
-                            ? 'bg-[#221649] border-[#C4A5E8]'
-                            : 'bg-[#160D33] border-[#2E2252]'
+                        className={`flex items-center justify-between gap-3 px-3.5 py-3 cursor-pointer transition-colors ${
+                          checked ? 'bg-[#1E2025]' : 'hover:bg-[#1E2025]/60'
                         }`}
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
@@ -938,13 +935,13 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                                   : [...prev, setItem.id]
                               )
                             }
-                            className="accent-[#C4A5E8]"
+                            className="accent-[#E8A838]"
                           />
-                          <span className="text-xs font-medium text-white truncate">
+                          <span className="text-xs font-medium text-[#F4F3EF] truncate">
                             {setItem.title}
                           </span>
                         </div>
-                        <span className="text-[11px] font-mono text-slate-400 shrink-0">
+                        <span className="text-[11px] font-mono text-[#94969C] shrink-0">
                           {setItem.materials.length} mat
                         </span>
                       </label>
@@ -956,7 +953,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                 type="button"
                 disabled={selectedCombineIds.length === 0}
                 onClick={handleCombineSets}
-                className="w-full py-2.5 rounded-xl bg-[#C4A5E8] hover:bg-[#d2b8f0] disabled:opacity-40 text-[#0D061F] font-semibold text-xs transition-colors"
+                className="w-full py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] disabled:opacity-40 text-[#111214] font-semibold text-xs transition-colors"
               >
                 {isId ? 'Gabungkan Materi Terpilih' : 'Merge Selected Materials'}
               </button>
@@ -964,15 +961,15 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
           )}
 
           {activeTab === 'catalog' && (
-            <div className="space-y-2.5 max-h-56 overflow-y-auto">
+            <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] divide-y divide-[#272A30] max-h-56 overflow-y-auto">
               {CATALOG_STUDY_SETS.map((cat) => (
                 <div
                   key={cat.id}
-                  className="flex items-center justify-between gap-3 rounded-xl bg-[#160D33] border border-[#2E2252] p-3"
+                  className="flex items-center justify-between gap-3 px-3.5 py-3"
                 >
                   <div className="min-w-0">
-                    <p className="text-xs font-semibold text-white truncate">{cat.title}</p>
-                    <p className="text-[11px] text-slate-400 truncate mt-0.5">{cat.promptTopic}</p>
+                    <p className="text-xs font-semibold text-[#F4F3EF] truncate">{cat.title}</p>
+                    <p className="text-[11px] text-[#94969C] truncate mt-0.5">{cat.promptTopic}</p>
                   </div>
                   <button
                     type="button"
@@ -986,7 +983,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                       );
                       onClose();
                     }}
-                    className="px-3 py-1.5 rounded-lg bg-[#271B4D] hover:bg-[#352568] text-xs font-medium text-[#C4A5E8] whitespace-nowrap shrink-0"
+                    className="px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#343840] text-xs font-medium text-[#E8A838] whitespace-nowrap shrink-0"
                   >
                     {isId ? 'Pakai Materi' : 'Use Material'}
                   </button>
@@ -997,7 +994,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
         </div>
 
         {/* Bottom Proceed without materials */}
-        <div className="mt-4 flex justify-end shrink-0">
+        <div className="mt-4 pt-4 border-t border-[#272A30] flex justify-end shrink-0">
           <button
             type="button"
             disabled={isProcessing}
@@ -1005,7 +1002,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
               onProceedWithoutMaterials();
               handleCloseModal();
             }}
-            className="px-4 py-2 rounded-full border border-[#6E5BA6] hover:border-[#C4A5E8] text-xs font-medium text-slate-100 hover:bg-[#1D123E] transition-colors disabled:opacity-50"
+            className="px-4 py-2 rounded-lg border border-[#343840] hover:border-[#E8A838] text-xs font-medium text-[#D4D3CE] hover:bg-[#1E2025] transition-colors disabled:opacity-50"
           >
             Proceed without materials
           </button>

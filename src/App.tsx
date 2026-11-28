@@ -80,17 +80,17 @@ import {
   BookOpen,
   ClipboardCheck,
   Compass,
-  Crown,
   FileText,
+  GraduationCap,
   Home,
   KeyRound,
   Layers,
   Menu,
   MessageSquare,
-  Sparkles,
+  Share2,
+  SlidersHorizontal,
   ThumbsDown,
   ThumbsUp,
-  UserPlus,
   X,
 } from 'lucide-react';
 
@@ -1442,7 +1442,7 @@ export default function App() {
   const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode; badge?: number }> = [
     { id: 'home', label: 'Home', icon: <Home className="w-[18px] h-[18px]" /> },
     { id: 'materials', label: 'Materials', icon: <FileText className="w-[18px] h-[18px]" /> },
-    { id: 'smart_study', label: 'Smart Study', icon: <Sparkles className="w-[18px] h-[18px]" /> },
+    { id: 'smart_study', label: 'Smart Study', icon: <GraduationCap className="w-[18px] h-[18px]" /> },
     { id: 'study_guide', label: 'Study Guide', icon: <BookOpen className="w-[18px] h-[18px]" /> },
     { id: 'flashcards', label: 'Flashcards', icon: <Layers className="w-[18px] h-[18px]" /> },
     { id: 'test', label: 'Test', icon: <ClipboardCheck className="w-[18px] h-[18px]" /> },
@@ -1460,26 +1460,26 @@ export default function App() {
   ];
 
   const getSlotColor = (slot: ApiKeySlot) => {
-    if (!slot.apiKey.trim()) return 'bg-[#1D143B] text-slate-500 border-[#2E2252]';
+    if (!slot.apiKey.trim()) return 'bg-[#17191C] text-[#686B73] border-[#272A30]';
     if (slot.status === 'active')
-      return 'bg-[#152B2B] text-[#4ADE80] border-[#4ADE80]/80';
+      return 'bg-[#0F211B] text-[#34D399] border-[#34D399]/70';
     if (slot.status === 'ready')
-      return 'bg-[#231747] text-[#C4A5E8] border-[#614CA3]';
+      return 'bg-[#1E2025] text-[#F4F3EF] border-[#3E424B]';
     if (slot.status === 'exhausted')
-      return 'bg-amber-500/20 text-amber-300 border-amber-400/70';
-    return 'bg-[#2D1426] text-[#F87171] border-[#F87171]/70';
+      return 'bg-[#241D0F] text-[#FBBF24] border-[#FBBF24]/60';
+    return 'bg-[#261214] text-[#F87171] border-[#F87171]/60';
   };
 
   return (
-    <div className="min-h-screen bg-[#0D061F] text-slate-50 flex flex-col">
-      {/* Top Bar matching Thea Screenshots */}
-      <header className="h-16 bg-[#080315]/95 backdrop-blur-md border-b border-[#211640] px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
+    <div className="min-h-screen bg-[#111214] text-[#F4F3EF] flex flex-col">
+      {/* Top Bar — 1-Row Editorial Chrome */}
+      <header className="h-14 bg-[#0B0C0E]/95 backdrop-blur-md border-b border-[#272A30] px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
         {/* Left: Mobile Menu + Brand Wordmark */}
         <div className="flex items-center gap-3 shrink-0">
           <button
             type="button"
             onClick={() => setIsMobileNavOpen((v) => !v)}
-            className="lg:hidden p-2 rounded-lg text-slate-300 hover:text-white hover:bg-[#181032]"
+            className="lg:hidden p-2 rounded-lg text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#17191C] transition-colors"
             aria-label="Toggle navigation"
           >
             <Menu className="w-5 h-5" />
@@ -1488,11 +1488,11 @@ export default function App() {
           <button
             type="button"
             onClick={() => setActiveTab('home')}
-            className="flex items-center gap-2 text-white whitespace-nowrap shrink-0 cursor-pointer group"
+            className="flex items-center gap-2.5 text-[#F4F3EF] whitespace-nowrap shrink-0 cursor-pointer group"
           >
             <svg
               viewBox="0 0 32 32"
-              className="w-7 h-7 text-white shrink-0 transition-transform duration-200 group-hover:scale-105"
+              className="w-6 h-6 text-[#F4F3EF] shrink-0 transition-transform duration-150 group-hover:scale-105"
               fill="none"
               aria-hidden="true"
             >
@@ -1504,16 +1504,12 @@ export default function App() {
               />
               <path
                 d="M11 21L6.5 25.5M14 14L18 18"
-                stroke="#C4A5E8"
+                stroke="#E8A838"
                 strokeWidth="2"
                 strokeLinecap="round"
               />
-              <path
-                d="M7 7L8 9.5L10.5 10.5L8 11.5L7 14L6 11.5L3.5 10.5L6 9.5L7 7Z"
-                fill="#C4A5E8"
-              />
             </svg>
-            <span className="text-2xl font-display font-bold tracking-tight">Thea</span>
+            <span className="text-xl font-display font-bold tracking-tight">Thea</span>
           </button>
         </div>
 
@@ -1521,19 +1517,19 @@ export default function App() {
         <button
           type="button"
           onClick={() => setIsApiKeyModalOpen(true)}
-          className="hidden md:flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-[#130A2B] hover:bg-[#1A0F3B] border border-[#2E2252] transition-colors"
+          className="hidden md:flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] transition-colors whitespace-nowrap"
           title={
             isId
               ? 'Kelola maks. 6 Coarena API Key & pilih model live'
               : 'Manage up to 6 Coarena API Keys & pick live model'
           }
         >
-          <KeyRound className="w-3.5 h-3.5 text-[#C4A5E8] shrink-0" />
+          <KeyRound className="w-3.5 h-3.5 text-[#E8A838] shrink-0" />
           <div className="flex items-center gap-1">
             {slots.map((slot) => (
               <span
                 key={slot.slotIndex}
-                className={`w-5 h-5 rounded-md border text-[10px] font-mono font-bold flex items-center justify-center tabular-nums transition-colors ${getSlotColor(
+                className={`w-5 h-5 rounded border text-[10px] font-mono font-semibold flex items-center justify-center tabular-nums transition-colors ${getSlotColor(
                   slot
                 )}`}
               >
@@ -1541,17 +1537,17 @@ export default function App() {
               </span>
             ))}
           </div>
-          <span className="text-xs font-mono text-slate-300 truncate max-w-[140px]">
+          <span className="text-xs font-mono text-[#94969C] truncate max-w-[150px]">
             {configuredKeyCount > 0 ? selectedModel : isId ? 'Isi API Key' : 'Add Key'}
           </span>
         </button>
 
-        {/* Right: Share + Feedback + Avatar Crown Badge */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Right: Quiet Ghost Actions + Calibration Trigger */}
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setIsApiKeyModalOpen(true)}
-            className="md:hidden inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#1C123B] border border-[#3B2B6E] text-xs font-mono text-[#C4A5E8]"
+            className="md:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#17191C] border border-[#272A30] text-xs font-mono text-[#E8A838] whitespace-nowrap shrink-0"
           >
             <KeyRound className="w-3.5 h-3.5" />
             {configuredKeyCount}/6
@@ -1560,41 +1556,31 @@ export default function App() {
           <button
             type="button"
             onClick={handleShare}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-white hover:bg-slate-100 text-[#0D061F] text-xs font-semibold transition-transform active:scale-95 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
           >
-            <UserPlus className="w-3.5 h-3.5" />
-            <span>Share</span>
+            <Share2 className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Share</span>
           </button>
 
           <button
             type="button"
             onClick={() => setIsFeedbackModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-white hover:bg-slate-100 text-[#0D061F] text-xs font-semibold transition-transform active:scale-95 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
           >
             <MessageSquare className="w-3.5 h-3.5" />
-            <span>Feedback</span>
+            <span className="hidden sm:inline">Feedback</span>
           </button>
 
-          {/* Avatar with Crown Level Badge */}
           <button
             type="button"
             onClick={() => setIsDifficultyModalOpen(true)}
-            className="relative w-10 h-10 rounded-full bg-[#241848] border-2 border-[#C4A5E8]/60 flex items-center justify-center shrink-0 hover:border-white transition-colors"
+            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-xs font-mono tabular-nums text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
             title={`Level ${activeSet?.level ?? 1} · Likert ${activeSet?.likertLevel ?? 3}/6`}
           >
-            <svg viewBox="0 0 36 36" className="w-8 h-8" aria-hidden="true">
-              <circle cx="18" cy="18" r="16" fill="#E9D8FD" />
-              <ellipse cx="14" cy="10" rx="2.5" ry="6" fill="#FFFFFF" />
-              <ellipse cx="22" cy="10" rx="2.5" ry="6" fill="#FFFFFF" />
-              <circle cx="18" cy="21" r="7.5" fill="#FFFFFF" />
-              <circle cx="15.5" cy="20" r="1.2" fill="#2A174D" />
-              <circle cx="20.5" cy="20" r="1.2" fill="#2A174D" />
-              <ellipse cx="18" cy="22.5" rx="1.5" ry="1" fill="#F472B6" />
-            </svg>
-            <span className="absolute -top-1.5 -right-1 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[#FACC15] text-[#1C1200] text-[10px] font-mono font-extrabold leading-none shadow">
-              <Crown className="w-2.5 h-2.5 fill-current" />
-              {activeSet?.level ?? 1}
-            </span>
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[#E8A838]" />
+            <span>Lv.{activeSet?.level ?? 1}</span>
+            <span className="text-[#686B73]" aria-hidden="true">·</span>
+            <span className="text-[#94969C]">L{activeSet?.likertLevel ?? 3}/6</span>
           </button>
         </div>
       </header>
@@ -1604,9 +1590,9 @@ export default function App() {
         <aside
           className={`${
             isMobileNavOpen ? 'fixed inset-y-0 left-0 z-40 pt-16 flex' : 'hidden'
-          } lg:static lg:flex w-[210px] shrink-0 bg-[#080315] border-r border-[#211640] flex-col justify-between p-4`}
+          } lg:static lg:flex w-[220px] shrink-0 bg-[#0B0C0E] border-r border-[#272A30] flex-col justify-between p-4`}
         >
-          <div className="space-y-1.5">
+          <div className="space-y-1">
             {navItems.map((item) => {
               const active = activeTab === item.id;
               return (
@@ -1617,23 +1603,25 @@ export default function App() {
                     setActiveTab(item.id);
                     setIsMobileNavOpen(false);
                   }}
-                  className={`relative w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors text-left whitespace-nowrap ${
-                    active ? 'text-[#E9D8FD]' : 'text-slate-200 hover:text-white hover:bg-[#120A28]'
+                  className={`relative w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors duration-150 text-left whitespace-nowrap ${
+                    active
+                      ? 'text-[#F4F3EF]'
+                      : 'text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#17191C]/60'
                   }`}
                 >
                   {active && (
                     <motion.div
                       layoutId="sidebarActiveBg"
-                      transition={{ type: 'spring', stiffness: 320, damping: 28 }}
-                      className="absolute inset-0 rounded-xl bg-[#1A0F3B] border border-[#3B2B6E]/60 -z-0"
+                      transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                      className="absolute inset-0 rounded-lg bg-[#17191C] border border-[#343840] -z-0"
                     />
                   )}
-                  <span className={`relative z-10 ${active ? 'text-[#C4A5E8]' : 'text-slate-300'}`}>
+                  <span className={`relative z-10 ${active ? 'text-[#E8A838]' : 'text-[#94969C]'}`}>
                     {item.icon}
                   </span>
                   <span className="relative z-10 flex-1">{item.label}</span>
                   {typeof item.badge === 'number' && item.badge > 0 && (
-                    <span className="relative z-10 text-[10px] font-mono font-bold tabular-nums px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-300 border border-amber-400/35">
+                    <span className="relative z-10 text-[11px] font-mono font-semibold tabular-nums text-[#FBBF24]">
                       {item.badge}
                     </span>
                   )}
@@ -1643,9 +1631,9 @@ export default function App() {
           </div>
 
           {/* Bottom Sidebar Controls */}
-          <div className="space-y-3 pt-4 border-t border-[#211640]">
+          <div className="space-y-3 pt-4 border-t border-[#272A30]">
             <div>
-              <span className="block text-[11px] text-slate-400 mb-1">
+              <span className="block text-[11px] text-[#94969C] mb-1.5">
                 {isId ? 'Study Set Aktif' : 'Active Study Set'}
               </span>
               <select
@@ -1654,7 +1642,7 @@ export default function App() {
                   setActiveSetId(e.target.value);
                   setStarCelebration(null);
                 }}
-                className="w-full rounded-lg bg-[#130A2B] border border-[#2E2252] px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#C4A5E8] truncate"
+                className="w-full rounded-lg bg-[#17191C] border border-[#272A30] px-2.5 py-1.5 text-xs text-[#F4F3EF] focus:outline-none focus:border-[#E8A838] truncate"
               >
                 {studySets.map((s) => (
                   <option key={s.id} value={s.id}>
@@ -1665,13 +1653,13 @@ export default function App() {
             </div>
 
             <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="text-slate-400">UI</span>
-              <div className="flex items-center p-0.5 rounded-lg bg-[#130A2B] border border-[#2E2252]">
+              <span className="text-[#94969C]">{isId ? 'Bahasa UI' : 'UI Lang'}</span>
+              <div className="flex items-center p-0.5 rounded-lg bg-[#17191C] border border-[#272A30]">
                 <button
                   type="button"
                   onClick={() => setUiLang('id')}
-                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors ${
-                    uiLang === 'id' ? 'bg-[#C4A5E8] text-[#0D061F]' : 'text-slate-300'
+                  className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors ${
+                    uiLang === 'id' ? 'bg-[#E8A838] text-[#111214]' : 'text-[#94969C] hover:text-[#F4F3EF]'
                   }`}
                 >
                   ID
@@ -1679,8 +1667,8 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setUiLang('en')}
-                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors ${
-                    uiLang === 'en' ? 'bg-[#C4A5E8] text-[#0D061F]' : 'text-slate-300'
+                  className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold transition-colors ${
+                    uiLang === 'en' ? 'bg-[#E8A838] text-[#111214]' : 'text-[#94969C] hover:text-[#F4F3EF]'
                   }`}
                 >
                   EN
@@ -1690,8 +1678,8 @@ export default function App() {
           </div>
         </aside>
 
-        {/* Main Content Workspace with Celestial Aura */}
-        <main className="flex-1 overflow-y-auto bg-[#0D061F] celestial-aura relative">
+        {/* Main Content Workspace */}
+        <main className="flex-1 overflow-y-auto bg-[#111214] relative">
           <AnimatePresence mode="wait">
             <motion.div
               key={`${activeTab}-${activeSet?.id ?? 'none'}`}
@@ -1978,60 +1966,62 @@ export default function App() {
 
       {/* Feedback Log Modal */}
       {isFeedbackModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-          <div className="w-full max-w-xl max-h-[85vh] overflow-hidden rounded-2xl bg-[#130A2B] border border-[#2E2252] shadow-2xl flex flex-col">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-[#2E2252]">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="w-full max-w-xl max-h-[85vh] overflow-hidden rounded-xl bg-[#17191C] border border-[#272A30] shadow-2xl flex flex-col">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-[#272A30]">
               <div>
-                <h2 className="text-base font-display font-semibold text-white">
+                <h2 className="text-base font-display font-semibold text-[#F4F3EF]">
                   Coarena Reply Feedback History
                 </h2>
-                <p className="text-xs text-slate-400">
+                <p className="text-xs font-mono text-[#94969C]">
                   POST https://coarena.ai/api/v1/feedback
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setIsFeedbackModalOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white"
+                className="p-1.5 rounded-lg text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#1E2025] transition-colors"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="overflow-y-auto p-5 space-y-2.5">
+            <div className="overflow-y-auto p-5">
               {feedbackLogs.length === 0 ? (
-                <p className="text-xs text-slate-400 text-center py-6">
+                <p className="text-xs text-[#94969C] text-center py-8 prose-measure mx-auto">
                   {isId
-                    ? 'Belum ada rating balasan yang dikirim. Gunakan tombol Jempol Hijau/Merah di Smart Study untuk menilai balasan AI.'
+                    ? 'Belum ada rating balasan yang dikirim. Gunakan tombol Jempol di Smart Study untuk menilai balasan AI.'
                     : 'No reply ratings submitted yet. Use the Thumbs Up/Down buttons in Smart Study.'}
                 </p>
               ) : (
-                feedbackLogs.map((log) => (
-                  <div
-                    key={log.id}
-                    className="rounded-xl bg-[#181032] border border-[#2E2252] p-3.5 flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-xs font-medium text-white truncate">
-                        {log.questionPreview}
-                      </p>
-                      <p className="text-[11px] font-mono text-slate-400 mt-0.5">
-                        ID: {log.coarenaRequestId} · Slot {log.slotIndex}
-                      </p>
-                    </div>
-                    <span
-                      className={`inline-flex items-center gap-1 text-xs font-semibold shrink-0 ${
-                        log.rating === 'up' ? 'text-[#4ADE80]' : 'text-[#F87171]'
-                      }`}
+                <div className="divide-y divide-[#272A30] border border-[#272A30] rounded-lg bg-[#0E0F11]">
+                  {feedbackLogs.map((log) => (
+                    <div
+                      key={log.id}
+                      className="px-4 py-3 flex items-center justify-between gap-3"
                     >
-                      {log.rating === 'up' ? (
-                        <ThumbsUp className="w-3.5 h-3.5" />
-                      ) : (
-                        <ThumbsDown className="w-3.5 h-3.5" />
-                      )}
-                      {log.rating.toUpperCase()}
-                    </span>
-                  </div>
-                ))
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-[#F4F3EF] truncate">
+                          {log.questionPreview}
+                        </p>
+                        <p className="text-[11px] font-mono text-[#94969C] mt-0.5 tabular-nums">
+                          ID: {log.coarenaRequestId} · Slot {log.slotIndex}
+                        </p>
+                      </div>
+                      <span
+                        className={`inline-flex items-center gap-1 text-xs font-semibold shrink-0 ${
+                          log.rating === 'up' ? 'text-[#34D399]' : 'text-[#F87171]'
+                        }`}
+                      >
+                        {log.rating === 'up' ? (
+                          <ThumbsUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ThumbsDown className="w-3.5 h-3.5" />
+                        )}
+                        {log.rating.toUpperCase()}
+                      </span>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           </div>
@@ -2045,16 +2035,16 @@ export default function App() {
             initial={{ opacity: 0, y: 12, scale: 0.96 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 8, scale: 0.96 }}
-            transition={{ duration: 0.18 }}
-            className="fixed bottom-[72px] right-5 z-50 max-w-sm rounded-xl border px-4 py-3 text-xs font-medium shadow-2xl flex items-center justify-between gap-3 bg-[#181032] border-[#C4A5E8]/70 text-white"
+            transition={{ duration: 0.16 }}
+            className="fixed bottom-[72px] right-5 z-50 max-w-sm rounded-lg border px-4 py-3 text-xs font-medium shadow-2xl flex items-center justify-between gap-3 bg-[#17191C] border-[#343840] text-[#F4F3EF]"
           >
             <span
               className={
                 toast.type === 'error'
-                  ? 'text-[#FCA5A5]'
+                  ? 'text-[#F87171]'
                   : toast.type === 'success'
-                  ? 'text-[#4ADE80]'
-                  : 'text-[#E9D8FD]'
+                  ? 'text-[#34D399]'
+                  : 'text-[#E8A838]'
               }
             >
               {toast.message}
@@ -2062,7 +2052,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setToast(null)}
-              className="text-slate-400 hover:text-white shrink-0"
+              className="text-[#94969C] hover:text-[#F4F3EF] shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>

@@ -1,5 +1,7 @@
 import React from 'react';
 import { ResearchMatrixTable, ResearchSource } from '../types';
+import { DesmosEquationBlock, KaTeXMath } from './RichStudyText';
+import { unicodeMathToLatex } from '../utils/mathFormat';
 import { BookOpen } from 'lucide-react';
 
 interface ResearchProseRendererProps {
@@ -59,14 +61,44 @@ export const InlineTextWithGroupedCitations: React.FC<{
   const segments = text.split(clusterRegex);
 
   const renderStyledInline = (plain: string, keyPrefix: string) => {
-    // Support **bold**, *italic*, `code` safely via token splitting (no raw HTML)
-    const tokenRegex = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
+    // Support $$...$$, $...$, ==stabilo==, **bold**, *italic*, `code` safely via token splitting
+    const tokenRegex = /(\$\$[^$]+\$\$|\$[^\n$]+\$|==[^=\n]+==|\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
     const tokens = plain.split(tokenRegex);
     return tokens.map((tok, i) => {
+      if (tok.startsWith('$$') && tok.endsWith('$$') && tok.length > 4) {
+        return (
+          <KaTeXMath
+            key={`${keyPrefix}-${i}`}
+            latex={unicodeMathToLatex(tok.slice(2, -2))}
+            displayMode={false}
+            className="mx-0.5"
+          />
+        );
+      }
+      if (tok.startsWith('$') && tok.endsWith('$') && tok.length > 2) {
+        const inner = tok.slice(1, -1);
+        if (!/^\d[\d.,]*(?:\s|$)/.test(inner.trim())) {
+          return (
+            <KaTeXMath
+              key={`${keyPrefix}-${i}`}
+              latex={unicodeMathToLatex(inner)}
+              displayMode={false}
+              className="mx-0.5"
+            />
+          );
+        }
+      }
+      if (tok.startsWith('==') && tok.endsWith('==') && tok.length > 4) {
+        return (
+          <mark key={`${keyPrefix}-${i}`} className="stabilo-yellow">
+            {renderStyledInline(tok.slice(2, -2), `${keyPrefix}-hl-${i}`)}
+          </mark>
+        );
+      }
       if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
         return (
-          <strong key={`${keyPrefix}-${i}`} className="font-semibold text-white">
-            {tok.slice(2, -2)}
+          <strong key={`${keyPrefix}-${i}`} className="font-semibold text-[#F4F3EF]">
+            {renderStyledInline(tok.slice(2, -2), `${keyPrefix}-b-${i}`)}
           </strong>
         );
       }
@@ -74,7 +106,7 @@ export const InlineTextWithGroupedCitations: React.FC<{
         return (
           <code
             key={`${keyPrefix}-${i}`}
-            className="px-1.5 py-0.5 rounded bg-[#0E0721] border border-[#2E2252] font-mono text-[12px] text-[#E9D8FD]"
+            className="px-1.5 py-0.5 rounded bg-[#0E0F11] border border-[#272A30] font-mono text-[12px] text-[#E8A838]"
           >
             {tok.slice(1, -1)}
           </code>
@@ -82,8 +114,8 @@ export const InlineTextWithGroupedCitations: React.FC<{
       }
       if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
         return (
-          <em key={`${keyPrefix}-${i}`} className="italic text-slate-100">
-            {tok.slice(1, -1)}
+          <em key={`${keyPrefix}-${i}`} className="italic text-[#F4F3EF]">
+            {renderStyledInline(tok.slice(1, -1), `${keyPrefix}-i-${i}`)}
           </em>
         );
       }
@@ -123,10 +155,10 @@ export const InlineTextWithGroupedCitations: React.FC<{
               title={tooltipTitles}
               className={`inline-flex items-center gap-1 mx-1 px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold border align-baseline transition-colors cursor-pointer ${
                 isActive
-                  ? 'bg-[#C4A5E8] text-[#0D061F] border-[#C4A5E8]'
+                  ? 'bg-[#E8A838] text-[#111214] border-[#E8A838]'
                   : validIds.length > 0
-                  ? 'bg-[#231747] text-[#D8B4FE] border-[#4A3685] hover:bg-[#312161] hover:border-[#C4A5E8]'
-                  : 'bg-[#1A1233] text-slate-400 border-[#2E2252]'
+                  ? 'bg-[#0E0F11] text-[#E8A838] border-[#343840] hover:bg-[#1E2025] hover:border-[#E8A838]'
+                  : 'bg-[#0E0F11] text-[#94969C] border-[#272A30]'
               }`}
             >
               <BookOpen className="w-3 h-3 shrink-0" />
@@ -149,13 +181,13 @@ export const MatrixTableCard: React.FC<{
   if (!matrix.columns || matrix.columns.length === 0) return null;
 
   return (
-    <div className="rounded-xl border border-[#2E2252] bg-[#0E0721] overflow-hidden my-3">
+    <div className="rounded-lg border border-[#272A30] bg-[#0E0F11] overflow-hidden my-3">
       {matrix.title && (
-        <div className="px-4 py-2.5 bg-[#190F36] border-b border-[#2E2252] flex items-center justify-between gap-2">
-          <span className="text-xs font-display font-bold text-[#E9D8FD]">
+        <div className="px-4 py-2.5 bg-[#17191C] border-b border-[#272A30] flex items-center justify-between gap-2">
+          <span className="text-xs font-display font-bold text-[#F4F3EF]">
             {matrix.title}
           </span>
-          <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+          <span className="text-[11px] font-mono text-[#94969C] tabular-nums">
             {matrix.rows.length} baris × {matrix.columns.length} kolom
           </span>
         </div>
@@ -163,11 +195,11 @@ export const MatrixTableCard: React.FC<{
       <div className="overflow-x-auto">
         <table className="w-full text-left border-collapse text-xs">
           <thead>
-            <tr className="bg-[#1A1038] border-b border-[#2E2252]">
+            <tr className="bg-[#17191C] border-b border-[#272A30]">
               {matrix.columns.map((col, cIdx) => (
                 <th
                   key={cIdx}
-                  className="px-3.5 py-2.5 font-display font-semibold text-[#E9D8FD] align-top min-w-[140px]"
+                  className="px-3.5 py-2.5 font-display font-semibold text-[#F4F3EF] align-top min-w-[140px]"
                 >
                   <InlineTextWithGroupedCitations
                     text={col}
@@ -179,11 +211,11 @@ export const MatrixTableCard: React.FC<{
               ))}
             </tr>
           </thead>
-          <tbody className="divide-y divide-[#241945]">
+          <tbody className="divide-y divide-[#272A30]">
             {matrix.rows.map((row, rIdx) => (
               <tr
                 key={rIdx}
-                className="odd:bg-[#0E0721] even:bg-[#130A2B]/80 hover:bg-[#1D123D] transition-colors"
+                className="odd:bg-[#0E0F11] even:bg-[#141619] hover:bg-[#1E2025] transition-colors"
               >
                 {matrix.columns.map((_, cIdx) => {
                   const cellText = row[cIdx] ?? '—';
@@ -191,7 +223,7 @@ export const MatrixTableCard: React.FC<{
                     <td
                       key={cIdx}
                       className={`px-3.5 py-2.5 align-top leading-relaxed ${
-                        cIdx === 0 ? 'font-semibold text-white' : 'text-slate-200'
+                        cIdx === 0 ? 'font-semibold text-[#F4F3EF]' : 'text-[#D4D3CE]'
                       }`}
                     >
                       <InlineTextWithGroupedCitations
@@ -228,6 +260,7 @@ function isSeparatorRow(line: string): boolean {
 
 type ParsedBlock =
   | { type: 'heading'; level: number; text: string }
+  | { type: 'math'; equations: string[] }
   | { type: 'table'; columns: string[]; rows: string[][] }
   | { type: 'ul'; items: string[] }
   | { type: 'ol'; items: string[] }
@@ -245,6 +278,33 @@ function parseMarkdownBlocks(raw: string): ParsedBlock[] {
 
     if (!trimmed) {
       i++;
+      continue;
+    }
+
+    // Standalone $$ ... $$ display math block
+    if (trimmed.startsWith('$$')) {
+      let mathAcc = trimmed.slice(2);
+      if (mathAcc.includes('$$')) {
+        const inner = mathAcc.slice(0, mathAcc.indexOf('$$')).trim();
+        if (inner) blocks.push({ type: 'math', equations: [unicodeMathToLatex(inner)] });
+        i++;
+        continue;
+      }
+      i++;
+      while (i < lines.length) {
+        const nextLine = lines[i];
+        const endIdx = nextLine.indexOf('$$');
+        if (endIdx !== -1) {
+          mathAcc += '\n' + nextLine.slice(0, endIdx);
+          i++;
+          break;
+        }
+        mathAcc += '\n' + nextLine;
+        i++;
+      }
+      if (mathAcc.trim()) {
+        blocks.push({ type: 'math', equations: [unicodeMathToLatex(mathAcc.trim())] });
+      }
       continue;
     }
 
@@ -348,8 +408,11 @@ export const ResearchProseRenderer: React.FC<ResearchProseRendererProps> = ({
   const blocks = React.useMemo(() => parseMarkdownBlocks(text), [text]);
 
   return (
-    <div className="space-y-3 text-sm text-slate-200 leading-relaxed">
+    <div className="space-y-3 text-sm text-[#D4D3CE] leading-relaxed prose-measure">
       {blocks.map((block, idx) => {
+        if (block.type === 'math') {
+          return <DesmosEquationBlock key={idx} equations={block.equations} />;
+        }
         if (block.type === 'table') {
           return (
             <MatrixTableCard
@@ -366,8 +429,8 @@ export const ResearchProseRenderer: React.FC<ResearchProseRendererProps> = ({
           return (
             <h4
               key={idx}
-              className={`font-display font-bold text-white pt-2 ${
-                block.level <= 2 ? 'text-base' : 'text-sm text-[#E9D8FD]'
+              className={`font-display font-bold pt-2 ${
+                block.level <= 2 ? 'text-base text-[#F4F3EF]' : 'text-sm text-[#E8A838]'
               }`}
             >
               <InlineTextWithGroupedCitations
@@ -384,7 +447,7 @@ export const ResearchProseRenderer: React.FC<ResearchProseRendererProps> = ({
           return (
             <blockquote
               key={idx}
-              className="rounded-xl bg-[#110826] border border-[#3B2B6E] px-4 py-3 text-xs text-slate-300 italic"
+              className="border-l-2 border-[#E8A838] bg-[#0E0F11] pl-4 pr-3 py-2.5 text-xs text-[#D4D3CE] italic"
             >
               <InlineTextWithGroupedCitations
                 text={block.text}
@@ -398,7 +461,7 @@ export const ResearchProseRenderer: React.FC<ResearchProseRendererProps> = ({
 
         if (block.type === 'ul') {
           return (
-            <ul key={idx} className="list-disc pl-5 space-y-1.5 text-sm text-slate-200">
+            <ul key={idx} className="list-disc pl-5 space-y-1.5 text-sm text-[#D4D3CE]">
               {block.items.map((item, k) => (
                 <li key={k}>
                   <InlineTextWithGroupedCitations
@@ -415,7 +478,7 @@ export const ResearchProseRenderer: React.FC<ResearchProseRendererProps> = ({
 
         if (block.type === 'ol') {
           return (
-            <ol key={idx} className="list-decimal pl-5 space-y-1.5 text-sm text-slate-200">
+            <ol key={idx} className="list-decimal pl-5 space-y-1.5 text-sm text-[#D4D3CE]">
               {block.items.map((item, k) => (
                 <li key={k}>
                   <InlineTextWithGroupedCitations

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ApiKeySlot, CoarenaModel, SlotModelOverrides, UiLanguage } from '../types';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 import {
+  Check,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -10,7 +11,6 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
-  Sparkles,
   X,
   AlertTriangle,
 } from 'lucide-react';
@@ -112,15 +112,15 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     switch (slot.status) {
       case 'active':
         return (
-          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4ADE80]">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#34D399]">
             <CheckCircle2 className="w-3.5 h-3.5" />
             {isId ? 'Aktif' : 'Active'}
           </span>
         );
       case 'ready':
         return (
-          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#C4A5E8]">
-            <Sparkles className="w-3.5 h-3.5" />
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#E8A838]">
+            <Check className="w-3.5 h-3.5" />
             {isId ? 'Siap (Cadangan)' : 'Ready (Standby)'}
           </span>
         );
@@ -130,7 +130,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             ? Math.ceil((slot.cooldownUntil - Date.now()) / 1000)
             : 0;
         return (
-          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-400">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#FBBF24]">
             <AlertTriangle className="w-3.5 h-3.5" />
             {remainSec > 0
               ? isId
@@ -151,7 +151,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         );
       default:
         return (
-          <span className="text-xs text-slate-500">
+          <span className="text-xs text-[#686B73]">
             {isId ? 'Kosong' : 'Empty'}
           </span>
         );
@@ -159,21 +159,21 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-      <div className="w-full max-w-4xl max-h-[90vh] overflow-hidden rounded-2xl bg-[#130A2B] border border-[#2E2252] shadow-2xl flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+      <div className="w-full max-w-4xl max-h-[90vh] overflow-hidden rounded-xl bg-[#17191C] border border-[#272A30] shadow-2xl flex flex-col">
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-[#2E2252]">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-[#272A30] bg-[#0B0C0E]">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-[#24164A] border border-[#3B2B6E] flex items-center justify-center text-[#C4A5E8]">
+            <div className="w-9 h-9 rounded-lg bg-[#17191C] border border-[#272A30] flex items-center justify-center text-[#E8A838]">
               <KeyRound className="w-4 h-4" />
             </div>
             <div>
-              <h2 className="text-lg font-display font-semibold text-white">
+              <h2 className="text-lg font-display font-semibold text-[#F4F3EF]">
                 {isId
                   ? 'Coarena API Keys & Model Live (Maks. 6 Key)'
                   : 'Coarena API Keys & Live Models (Up to 6 Keys)'}
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-[#94969C]">
                 {configuredCount}/6 {isId ? 'slot terisi' : 'configured'} · {healthyCount}{' '}
                 {isId ? 'siap pakai' : 'healthy'} ·{' '}
                 {healthyCount >= 2
@@ -183,14 +183,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   : isId
                   ? 'Isi min. 2 key untuk Deep Research'
                   : 'Need 2+ keys for Deep Research'}{' '}
-                · <span className="font-mono text-[#C4A5E8]">https://coarena.ai/api/v1</span>
+                · <span className="font-mono text-[#E8A838]">https://coarena.ai/api/v1</span>
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-[#1F1542] transition-colors"
+            className="p-2 rounded-lg text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#1E2025] transition-colors"
             aria-label="Close"
           >
             <X className="w-5 h-5" />
@@ -200,8 +200,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         {/* Body */}
         <div className="overflow-y-auto p-6 space-y-6">
           {/* Auto-failover summary */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#1B1238] border border-[#2E2252] px-4 py-3 text-xs text-slate-300">
-            <p className="leading-relaxed max-w-2xl">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#0E0F11] border border-[#272A30] px-4 py-3 text-xs text-[#D4D3CE]">
+            <p className="leading-relaxed prose-measure">
               {isId
                 ? 'Saat slot aktif terkena batas kuota (429/402) atau gagal autentikasi (401), sistem otomatis menandai slot dan beralih ke slot sehat berikutnya secara berurutan.'
                 : 'When the active slot hits quota limits (429/402) or auth errors (401), requests automatically rotate to the next healthy key slot.'}
@@ -209,7 +209,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             <button
               type="button"
               onClick={onResetAllExhausted}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#271B4D] hover:bg-[#332463] text-[#C4A5E8] font-medium transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#343840] text-[#E8A838] font-medium transition-colors whitespace-nowrap shrink-0"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               {isId ? 'Reset Status Limit' : 'Reset Exhausted'}
@@ -217,7 +217,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           </div>
 
           {testMessage && (
-            <div className="rounded-xl bg-[#1F1542] border border-[#C4A5E8]/40 px-4 py-2.5 text-xs text-[#E9D8FD]">
+            <div className="rounded-lg bg-[#0E0F11] border border-[#E8A838]/40 px-4 py-2.5 text-xs text-[#F4F3EF]">
               {testMessage}
             </div>
           )}
@@ -232,13 +232,13 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   key={slot.slotIndex}
                   className={`rounded-xl p-4 border transition-colors ${
                     isCurrent
-                      ? 'bg-[#1D133E] border-[#C4A5E8]/70'
-                      : 'bg-[#181032] border-[#2E2252]'
+                      ? 'bg-[#1E2025] border-[#E8A838]/70'
+                      : 'bg-[#0E0F11] border-[#272A30]'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2 mb-2.5">
                     <div className="flex items-center gap-2 min-w-0">
-                      <span className="w-6 h-6 rounded-full bg-[#2B1F54] text-[#C4A5E8] font-mono text-xs font-semibold flex items-center justify-center shrink-0">
+                      <span className="w-6 h-6 rounded-md bg-[#17191C] border border-[#272A30] text-[#E8A838] font-mono text-xs font-semibold flex items-center justify-center shrink-0 tabular-nums">
                         {slot.slotIndex}
                       </span>
                       <input
@@ -246,7 +246,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                         value={slot.label}
                         onChange={(e) => onUpdateSlot(slot.slotIndex, { label: e.target.value })}
                         placeholder={`Key ${slot.slotIndex}`}
-                        className="bg-transparent text-sm font-medium text-white focus:outline-none border-b border-transparent focus:border-[#C4A5E8] w-28 truncate"
+                        className="bg-transparent text-sm font-medium text-[#F4F3EF] focus:outline-none border-b border-transparent focus:border-[#E8A838] w-28 truncate"
                       />
                     </div>
                     {renderStatusLabel(slot)}
@@ -267,7 +267,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                           });
                         }}
                         placeholder="ca_... / sk-..."
-                        className="w-full rounded-lg bg-[#0E0721] border border-[#2E2252] focus:border-[#C4A5E8] px-3 py-2 pr-9 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none"
+                        className="w-full rounded-lg bg-[#17191C] border border-[#272A30] focus:border-[#E8A838] px-3 py-2 pr-9 text-xs font-mono text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
                       />
                       <button
                         type="button"
@@ -277,7 +277,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                             [slot.slotIndex]: !prev[slot.slotIndex],
                           }))
                         }
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#94969C] hover:text-[#F4F3EF]"
                         aria-label="Toggle visibility"
                       >
                         {isVisible ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
@@ -287,7 +287,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       type="button"
                       disabled={!slot.apiKey.trim() || testingSlot === slot.slotIndex}
                       onClick={() => handleTestSlot(slot)}
-                      className="px-3 py-2 rounded-lg bg-[#271B4D] hover:bg-[#352568] disabled:opacity-40 text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0"
+                      className="px-3 py-2 rounded-lg bg-[#17191C] hover:bg-[#272A30] border border-[#343840] disabled:opacity-40 text-xs font-medium text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
                     >
                       {testingSlot === slot.slotIndex
                         ? '...'
@@ -297,7 +297,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     </button>
                   </div>
 
-                  <div className="mt-2 flex items-center justify-between text-[11px] text-slate-400 font-mono tabular-nums">
+                  <div className="mt-2 flex items-center justify-between text-[11px] text-[#94969C] font-mono tabular-nums">
                     <span>
                       {isId ? 'Permintaan:' : 'Requests:'} {slot.requestCount}
                     </span>
@@ -309,8 +309,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   </div>
 
                   {onUpdateSlotModelOverride && (
-                    <div className="mt-2 pt-2 border-t border-[#2E2252]/60 flex items-center gap-2">
-                      <span className="text-[10px] text-slate-400 shrink-0">
+                    <div className="mt-2.5 pt-2.5 border-t border-[#272A30] flex items-center gap-2">
+                      <span className="text-[11px] text-[#94969C] shrink-0">
                         {isId ? 'Model Agen:' : 'Agent Model:'}
                       </span>
                       {availableModels.length > 0 ? (
@@ -319,7 +319,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                           onChange={(e) =>
                             onUpdateSlotModelOverride(slot.slotIndex, e.target.value)
                           }
-                          className="flex-1 min-w-0 rounded-md bg-[#0E0721] border border-[#2E2252] px-2 py-1 text-[11px] font-mono text-[#C4A5E8] focus:outline-none focus:border-[#C4A5E8] truncate"
+                          className="flex-1 min-w-0 rounded-md bg-[#17191C] border border-[#272A30] px-2 py-1 text-[11px] font-mono text-[#E8A838] focus:outline-none focus:border-[#E8A838] truncate"
                         >
                           <option value="">Default ({selectedModel})</option>
                           {availableModels.map((m) => (
@@ -336,7 +336,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                             onUpdateSlotModelOverride(slot.slotIndex, e.target.value)
                           }
                           placeholder={`Default: ${selectedModel}`}
-                          className="flex-1 min-w-0 rounded-md bg-[#0E0721] border border-[#2E2252] px-2 py-1 text-[11px] font-mono text-[#C4A5E8] placeholder:text-slate-600 focus:outline-none focus:border-[#C4A5E8]"
+                          className="flex-1 min-w-0 rounded-md bg-[#17191C] border border-[#272A30] px-2 py-1 text-[11px] font-mono text-[#E8A838] placeholder:text-[#686B73] focus:outline-none focus:border-[#E8A838]"
                         />
                       )}
                     </div>
@@ -347,23 +347,23 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           </div>
 
           {/* Live Coarena Model Selection */}
-          <div className="rounded-xl bg-[#181032] border border-[#2E2252] p-4 space-y-3">
+          <div className="pt-5 border-t border-[#272A30] space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h3 className="text-sm font-display font-semibold text-white">
+                <h3 className="text-sm font-display font-semibold text-[#F4F3EF]">
                   {isId ? 'Pemilih Model Live Coarena' : 'Live Coarena Model Picker'}
                 </h3>
-                <p className="text-xs text-slate-400">
+                <p className="text-xs text-[#94969C]">
                   GET <span className="font-mono">https://coarena.ai/api/v1/models</span> ·{' '}
                   {isId ? 'Aktif:' : 'Selected:'}{' '}
-                  <span className="font-mono text-[#C4A5E8]">{selectedModel}</span>
+                  <span className="font-mono text-[#E8A838]">{selectedModel}</span>
                 </p>
               </div>
               <button
                 type="button"
                 onClick={onRefreshModels}
                 disabled={isLoadingModels}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#C4A5E8] hover:bg-[#d2b8f0] text-[#0D061F] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isLoadingModels ? 'animate-spin' : ''}`} />
                 {isId ? 'Muat Ulang Model' : 'Fetch Live Models'}
@@ -371,20 +371,20 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </div>
 
             {modelsError && (
-              <div className="rounded-lg bg-[#2D1426] border border-[#F87171]/40 px-3 py-2 text-xs text-[#FCA5A5]">
+              <div className="rounded-lg bg-[#261214] border border-[#F87171]/40 px-3 py-2 text-xs text-[#F87171]">
                 {modelsError}
               </div>
             )}
 
             <div className="flex flex-col sm:flex-row gap-2.5">
               <div className="relative flex-1">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <Search className="w-3.5 h-3.5 text-[#94969C] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={modelQuery}
                   onChange={(e) => setModelQuery(e.target.value)}
                   placeholder={isId ? 'Cari model ID dari Coarena...' : 'Filter Coarena model IDs...'}
-                  className="w-full rounded-lg bg-[#0E0721] border border-[#2E2252] focus:border-[#C4A5E8] pl-8 pr-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                  className="w-full rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] pl-8 pr-3 py-2 text-xs text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
                 />
               </div>
               <input
@@ -392,7 +392,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 value={selectedModel}
                 onChange={(e) => onSelectModel(e.target.value)}
                 placeholder="Atau ketik model ID manual..."
-                className="sm:w-64 rounded-lg bg-[#0E0721] border border-[#2E2252] focus:border-[#C4A5E8] px-3 py-2 text-xs font-mono text-[#C4A5E8] focus:outline-none"
+                className="sm:w-64 rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3 py-2 text-xs font-mono text-[#E8A838] focus:outline-none"
               />
             </div>
 
@@ -407,8 +407,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       onClick={() => onSelectModel(m.id)}
                       className={`text-left px-3 py-2 rounded-lg border text-xs font-mono transition-colors truncate ${
                         active
-                          ? 'bg-[#2C1E57] border-[#C4A5E8] text-white font-semibold'
-                          : 'bg-[#120A28] border-[#2E2252] text-slate-300 hover:border-[#4B3985]'
+                          ? 'bg-[#1E2025] border-[#E8A838] text-[#F4F3EF] font-semibold'
+                          : 'bg-[#0E0F11] border-[#272A30] text-[#94969C] hover:text-[#F4F3EF] hover:border-[#343840]'
                       }`}
                       title={m.id}
                     >
@@ -418,7 +418,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 })}
               </div>
             ) : (
-              <p className="text-xs text-slate-400 py-1">
+              <p className="text-xs text-[#94969C] py-1">
                 {isId
                   ? 'Klik "Muat Ulang Model" setelah mengisi minimal 1 API key Coarena untuk menarik daftar model terbaru, atau ketik model ID langsung di kanan.'
                   : 'Click "Fetch Live Models" after adding at least 1 Coarena API key, or type any model ID manually.'}
@@ -428,11 +428,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-[#2E2252] bg-[#0F0724]">
+        <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-[#272A30] bg-[#0B0C0E]">
           <button
             type="button"
             onClick={onClose}
-            className="px-5 py-2 rounded-full bg-white text-[#0D061F] hover:bg-slate-100 text-xs font-semibold transition-colors"
+            className="px-5 py-2 rounded-lg bg-[#E8A838] text-[#111214] hover:bg-[#F0B954] text-xs font-semibold transition-colors"
           >
             {isId ? 'Selesai' : 'Done'}
           </button>

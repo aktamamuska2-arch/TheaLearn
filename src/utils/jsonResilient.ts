@@ -166,10 +166,10 @@ export function sanitizeJsonCandidate(input: string): string {
       }
 
       if (next === 'b' || next === 'f' || next === 'n' || next === 'r' || next === 't') {
-        // Detect LaTeX keywords accidentally parsed as control escapes (e.g. \frac, \theta, \rho, \beta, \neq, \times, \tau, \right, \begin)
-        const ahead = input.slice(i + 1, i + 8);
+        // Detect LaTeX keywords accidentally parsed as control escapes (e.g. \frac, \theta, \rho, \beta, \neq, \times, \tau, \right, \to, \tan, \begin)
+        const ahead = input.slice(i + 1, i + 14);
         if (
-          /^(frac|forall|theta|times|tau|text|triangle|beta|begin|bar|rho|right|neq|nabla|nu|not)\b/.test(
+          /^(frac|forall|fbox|theta|times|tau|text|textbf|textit|triangle|tan|tanh|to|tilde|top|beta|begin|bar|binom|big|bmatrix|bmod|bot|rho|right|rightarrow|Rightarrow|rangle|rceil|rfloor|neq|nabla|nu|not|nexists|natural)\b/.test(
             ahead
           )
         ) {
@@ -271,12 +271,24 @@ export function parseJsonResilient<T>(rawText: string): T {
   const candidates = collectCandidateJsonStrings(cleaned);
 
   for (const cand of candidates) {
-    const variants = [
-      cand,
-      cand.replace(/,\s*([}\]])/g, '$1'),
-      sanitizeJsonCandidate(cand),
-      tryCloseTruncatedJson(sanitizeJsonCandidate(cand)),
-    ];
+    const hasUnescapedLatex =
+      /(^|[^\\])\\(?:frac|forall|theta|times|tau|text|tan|to|beta|begin|binom|rho|right|neq|nabla|nu)\b/.test(
+        cand
+      );
+    const sanitized = sanitizeJsonCandidate(cand);
+    const variants = hasUnescapedLatex
+      ? [
+          sanitized,
+          tryCloseTruncatedJson(sanitized),
+          cand,
+          cand.replace(/,\s*([}\]])/g, '$1'),
+        ]
+      : [
+          cand,
+          cand.replace(/,\s*([}\]])/g, '$1'),
+          sanitized,
+          tryCloseTruncatedJson(sanitized),
+        ];
 
     for (const v of variants) {
       if (!v) continue;

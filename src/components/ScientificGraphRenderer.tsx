@@ -10,7 +10,7 @@ interface ScientificGraphRendererProps {
   onSpecChange?: (updated: ScientificGraphSpec) => void;
 }
 
-const DEFAULT_COLORS = ['#C4A5E8', '#4ADE80', '#38BDF8', '#FBBF24', '#F87171'];
+const DEFAULT_COLORS = ['#E8A838', '#34D399', '#60A5FA', '#FBBF24', '#F87171'];
 
 export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = ({
   spec,
@@ -265,12 +265,12 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
   };
 
   return (
-    <div className="rounded-2xl bg-[#130A2B] border border-[#2E2252] p-4 space-y-3">
+    <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-4 space-y-3">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <LineChart className="w-4 h-4 text-[#C4A5E8] shrink-0" />
-          <h4 className="text-xs sm:text-sm font-display font-semibold text-white truncate">
+          <LineChart className="w-4 h-4 text-[#E8A838] shrink-0" />
+          <h4 className="text-xs sm:text-sm font-display font-semibold text-[#F4F3EF] truncate">
             {spec.title}
           </h4>
         </div>
@@ -282,7 +282,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
               setCodeDraft(JSON.stringify(spec, null, 2));
               setShowCode((v) => !v);
             }}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1F1542] hover:bg-[#2B1D59] border border-[#38296B] text-[11px] font-mono text-[#C4A5E8] transition-colors"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[11px] font-mono text-[#E8A838] transition-colors"
           >
             <Code2 className="w-3 h-3" />
             {showCode ? (isId ? 'Tutup Kode' : 'Hide Code') : isId ? 'Kode Grafik' : 'Graph Code'}
@@ -290,7 +290,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
           <button
             type="button"
             onClick={handleDownloadSvg}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1F1542] hover:bg-[#2B1D59] border border-[#38296B] text-[11px] text-slate-200 transition-colors"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[11px] text-[#D4D3CE] transition-colors"
             title="Download SVG"
           >
             <Download className="w-3 h-3" />
@@ -304,7 +304,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
         <svg
           ref={svgRef}
           viewBox={`0 0 ${width} ${height}`}
-          className="w-full h-auto max-h-[340px] select-none rounded-xl bg-[#0B051B]"
+          className="w-full h-auto max-h-[340px] select-none rounded-lg bg-[#0E0F11]"
           onMouseMove={handleMouseMove}
           onMouseLeave={() => setHoverInfo(null)}
         >
@@ -317,7 +317,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
               refY="3.5"
               orient="auto"
             >
-              <polygon points="0 0, 8 3.5, 0 7" fill="#9F7AEA" />
+              <polygon points="0 0, 8 3.5, 0 7" fill="#E8A838" />
             </marker>
             <marker
               id="kartesius-arrow-start"
@@ -327,13 +327,13 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
               refY="3.5"
               orient="auto"
             >
-              <polygon points="8 0, 0 3.5, 8 7" fill="#9F7AEA" />
+              <polygon points="8 0, 0 3.5, 8 7" fill="#E8A838" />
             </marker>
           </defs>
 
           {/* Subtle Quadrant Watermarks for Diagram Kartesius */}
           {isCartesian && hasZeroX && hasZeroY && (
-            <g opacity="0.26" fontSize="10" fontFamily="JetBrains Mono, monospace" fill="#C4A5E8">
+            <g opacity="0.28" fontSize="10" fontFamily="JetBrains Mono, monospace" fill="#94969C">
               <text x={pad.left + plotW - 10} y={pad.top + 16} textAnchor="end">
                 {isId ? 'Kuadran I (+,+)' : 'Quadrant I (+,+)'}
               </text>
@@ -357,14 +357,14 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
                 y1={tick.y}
                 x2={pad.left + plotW}
                 y2={tick.y}
-                stroke="#251A47"
+                stroke="#22252B"
                 strokeWidth="1"
               />
               <text
                 x={isCartesian && hasZeroX ? Math.max(pad.left + 28, Math.min(pad.left + plotW - 12, zeroX - 8)) : pad.left - 8}
                 y={tick.y + 4}
                 textAnchor="end"
-                fill="#94A3B8"
+                fill="#94969C"
                 fontSize="10"
                 fontFamily="JetBrains Mono, monospace"
               >
@@ -385,14 +385,14 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
                 y1={pad.top}
                 x2={tick.x}
                 y2={pad.top + plotH}
-                stroke="#251A47"
+                stroke="#22252B"
                 strokeWidth="1"
               />
               <text
                 x={tick.x}
                 y={isCartesian && hasZeroY ? Math.min(pad.top + plotH - 6, Math.max(pad.top + 14, zeroY + 14)) : pad.top + plotH + 16}
                 textAnchor="middle"
-                fill="#94A3B8"
+                fill="#94969C"
                 fontSize="10"
                 fontFamily="JetBrains Mono, monospace"
               >
@@ -413,17 +413,17 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
                 y1={pad.top + 2}
                 x2={zeroX}
                 y2={pad.top + plotH - 2}
-                stroke={isCartesian ? '#9F7AEA' : '#4C3B82'}
+                stroke={isCartesian ? '#E8A838' : '#4B505B'}
                 strokeWidth={isCartesian ? '1.8' : '1.5'}
                 markerStart={isCartesian ? 'url(#kartesius-arrow-start)' : undefined}
                 markerEnd={isCartesian ? 'url(#kartesius-arrow-end)' : undefined}
               />
               {isCartesian && (
                 <>
-                  <text x={zeroX + 9} y={pad.top + 12} fill="#E9D8FD" fontSize="10" fontWeight="700">
+                  <text x={zeroX + 9} y={pad.top + 12} fill="#F4F3EF" fontSize="10" fontWeight="700">
                     +Y
                   </text>
-                  <text x={zeroX + 9} y={pad.top + plotH - 6} fill="#94A3B8" fontSize="10" fontWeight="600">
+                  <text x={zeroX + 9} y={pad.top + plotH - 6} fill="#94969C" fontSize="10" fontWeight="600">
                     -Y
                   </text>
                 </>
@@ -437,17 +437,17 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
                 y1={zeroY}
                 x2={pad.left + plotW - 2}
                 y2={zeroY}
-                stroke={isCartesian ? '#9F7AEA' : '#4C3B82'}
+                stroke={isCartesian ? '#E8A838' : '#4B505B'}
                 strokeWidth={isCartesian ? '1.8' : '1.5'}
                 markerStart={isCartesian ? 'url(#kartesius-arrow-start)' : undefined}
                 markerEnd={isCartesian ? 'url(#kartesius-arrow-end)' : undefined}
               />
               {isCartesian && (
                 <>
-                  <text x={pad.left + plotW - 6} y={zeroY - 7} textAnchor="end" fill="#E9D8FD" fontSize="10" fontWeight="700">
+                  <text x={pad.left + plotW - 6} y={zeroY - 7} textAnchor="end" fill="#F4F3EF" fontSize="10" fontWeight="700">
                     +X
                   </text>
-                  <text x={pad.left + 6} y={zeroY - 7} textAnchor="start" fill="#94A3B8" fontSize="10" fontWeight="600">
+                  <text x={pad.left + 6} y={zeroY - 7} textAnchor="start" fill="#94969C" fontSize="10" fontWeight="600">
                     -X
                   </text>
                 </>
@@ -459,7 +459,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
               x={zeroX - 7}
               y={zeroY + 13}
               textAnchor="end"
-              fill="#E9D8FD"
+              fill="#F4F3EF"
               fontSize="10"
               fontFamily="JetBrains Mono, monospace"
               fontWeight="700"
@@ -475,7 +475,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
             width={plotW}
             height={plotH}
             fill="none"
-            stroke="#342661"
+            stroke="#272A30"
             strokeWidth="1"
           />
 
@@ -616,7 +616,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
                           cy={py}
                           r={spec.chartType === 'scatter_chart' || spec.chartType === 'cartesian' ? 4.8 : 3.5}
                           fill={color}
-                          stroke="#0B051B"
+                          stroke="#0E0F11"
                           strokeWidth="1.5"
                         />
                         {showCoord && (
@@ -624,7 +624,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
                             x={px}
                             y={Math.max(pad.top + 12, py - 9)}
                             textAnchor="middle"
-                            fill="#E2E8F0"
+                            fill="#F4F3EF"
                             fontSize="10"
                             fontFamily="JetBrains Mono, monospace"
                           >
@@ -651,15 +651,15 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
                     cx={mx}
                     cy={my}
                     r={5}
-                    fill="#FACC15"
-                    stroke="#0B051B"
+                    fill="#E8A838"
+                    stroke="#0E0F11"
                     strokeWidth="2"
                   />
                   <text
                     x={mx}
                     y={Math.max(pad.top + 12, my - 9)}
                     textAnchor="middle"
-                    fill="#FEF08A"
+                    fill="#FDE68A"
                     fontSize="10"
                     fontWeight="600"
                   >
@@ -677,7 +677,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
                 y1={pad.top}
                 x2={hoverInfo.svgX}
                 y2={pad.top + plotH}
-                stroke="#C4A5E8"
+                stroke="#E8A838"
                 strokeWidth="1"
                 strokeDasharray="3 3"
               />
@@ -700,7 +700,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
             x={pad.left + plotW / 2}
             y={height - 10}
             textAnchor="middle"
-            fill="#CBD5E1"
+            fill="#D4D3CE"
             fontSize="11"
             fontWeight="500"
           >
@@ -710,7 +710,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
             x={16}
             y={pad.top + plotH / 2}
             textAnchor="middle"
-            fill="#CBD5E1"
+            fill="#D4D3CE"
             fontSize="11"
             fontWeight="500"
             transform={`rotate(-90 16 ${pad.top + plotH / 2})`}
@@ -724,7 +724,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-3">
           {computed.sampledFunctions.map((fn, idx) => (
-            <span key={`leg-fn-${idx}`} className="inline-flex items-center gap-1.5 text-slate-200">
+            <span key={`leg-fn-${idx}`} className="inline-flex items-center gap-1.5 text-[#D4D3CE]">
               <span
                 className="w-3 h-0.5 inline-block rounded-full"
                 style={{ backgroundColor: fn.color }}
@@ -733,7 +733,7 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
             </span>
           ))}
           {spec.series?.map((s, idx) => (
-            <span key={`leg-s-${idx}`} className="inline-flex items-center gap-1.5 text-slate-200">
+            <span key={`leg-s-${idx}`} className="inline-flex items-center gap-1.5 text-[#D4D3CE]">
               <span
                 className="w-2.5 h-2.5 inline-block rounded-sm"
                 style={{ backgroundColor: s.color || DEFAULT_COLORS[idx % DEFAULT_COLORS.length] }}
@@ -744,32 +744,32 @@ export const ScientificGraphRenderer: React.FC<ScientificGraphRendererProps> = (
         </div>
 
         {hoverInfo ? (
-          <span className="font-mono text-[11px] tabular-nums text-[#C4A5E8]">
+          <span className="font-mono text-[11px] tabular-nums text-[#E8A838]">
             x={hoverInfo.xLabel} ·{' '}
             {hoverInfo.yValues.map((y) => `${y.label}: ${y.value.toFixed(2)}`).join(' · ')}
           </span>
         ) : (
-          spec.caption && <span className="text-[11px] text-slate-400">{spec.caption}</span>
+          spec.caption && <span className="text-[11px] text-[#94969C]">{spec.caption}</span>
         )}
       </div>
 
       {/* Inspect / Edit Graph Code Panel */}
       {showCode && (
-        <div className="rounded-xl bg-[#0B051B] border border-[#2E2252] p-3 space-y-2">
+        <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3 space-y-2">
           <textarea
             rows={7}
             readOnly={!editable}
             value={codeDraft}
             onChange={(e) => setCodeDraft(e.target.value)}
-            className="w-full bg-transparent font-mono text-[11px] text-slate-200 focus:outline-none resize-y"
+            className="w-full bg-transparent font-mono text-[11px] text-[#D4D3CE] focus:outline-none resize-y"
           />
-          {codeError && <p className="text-[11px] text-[#FCA5A5]">{codeError}</p>}
+          {codeError && <p className="text-[11px] text-[#F87171]">{codeError}</p>}
           {editable && onSpecChange && (
             <div className="flex justify-end">
               <button
                 type="button"
                 onClick={handleApplyCode}
-                className="px-3 py-1 rounded-lg bg-[#C4A5E8] text-[#0D061F] text-[11px] font-semibold"
+                className="px-3 py-1 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-[11px] font-semibold"
               >
                 {isId ? 'Terapkan Kode Grafik' : 'Apply Graph Code'}
               </button>

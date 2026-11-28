@@ -1,21 +1,29 @@
 import React, { useState } from 'react';
 import {
+  MaterialItem,
   StudyLanguage,
   StudySet,
   UiLanguage,
 } from '../types';
+import { RichStudyText } from './RichStudyText';
+import {
+  autoHighlightMaterialText,
+  stripStabiloHighlights,
+} from '../utils/mathFormat';
 import {
   BookOpenCheck,
   ChevronDown,
   ChevronUp,
+  Eraser,
   FileText,
   Globe2,
+  Highlighter,
   Image as ImageIcon,
   Layers,
   Loader2,
   PenTool,
+  Play,
   Plus,
-  Sparkles,
   Trash2,
   Youtube,
 } from 'lucide-react';
@@ -45,6 +53,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
 }) => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [pageViewById, setPageViewById] = useState<Record<string, 'notes' | 'raw'>>({});
+  const [selectedSnippet, setSelectedSnippet] = useState<string>('');
   const isId = uiLang === 'id';
 
   const getSourceIcon = (type: string) => {
@@ -52,52 +61,121 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
       case 'youtube':
         return <Youtube className="w-4 h-4 text-[#F87171]" />;
       case 'image':
-        return <ImageIcon className="w-4 h-4 text-[#C4A5E8]" />;
+        return <ImageIcon className="w-4 h-4 text-[#60A5FA]" />;
       case 'combined':
-        return <Layers className="w-4 h-4 text-amber-300" />;
+        return <Layers className="w-4 h-4 text-[#E8A838]" />;
       default:
-        return <FileText className="w-4 h-4 text-[#C4A5E8]" />;
+        return <FileText className="w-4 h-4 text-[#E8A838]" />;
     }
   };
 
+  const captureSelection = () => {
+    const sel = window.getSelection()?.toString().trim() || '';
+    if (sel.length >= 3 && sel.length <= 240) {
+      setSelectedSnippet(sel);
+    } else {
+      setSelectedSnippet('');
+    }
+  };
+
+  const toggleHighlightPhraseInText = (source: string, snippet: string): string => {
+    const cleanSnippet = snippet.trim();
+    if (!cleanSnippet) return source;
+    if (source.includes(`==${cleanSnippet}==`)) {
+      return source.replace(`==${cleanSnippet}==`, cleanSnippet);
+    }
+    const idx = source.indexOf(cleanSnippet);
+    if (idx !== -1) {
+      return (
+        source.slice(0, idx) +
+        `==${cleanSnippet}==` +
+        source.slice(idx + cleanSnippet.length)
+      );
+    }
+    return source;
+  };
+
+  const handleToggleSelectionHighlight = (mat: MaterialItem) => {
+    if (!selectedSnippet) return;
+    const updatedMat: MaterialItem = {
+      ...mat,
+      content: toggleHighlightPhraseInText(mat.content, selectedSnippet),
+      pageNotes: mat.pageNotes?.map((pn) => ({
+        ...pn,
+        aiSummaryNote: toggleHighlightPhraseInText(pn.aiSummaryNote, selectedSnippet),
+      })),
+    };
+    onUpdateStudySet({
+      materials: studySet.materials.map((m) => (m.id === mat.id ? updatedMat : m)),
+    });
+    setSelectedSnippet('');
+    window.getSelection()?.removeAllRanges();
+  };
+
+  const handleAutoHighlight = (mat: MaterialItem) => {
+    const updatedMat: MaterialItem = {
+      ...mat,
+      content: autoHighlightMaterialText(mat.content),
+      pageNotes: mat.pageNotes?.map((pn) => ({
+        ...pn,
+        aiSummaryNote: autoHighlightMaterialText(pn.aiSummaryNote),
+      })),
+    };
+    onUpdateStudySet({
+      materials: studySet.materials.map((m) => (m.id === mat.id ? updatedMat : m)),
+    });
+  };
+
+  const handleClearHighlights = (mat: MaterialItem) => {
+    const updatedMat: MaterialItem = {
+      ...mat,
+      content: stripStabiloHighlights(mat.content),
+      pageNotes: mat.pageNotes?.map((pn) => ({
+        ...pn,
+        aiSummaryNote: stripStabiloHighlights(pn.aiSummaryNote),
+      })),
+    };
+    onUpdateStudySet({
+      materials: studySet.materials.map((m) => (m.id === mat.id ? updatedMat : m)),
+    });
+  };
+
   return (
-    <div className="max-w-4xl mx-auto px-6 py-8 space-y-6">
-      {/* Editable Title matching Screenshot 2 background */}
-      <div className="space-y-3">
+    <div className="max-w-4xl mx-auto px-6 py-10 space-y-8">
+      {/* Document Title & Focus Prompt */}
+      <section className="space-y-4">
         <input
           type="text"
           value={studySet.title}
           onChange={(e) => onUpdateStudySet({ title: e.target.value })}
           placeholder="Untitled"
-          className="w-full bg-transparent text-3xl font-display font-bold text-white placeholder:text-slate-500 focus:outline-none border-b border-transparent focus:border-[#3B2B6E] pb-1"
+          className="w-full bg-transparent text-3xl font-display font-bold tracking-tight text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none border-b border-transparent focus:border-[#272A30] pb-1"
         />
 
-        {/* Prompt / Topic box */}
-        <div className="rounded-xl bg-[#160E31] border border-[#2E2252] focus-within:border-[#C4A5E8]/70 p-3.5 transition-colors">
+        <div className="rounded-xl bg-[#17191C] border border-[#272A30] focus-within:border-[#E8A838]/70 p-4 transition-colors">
           <textarea
             rows={2}
             value={studySet.promptTopic}
             onChange={(e) => onUpdateStudySet({ promptTopic: e.target.value })}
             placeholder={
               isId
-                ? 'Start typing to create... (misal: Fokus pada mekanisme enzim pencernaan & soal analisis klinis)'
+                ? 'Tulis fokus materi atau arahan soal... (misal: Fokus pada mekanisme enzim pencernaan & soal analisis klinis)'
                 : 'Start typing to create... (e.g., Focus on digestive enzymes and clinical analysis questions)'
             }
-            className="w-full bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none resize-none"
+            className="w-full bg-transparent text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none resize-none leading-relaxed prose-measure"
           />
         </div>
 
-        {/* Language selector matching Screenshot 2 */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex items-center gap-2 text-xs text-slate-300">
-            <Globe2 className="w-4 h-4 text-[#C4A5E8]" />
-            <span className="text-slate-400">{isId ? 'Bahasa Materi:' : 'Language:'}</span>
+          <div className="inline-flex items-center gap-2 text-xs text-[#94969C]">
+            <Globe2 className="w-4 h-4 text-[#E8A838]" />
+            <span>{isId ? 'Bahasa Materi:' : 'Language:'}</span>
             <select
               value={studySet.language}
               onChange={(e) =>
                 onUpdateStudySet({ language: e.target.value as StudyLanguage })
               }
-              className="rounded-lg bg-[#181032] border border-[#2E2252] px-2.5 py-1 text-xs text-white focus:outline-none focus:border-[#C4A5E8]"
+              className="rounded-lg bg-[#17191C] border border-[#272A30] px-2.5 py-1.5 text-xs text-[#F4F3EF] focus:outline-none focus:border-[#E8A838]"
             >
               <option value="auto">Default (Auto ID / EN)</option>
               <option value="id">Bahasa Indonesia</option>
@@ -110,12 +188,12 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
               type="button"
               disabled={isGenerating}
               onClick={onGenerateQuestions}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#C4A5E8] hover:bg-[#d2b8f0] text-[#0D061F] text-xs font-semibold transition-colors disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               {isGenerating && generationTarget === 'questions' ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <Sparkles className="w-3.5 h-3.5" />
+                <Play className="w-3.5 h-3.5 fill-current" />
               )}
               {isId
                 ? `Buat Soal AI (Likert ${studySet.likertLevel}/6)`
@@ -125,12 +203,12 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
               type="button"
               disabled={isGenerating}
               onClick={onGenerateStudyGuide}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#1B1238] hover:bg-[#271B4D] border border-[#2E2252] text-slate-100 text-xs font-medium transition-colors disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               {isGenerating && generationTarget === 'guide' ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <BookOpenCheck className="w-3.5 h-3.5 text-[#C4A5E8]" />
+                <BookOpenCheck className="w-3.5 h-3.5 text-[#E8A838]" />
               )}
               {isId ? 'Buat Study Guide' : 'Generate Study Guide'}
             </button>
@@ -138,41 +216,41 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
               type="button"
               disabled={isGenerating}
               onClick={onGenerateFlashcards}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#1B1238] hover:bg-[#271B4D] border border-[#2E2252] text-slate-100 text-xs font-medium transition-colors disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               {isGenerating && generationTarget === 'flashcards' ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <Layers className="w-3.5 h-3.5 text-[#C4A5E8]" />
+                <Layers className="w-3.5 h-3.5 text-[#E8A838]" />
               )}
               {isId ? 'Buat Flashcards' : 'Generate Flashcards'}
             </button>
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* Materials Divider & + Add button matching Screenshot 2 */}
-      <div className="border-t border-[#2E2252] pt-4">
-        <div className="flex items-center justify-between mb-4">
+      {/* Materials Ledger */}
+      <section className="border-t border-[#272A30] pt-6 space-y-4">
+        <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <span className="text-sm font-display font-semibold text-white">
+            <h2 className="text-sm font-display font-semibold text-[#F4F3EF]">
               {studySet.materials.length}{' '}
               {studySet.materials.length === 1 ? 'Material' : 'Materials'}
-            </span>
-            <button
-              type="button"
-              onClick={onOpenProvideModal}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#24194A] hover:bg-[#312263] border border-[#3D2D75] text-xs font-medium text-white transition-colors"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Add
-            </button>
+            </h2>
           </div>
+          <button
+            type="button"
+            onClick={onOpenProvideModal}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5 text-[#E8A838]" />
+            {isId ? 'Tambah Materi' : 'Add Material'}
+          </button>
         </div>
 
         {studySet.materials.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-[#342661] bg-[#130A2B] p-10 text-center space-y-3">
-            <p className="text-sm text-slate-300">
+          <div className="rounded-xl border border-dashed border-[#343840] bg-[#17191C] p-10 text-center space-y-4">
+            <p className="text-sm text-[#94969C] prose-measure mx-auto leading-relaxed">
               {isId
                 ? 'Belum ada file atau catatan yang ditambahkan. Anda bisa menambahkan PDF, YouTube, gambar, atau langsung membuat soal dari prompt topik di atas.'
                 : 'No materials added yet. Upload PDF, YouTube, images, or generate directly from the topic prompt above.'}
@@ -180,13 +258,14 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
             <button
               type="button"
               onClick={onOpenProvideModal}
-              className="px-4 py-2 rounded-full bg-white text-[#0D061F] text-xs font-semibold hover:bg-slate-100 transition-colors"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors"
             >
-              {isId ? '+ Tambah Materi Sekarang' : '+ Add Materials'}
+              <Plus className="w-3.5 h-3.5" />
+              {isId ? 'Tambah Materi Sekarang' : 'Add Materials'}
             </button>
           </div>
         ) : (
-          <div className="space-y-3">
+          <div className="rounded-xl bg-[#17191C] border border-[#272A30] divide-y divide-[#272A30] overflow-hidden">
             {studySet.materials.map((mat) => {
               const expanded = expandedId === mat.id;
               const pageNotes = mat.pageNotes || [];
@@ -195,38 +274,47 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                 (p) => p.extractionMode === 'vision' || p.extractionMode === 'hybrid'
               ).length;
               const activeMode = pageViewById[mat.id] ?? (hasPages ? 'notes' : 'raw');
+              const hasStabilo =
+                /==[^=\n]+==/.test(mat.content) ||
+                pageNotes.some((p) => /==[^=\n]+==/.test(p.aiSummaryNote));
 
               return (
-                <div
-                  key={mat.id}
-                  className="rounded-xl bg-[#181032] border border-[#2E2252] overflow-hidden"
-                >
-                  <div className="flex items-center justify-between gap-3 px-4 py-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="w-8 h-8 rounded-lg bg-[#231847] flex items-center justify-center shrink-0">
+                <div key={mat.id}>
+                  <div className="flex items-center justify-between gap-3 px-4 py-3.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExpandedId(expanded ? null : mat.id);
+                        setSelectedSnippet('');
+                      }}
+                      className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-[#0E0F11] border border-[#272A30] flex items-center justify-center shrink-0">
                         {getSourceIcon(mat.sourceType)}
                       </div>
                       <div className="min-w-0">
-                        <p className="text-sm font-medium text-white truncate">{mat.title}</p>
-                        <p className="text-xs text-slate-400 font-mono tabular-nums flex flex-wrap items-center gap-1.5">
-                          <span>
-                            {mat.sourceType} · {mat.charCount.toLocaleString()} chars
-                          </span>
+                        <p className="text-sm font-medium text-[#F4F3EF] truncate">{mat.title}</p>
+                        <p className="text-xs text-[#94969C] font-mono tabular-nums mt-0.5">
+                          {mat.sourceType} · {mat.charCount.toLocaleString()} chars
                           {hasPages && (
-                            <span className="px-1.5 py-0.5 rounded bg-[#251A4B] text-[#D8C5F3] text-[10px]">
+                            <>
+                              {' · '}
                               {pageNotes.length} {isId ? 'hal' : 'pages'}
                               {visionCount > 0 ? ` · ${visionCount} Vision` : ''}
-                            </span>
+                            </>
                           )}
                         </p>
                       </div>
-                    </div>
+                    </button>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => setExpandedId(expanded ? null : mat.id)}
-                        className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-[#24194A] transition-colors"
+                        onClick={() => {
+                          setExpandedId(expanded ? null : mat.id);
+                          setSelectedSnippet('');
+                        }}
+                        className="p-2 rounded-lg text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#1E2025] transition-colors"
                         aria-label="Toggle preview"
                       >
                         {expanded ? (
@@ -242,7 +330,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                             materials: studySet.materials.filter((m) => m.id !== mat.id),
                           })
                         }
-                        className="p-2 rounded-lg text-slate-400 hover:text-[#F87171] hover:bg-[#2D1426] transition-colors"
+                        className="p-2 rounded-lg text-[#94969C] hover:text-[#F87171] hover:bg-[#261214] transition-colors"
                         aria-label="Delete material"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -251,74 +339,127 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                   </div>
 
                   {expanded && (
-                    <div className="px-4 pb-4 pt-2 border-t border-[#2E2252]/70 space-y-3">
-                      {hasPages && (
+                    <div className="px-5 pb-5 pt-4 bg-[#0E0F11] border-t border-[#272A30] space-y-4">
+                      {/* Material Reader Controls: Notes/Raw toggle + Yellow Stabilo Tools */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#272A30]">
                         <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPageViewById((prev) => ({ ...prev, [mat.id]: 'notes' }))
-                            }
-                            className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
-                              activeMode === 'notes'
-                                ? 'bg-[#C4A5E8] text-[#0D061F] font-semibold'
-                                : 'bg-[#221647] text-slate-300 hover:text-white'
-                            }`}
-                          >
-                            {isId
-                              ? `Catatan AI per Halaman (${pageNotes.length})`
-                              : `AI Page Notes (${pageNotes.length})`}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPageViewById((prev) => ({ ...prev, [mat.id]: 'raw' }))
-                            }
-                            className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
-                              activeMode === 'raw'
-                                ? 'bg-[#C4A5E8] text-[#0D061F] font-semibold'
-                                : 'bg-[#221647] text-slate-300 hover:text-white'
-                            }`}
-                          >
-                            {isId ? 'Teks Lengkap' : 'Full Raw Text'}
-                          </button>
+                          {hasPages && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPageViewById((prev) => ({ ...prev, [mat.id]: 'notes' }))
+                                }
+                                className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
+                                  activeMode === 'notes'
+                                    ? 'bg-[#E8A838] text-[#111214] font-semibold'
+                                    : 'bg-[#17191C] border border-[#272A30] text-[#94969C] hover:text-[#F4F3EF]'
+                                }`}
+                              >
+                                {isId
+                                  ? `Catatan AI per Halaman (${pageNotes.length})`
+                                  : `AI Page Notes (${pageNotes.length})`}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPageViewById((prev) => ({ ...prev, [mat.id]: 'raw' }))
+                                }
+                                className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
+                                  activeMode === 'raw'
+                                    ? 'bg-[#E8A838] text-[#111214] font-semibold'
+                                    : 'bg-[#17191C] border border-[#272A30] text-[#94969C] hover:text-[#F4F3EF]'
+                                }`}
+                              >
+                                {isId ? 'Mode Baca Lengkap' : 'Full Readable Text'}
+                              </button>
+                            </>
+                          )}
                         </div>
-                      )}
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {selectedSnippet && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleSelectionHighlight(mat)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#FACC15]/20 hover:bg-[#FACC15]/30 border border-[#FACC15]/60 text-xs font-semibold text-[#FEF08A] transition-colors"
+                            >
+                              <Highlighter className="w-3.5 h-3.5 text-[#FACC15]" />
+                              {isId ? 'Stabilo Pilihan' : 'Highlight Selection'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleAutoHighlight(mat)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#FEF08A] transition-colors"
+                            title={
+                              isId
+                                ? 'Otomatis menandai kalimat definisi, rumus, dan poin penting dengan stabilo kuning'
+                                : 'Automatically mark key rules and takeaways in yellow'
+                            }
+                          >
+                            <Highlighter className="w-3.5 h-3.5 text-[#FACC15]" />
+                            {isId ? 'Stabilo Poin Penting' : 'Auto-Highlight Key Points'}
+                          </button>
+                          {hasStabilo && (
+                            <button
+                              type="button"
+                              onClick={() => handleClearHighlights(mat)}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs text-[#94969C] hover:text-[#F4F3EF] transition-colors"
+                            >
+                              <Eraser className="w-3.5 h-3.5" />
+                              {isId ? 'Hapus Stabilo' : 'Clear'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
 
                       {hasPages && activeMode === 'notes' ? (
-                        <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+                        <div
+                          onMouseUp={captureSelection}
+                          onKeyUp={captureSelection}
+                          className="divide-y divide-[#272A30] max-h-[34rem] overflow-y-auto pr-2"
+                        >
                           {pageNotes.map((pn) => (
                             <div
                               key={pn.pageNumber}
-                              className="rounded-lg bg-[#120A2A] border border-[#2C2054] p-3 space-y-1.5"
+                              className="py-4 first:pt-1 last:pb-1 space-y-2"
                             >
                               <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-                                <span className="text-white font-semibold">
+                                <span className="text-[#F4F3EF] font-semibold">
                                   {isId ? `Halaman ${pn.pageNumber}` : `Page ${pn.pageNumber}`}
                                 </span>
-                                <span className="text-[#C4A5E8]">
+                                <span className="text-[#E8A838]">
                                   {pn.extractionMode.toUpperCase()}
                                 </span>
                               </div>
-                              <p className="text-xs text-slate-100 whitespace-pre-wrap leading-relaxed">
-                                {pn.aiSummaryNote}
-                              </p>
+                              <RichStudyText
+                                text={pn.aiSummaryNote}
+                                className="text-sm text-[#D4D3CE] prose-measure"
+                              />
                               {pn.scribbleTranscript && (
-                                <div className="rounded bg-[#211536] border border-amber-400/30 px-2.5 py-1.5 text-[11px] text-amber-100">
-                                  <span className="font-mono text-amber-300 inline-flex items-center gap-1 mr-1.5">
+                                <div className="pt-1 text-xs text-[#FBBF24] prose-measure space-y-1">
+                                  <span className="font-mono inline-flex items-center gap-1 mr-1.5">
                                     <PenTool className="w-3 h-3" />
                                     {isId ? 'Coretan:' : 'Scribbles:'}
                                   </span>
-                                  {pn.scribbleTranscript}
+                                  <RichStudyText text={pn.scribbleTranscript} inlineOnly />
                                 </div>
                               )}
                             </div>
                           ))}
                         </div>
                       ) : (
-                        <pre className="whitespace-pre-wrap font-sans text-xs text-slate-300 leading-relaxed max-h-60 overflow-y-auto">
-                          {mat.content}
-                        </pre>
+                        <div
+                          onMouseUp={captureSelection}
+                          onKeyUp={captureSelection}
+                          className="max-h-[34rem] overflow-y-auto pr-2"
+                        >
+                          <RichStudyText
+                            text={mat.content}
+                            className="text-sm text-[#D4D3CE] prose-measure"
+                          />
+                        </div>
                       )}
                     </div>
                   )}
@@ -327,7 +468,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
             })}
           </div>
         )}
-      </div>
+      </section>
     </div>
   );
 };

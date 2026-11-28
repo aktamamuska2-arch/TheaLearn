@@ -23,21 +23,21 @@ export const CATALOG_STUDY_SETS: StudySet[] = [
         title: 'Ringkasan Pencernaan Nutrisi & Penyerapan Usus Halus',
         charCount: 980,
         createdAt: Date.now(),
-        content: `Sistem pencernaan manusia memecah makromolekul makanan menjadi monomer sederhana agar dapat diserap oleh dinding usus halus (jonjot/vili usus) ke dalam aliran darah atau pembuluh kil (lakteal).
+        content: `Sistem pencernaan manusia ==memecah makromolekul makanan menjadi monomer sederhana== agar dapat diserap oleh dinding usus halus (jonjot/vili usus) ke dalam aliran darah atau pembuluh kil (lakteal).
 
 1. Pencernaan Karbohidrat:
-- Dimulai di rongga mulut oleh enzim amilase (ptialin) dalam saliva yang menghidrolisis amilum (pati) menjadi maltosa.
+- Dimulai di rongga mulut oleh ==enzim amilase (ptialin) dalam saliva== yang menghidrolisis amilum (pati) menjadi maltosa.
 - Di usus halus, amilase pankreas melanjutkan pemecahan amilum menjadi disakarida (maltosa, sukrosa, laktosa).
-- Enzim disakaridase pada dinding usus halus (maltase, sukrase, laktase) memecah disakarida menjadi monosakarida, terutama glukosa, galaktosa, dan fruktosa.
+- Enzim disakaridase pada dinding usus halus (maltase, sukrase, laktase) memecah disakarida menjadi ==monosakarida, terutama glukosa, galaktosa, dan fruktosa==.
 - Glukosa diserap melalui epitel usus halus masuk ke kapiler darah menuju hati melalui vena porta hepatika untuk menjadi sumber energi seluler.
 
 2. Pencernaan Protein:
-- Dimulai di lambung oleh enzim pepsin (diaktifkan dari pepsinogen oleh HCl) menjadi pepton dan proteosa.
+- Dimulai di lambung oleh ==enzim pepsin (diaktifkan dari pepsinogen oleh HCl)== menjadi pepton dan proteosa.
 - Di usus halus, tripsin dan kimotripsin dari pankreas serta peptidase memecah rantai polipeptida menjadi asam amino yang diserap ke kapiler darah.
 
 3. Pencernaan Lemak:
-- Garam empedu dari hati/kantong empedu mengemulsikan lemak di duodenum.
-- Enzim lipase pankreas menghidrolisis trigliserida menjadi asam lemak dan gliserol yang diserap melalui pembuluh kil (sistem limfatik).`,
+- ==Garam empedu dari hati/kantong empedu mengemulsikan lemak di duodenum== sebelum hidrolisis enzimatis.
+- Enzim lipase pankreas menghidrolisis trigliserida menjadi ==asam lemak dan gliserol yang diserap melalui pembuluh kil (sistem limfatik)==.`,
       },
     ],
     questions: [
@@ -276,17 +276,17 @@ export const CATALOG_STUDY_SETS: StudySet[] = [
     ],
     studyGuide: {
       overview:
-        'Materi ini merangkum pencernaan mekanis dan kimiawi makromolekul (karbohidrat, protein, dan lemak) beserta jalur penyerapannya di vili usus halus.',
+        'Materi ini merangkum pencernaan mekanis dan kimiawi makromolekul (karbohidrat, protein, dan lemak) beserta ==jalur penyerapannya yang berbeda di vili usus halus==.',
       generatedAt: Date.now(),
       sections: [
         {
           title: 'Jalur Pencernaan Karbohidrat',
           summary:
-            'Pecahnya rantai pati panjang menjadi glukosa berlangsung bertahap dari mulut hingga brush border usus halus.',
+            'Pecahnya rantai pati panjang menjadi glukosa berlangsung bertahap dari mulut hingga ==brush border usus halus==.',
           keyPoints: [
-            'Mulut: Enzim amilase saliva mengubah amilum menjadi maltosa.',
+            'Mulut: ==Enzim amilase saliva mengubah amilum menjadi maltosa== pada pH netral.',
             'Duodenum: Amilase pankreas melanjutkan pemecahan pati tersisa.',
-            'Usus Halus: Maltase, sukrase, dan laktase memecah disakarida menjadi glukosa untuk diserap ke aliran darah.',
+            'Usus Halus: Maltase, sukrase, dan laktase memecah disakarida menjadi ==glukosa untuk diserap ke aliran darah==.',
           ],
           glossary: [
             {
@@ -302,11 +302,11 @@ export const CATALOG_STUDY_SETS: StudySet[] = [
         {
           title: 'Pencernaan Protein & Lemak',
           summary:
-            'Protein membutuhkan suasana asam lambung untuk pepsin, sementara lemak membutuhkan emulsi empedu sebelum hidrolisis lipase.',
+            '==Protein membutuhkan suasana asam lambung untuk pepsin==, sementara ==lemak membutuhkan emulsi empedu sebelum hidrolisis lipase==.',
           keyPoints: [
-            'Protein: Pepsin (lambung) + Tripsin/Peptidase (usus halus) -> Asam amino.',
-            'Lemak: Garam empedu (emulsi) + Lipase pankreas -> Asam lemak & Gliserol.',
-            'Jalur angkut: Asam amino & glukosa ke kapiler darah; lemak ke pembuluh kil (lakteal).',
+            'Protein: Pepsin (lambung) + Tripsin/Peptidase (usus halus) menghasilkan ==asam amino==.',
+            'Lemak: Garam empedu (emulsi fisik) + Lipase pankreas menghasilkan ==asam lemak & gliserol==.',
+            'Jalur angkut: Asam amino & glukosa ke kapiler darah; ==lemak ke pembuluh kil (lakteal)==.',
           ],
           glossary: [
             {
@@ -397,11 +397,12 @@ export const CATALOG_STUDY_SETS: StudySet[] = [
         title: 'Asymptotic Analysis & Core Data Structures',
         charCount: 840,
         createdAt: Date.now() - 3600_000,
-        content: `Big-O notation characterizes the upper bound of an algorithm's growth rate as input size n approaches infinity.
-- O(1): Constant time lookup in an array by index or a well-distributed hash table.
-- O(log n): Binary search halves the sorted search space at each step; balanced BST operations.
-- O(n log n): Merge Sort (guaranteed O(n log n) time, O(n) auxiliary space) and Quick Sort (average O(n log n), worst-case O(n^2) with bad pivots, O(log n) stack space).
-- O(n^2): Nested pairwise comparisons such as Bubble Sort or Insertion Sort on reverse-sorted arrays (though Insertion Sort is O(n) on nearly sorted data).`,
+        content: `Big-O notation characterizes the ==asymptotic upper bound of an algorithm's growth rate== as input size $n$ approaches infinity:
+$$T(n) = O(f(n))$$
+- $O(1)$: ==Constant time lookup== in an array by index or a well-distributed hash table.
+- $O(\\log n)$: ==Binary search halves the sorted search space at each step==; balanced BST operations.
+- $O(n \\log n)$: Merge Sort (==guaranteed $O(n \\log n)$ time, $O(n)$ auxiliary space==) and Quick Sort (average $O(n \\log n)$, worst-case $O(n^2)$ with bad pivots, $O(\\log n)$ stack space).
+- $O(n^2)$: Nested pairwise comparisons such as Bubble Sort or Insertion Sort on reverse-sorted arrays (though Insertion Sort is ==$O(n)$ on nearly sorted data==).`,
       },
     ],
     questions: [

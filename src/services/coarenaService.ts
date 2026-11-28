@@ -42,6 +42,16 @@ import { computeMaterialFingerprint } from '../utils/storage';
 
 const SLOT_COOLDOWN_MS = 45_000;
 
+const MATH_AND_STABILO_JSON_RULES = `FORMATTING RULES FOR READABILITY, MATH & KEY HIGHLIGHTS:
+1. DESMOS-STYLE LATEX MATH: Write every formula, fraction, root, limit, integral, exponent, or derivative in clean LaTeX (e.g., \\\\frac{a}{b}, \\\\sqrt{x}, \\\\lim_{x \\\\to c}, x^{n-1}). Never write raw Unicode superscripts (xⁿ) or flat slash fractions ((f'g-g'f)/g²) when LaTeX is clearer.
+2. DEDICATED LINE FOR INTRODUCED FORMULAS: Whenever introducing a rule, equation, or formula, place it on its OWN separate line wrapped in $$...$$ (preceded and followed by \\n), NEVER crammed inline between prose sentences (e.g., "...ditulis:\\n$$\\\\lim_{x \\\\to c} f(x) = L$$\\n"). Only short atomic variables/notations ($x$, $c$, $f(x)$, $x = c$) stay inline with single $...$.
+3. YELLOW STABILO HIGHLIGHT (==...==): Mark 1–3 concise, high-impact key concepts, rules, conditions, or takeaways per explanation/section using ==teks penting== so learners immediately see the core point. Never wrap whole paragraphs or $$...$$ blocks in ==...==.`;
+
+const MATH_AND_STABILO_TEXT_RULES = `FORMATTING RULES FOR READABILITY, MATH & KEY HIGHLIGHTS:
+1. DESMOS-STYLE LATEX MATH: Write every formula, fraction, root, limit, integral, exponent, or derivative in clean LaTeX (e.g., \\frac{a}{b}, \\sqrt{x}, \\lim_{x \\to c}, x^{n-1}).
+2. DEDICATED LINE FOR INTRODUCED FORMULAS: Always place introduced formulas or equations on their OWN separate line wrapped in $$...$$ (with blank lines or newlines around them), NEVER crammed mid-sentence surrounded by text. Keep only atomic inline variables ($x$, $f(x)$, $x = c$) inside single $...$.
+3. YELLOW STABILO HIGHLIGHT (==...==): Wrap 1–3 crucial definitions, rules, or takeaways in ==key phrase== to act as a yellow stabilo highlighter for fast comprehension.`;
+
 export interface ChatMessagePayload {
   role: 'system' | 'user' | 'assistant';
   content:
@@ -1141,7 +1151,8 @@ ${schemaExample}
 Rules:
 - Exactly 4 options per question. Vary correctIndex across 0, 1, 2, 3.
 - Every glossaryTerms[].term MUST appear in the question or explanationBullets.
-- Keep strings concise so JSON never truncates.${
+- Keep strings concise so JSON never truncates.
+${MATH_AND_STABILO_JSON_RULES}${
     leanMode
       ? '\n- Do NOT include visualGraph or overly long prose.'
       : '\n- Keep visualGraph as null unless a math/science plot genuinely clarifies the question (allowed chartType: function_plot, cartesian, line_chart, bar_chart, scatter_chart).'
@@ -1694,7 +1705,8 @@ The student just answered the original question INCORRECTLY. Generate 1 NEW ques
 1. PARAPHRASE COMPLETELY: Rewrite scenario and option wording from a fresh angle.
 2. CHANGE NUMBERS & QUANTITIES: If the original question contains numbers, change them to fresh values and recalculate accurately.
 3. Preserve Likert ${originalQuestion.difficultyLikert}/6.
-4. Return ONLY valid JSON:
+4. ${MATH_AND_STABILO_JSON_RULES}
+5. Return ONLY valid JSON:
 {
   "reasoningScratchpad": "Brief recalculation proving the exact right option",
   "question": "Paraphrased question text...",
@@ -1970,7 +1982,8 @@ Return ONLY a single valid JSON object (no markdown fences, no commentary, escap
 ${schemaBlock}
 Rules:
 - Create ${params.leanMode ? '2 to 4 concise' : '3 to 6 thorough'} sections covering the material evenly.
-- ${params.leanMode ? 'Keep summaries & bullets crisp so JSON never truncates.' : 'Include 2-3 checklistTopics per section.'}`;
+- ${params.leanMode ? 'Keep summaries & bullets crisp so JSON never truncates.' : 'Include 2-3 checklistTopics per section.'}
+${MATH_AND_STABILO_JSON_RULES}`;
 
   const result = await callCoarenaWithFailover({
     slots: params.slots,
@@ -2277,6 +2290,7 @@ export async function generateFlashcards(params: {
             params.studySet.language
           )}
 Target cognitive difficulty: Likert ${params.likertLevel}/6.
+${MATH_AND_STABILO_JSON_RULES}
 Return ONLY valid JSON:
 {
   "flashcards": [
@@ -2390,6 +2404,7 @@ Study Context Snippet:
 ${buildMaterialContext(studySet).slice(0, 6000)}
 
 Be clear, encouraging, accurate, and use short structured paragraphs or bullet points.
+${MATH_AND_STABILO_TEXT_RULES}
 If the student asks for a visual graph/chart/curve or Diagram Kartesius (or if plotting a mathematical/physics/chemistry/biology curve helps explain the concept), you may include ONE fenced code block labeled \`\`\`graph-spec containing valid JSON:
 {
   "chartType": "function_plot" | "cartesian" | "line_chart" | "bar_chart" | "scatter_chart",
@@ -2728,6 +2743,7 @@ export async function generateWeakSpotDrillQuestions(params: {
 ${buildLanguageInstruction(params.studySet.language)}
 Target difficulty: Likert ${likertLevel}/6.
 Generate ${params.count} fresh, varied multiple-choice questions targeting the misconceptions below.
+${MATH_AND_STABILO_JSON_RULES}
 Return ONLY valid JSON:
 {
   "questions": [
@@ -2858,11 +2874,12 @@ export async function analyzePdfPageWithVision(params: {
         role: 'system',
         content: `You are an expert Academic Document Vision Reader & Note Organizer analyzing Page ${params.pageNumber} of ${params.totalPages} from "${params.filename}".
 ${buildLanguageInstruction(params.language)}
+${MATH_AND_STABILO_JSON_RULES}
 Return ONLY valid JSON:
 {
-  "transcribedText": "Complete readable transcript of printed text + structured formulas/tables on this page",
+  "transcribedText": "Complete readable transcript of printed text + structured formulas/tables on this page (place formulas on separate $$...$$ lines)",
   "scribbleTranscript": "Specific transcription of handwritten notes, arrows, margin annotations, underlines, or diagram callouts (empty string if none exist)",
-  "aiSummaryNote": "Clean bulleted/structured AI study note synthesizing every crucial substance on this page"
+  "aiSummaryNote": "Clean bulleted/structured AI study note synthesizing every crucial substance on this page with ==yellow stabilo highlights== on key takeaways and $$...$$ on dedicated lines"
 }`,
       },
       {
@@ -2938,10 +2955,11 @@ export async function summarizeDigitalPdfPagesBatch(params: {
         role: 'system',
         content: `You are an Academic Note Organizer creating concise, zero-omission per-page study notes for "${params.filename}".
 ${buildLanguageInstruction(params.language)}
+${MATH_AND_STABILO_JSON_RULES}
 Return ONLY valid JSON:
 {
   "notes": [
-    { "pageNumber": 1, "aiSummaryNote": "Structured key concepts & formulas from page 1..." }
+    { "pageNumber": 1, "aiSummaryNote": "Structured key concepts with ==yellow stabilo highlights== & formulas on dedicated $$...$$ lines from page 1..." }
   ]
 }`,
       },

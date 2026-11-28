@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { FlashcardItem, StudySet, UiLanguage } from '../types';
+import { RichStudyText } from './RichStudyText';
 import {
   exportFlashcardsAnkiTxt,
   exportFlashcardsCsv,
@@ -9,12 +10,12 @@ import {
   ArrowLeft,
   ArrowRight,
   Download,
+  Layers,
   Lightbulb,
   Loader2,
   Plus,
   RotateCw,
   Shuffle,
-  Sparkles,
   Upload,
 } from 'lucide-react';
 
@@ -120,12 +121,14 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
   const knownCount = cards.filter((c) => c.mastery === 'known').length;
 
   return (
-    <div className="max-w-4xl mx-auto px-6 py-8 space-y-6">
+    <div className="max-w-4xl mx-auto px-6 py-10 space-y-8">
       {/* Header Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#2E2252] pb-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#272A30] pb-5">
         <div>
-          <h1 className="text-2xl font-display font-bold text-white">Flashcards</h1>
-          <p className="text-xs text-slate-400 font-mono tabular-nums mt-1">
+          <h1 className="text-2xl font-display font-bold tracking-tight text-[#F4F3EF]">
+            Flashcards
+          </h1>
+          <p className="text-xs text-[#94969C] font-mono tabular-nums mt-1">
             {cards.length} {isId ? 'kartu' : 'cards'} · {knownCount}{' '}
             {isId ? 'dikuasai' : 'mastered'}
           </p>
@@ -142,7 +145,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
           <button
             type="button"
             onClick={() => importInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#1B1238] hover:bg-[#271B4D] border border-[#2E2252] text-xs font-medium text-slate-200 transition-colors"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
           >
             <Upload className="w-3.5 h-3.5" />
             {isId ? 'Impor Anki/CSV' : 'Import Anki/CSV'}
@@ -152,7 +155,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
               <button
                 type="button"
                 onClick={() => exportFlashcardsAnkiTxt(studySet)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#1B1238] hover:bg-[#271B4D] border border-[#2E2252] text-xs font-medium text-slate-200 transition-colors"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
                 Anki (.txt)
@@ -160,7 +163,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
               <button
                 type="button"
                 onClick={() => exportFlashcardsCsv(studySet)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#1B1238] hover:bg-[#271B4D] border border-[#2E2252] text-xs font-medium text-slate-200 transition-colors"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
                 CSV
@@ -170,21 +173,21 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
           <button
             type="button"
             onClick={() => setShowAddForm((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#1B1238] hover:bg-[#271B4D] border border-[#2E2252] text-xs font-medium text-white transition-colors"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
           >
-            <Plus className="w-3.5 h-3.5" />
+            <Plus className="w-3.5 h-3.5 text-[#E8A838]" />
             {isId ? 'Tambah Manual' : 'Add Card'}
           </button>
           <button
             type="button"
             disabled={isGenerating}
             onClick={onGenerateFlashcards}
-            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-[#C4A5E8] hover:bg-[#d2b8f0] text-[#0D061F] text-xs font-semibold transition-colors disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
           >
             {isGenerating ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : (
-              <Sparkles className="w-3.5 h-3.5" />
+              <Layers className="w-3.5 h-3.5" />
             )}
             {isId ? 'Buat Flashcard AI' : 'Generate AI Cards'}
           </button>
@@ -192,7 +195,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
       </div>
 
       {importFeedback && (
-        <div className="rounded-xl bg-[#1D133E] border border-[#C4A5E8]/40 px-4 py-2.5 text-xs text-[#E9D8FD]">
+        <div className="rounded-xl bg-[#17191C] border border-[#E8A838]/45 px-4 py-2.5 text-xs text-[#F4F3EF]">
           {importFeedback}
         </div>
       )}
@@ -201,7 +204,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
       {showAddForm && (
         <form
           onSubmit={handleAddCard}
-          className="rounded-2xl bg-[#181032] border border-[#2E2252] p-5 space-y-3"
+          className="rounded-xl bg-[#17191C] border border-[#272A30] p-5 space-y-3"
         >
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <input
@@ -210,7 +213,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
               value={newFront}
               onChange={(e) => setNewFront(e.target.value)}
               placeholder={isId ? 'Sisi Depan (Pertanyaan / Istilah)...' : 'Front (Prompt / Term)...'}
-              className="rounded-xl bg-[#0D061F] border border-[#2E2252] focus:border-[#C4A5E8] px-3.5 py-2.5 text-sm text-white focus:outline-none"
+              className="rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3.5 py-2.5 text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
             />
             <input
               type="text"
@@ -218,7 +221,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
               value={newBack}
               onChange={(e) => setNewBack(e.target.value)}
               placeholder={isId ? 'Sisi Belakang (Jawaban)...' : 'Back (Answer)...'}
-              className="rounded-xl bg-[#0D061F] border border-[#2E2252] focus:border-[#C4A5E8] px-3.5 py-2.5 text-sm text-white focus:outline-none"
+              className="rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3.5 py-2.5 text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
             />
           </div>
           <div className="flex items-center gap-3">
@@ -227,11 +230,11 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
               value={newHint}
               onChange={(e) => setNewHint(e.target.value)}
               placeholder={isId ? 'Petunjuk singkat (opsional)...' : 'Optional hint...'}
-              className="flex-1 rounded-xl bg-[#0D061F] border border-[#2E2252] focus:border-[#C4A5E8] px-3.5 py-2 text-xs text-white focus:outline-none"
+              className="flex-1 rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3.5 py-2 text-xs text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
             />
             <button
               type="submit"
-              className="px-4 py-2 rounded-xl bg-[#C4A5E8] text-[#0D061F] text-xs font-semibold"
+              className="px-4 py-2 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
             >
               {isId ? 'Simpan Kartu' : 'Save Card'}
             </button>
@@ -241,8 +244,8 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
 
       {/* Card Stage */}
       {!currentCard ? (
-        <div className="rounded-2xl bg-[#181032] border border-[#2E2252] p-12 text-center space-y-3">
-          <p className="text-sm text-slate-300">
+        <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-12 text-center space-y-3">
+          <p className="text-sm text-[#94969C] prose-measure mx-auto">
             {isId
               ? 'Belum ada flashcard. Klik "Buat Flashcard AI" atau "Impor Anki/CSV" untuk memulai.'
               : 'No flashcards yet. Click "Generate AI Cards" or "Import Anki/CSV" to begin.'}
@@ -252,21 +255,28 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
         <div className="max-w-2xl mx-auto space-y-5">
           {/* 3D Flip Card */}
           <div className="perspective-1000">
-            <button
-              type="button"
+            <div
+              role="button"
+              tabIndex={0}
               onClick={handleFlip}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  handleFlip();
+                }
+              }}
               className={`relative w-full min-h-[300px] text-left transition-transform duration-500 transform-style-3d cursor-pointer ${
                 flipped ? 'rotate-y-180' : ''
               }`}
               aria-label="Flip flashcard"
             >
               {/* Front */}
-              <div className="absolute inset-0 backface-hidden rounded-2xl bg-[#1B1238] border border-[#38296B] p-8 flex flex-col justify-between shadow-xl">
-                <div className="flex items-center justify-between text-xs text-slate-400 font-mono tabular-nums">
+              <div className="absolute inset-0 backface-hidden rounded-xl bg-[#17191C] border border-[#343840] p-8 flex flex-col justify-between overflow-y-auto">
+                <div className="flex items-center justify-between text-xs text-[#94969C] font-mono tabular-nums">
                   <span>
                     {safeIndex + 1} / {cards.length} · Front
                   </span>
-                  <span className="text-[#C4A5E8]">
+                  <span className="text-[#E8A838]">
                     {currentCard.mastery === 'known'
                       ? isId
                         ? 'Dikuasai'
@@ -282,20 +292,21 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
                 </div>
 
                 <div className="my-auto py-4 text-center">
-                  <p className="text-xl sm:text-2xl font-display font-semibold text-white leading-snug text-balance">
-                    {currentCard.front}
-                  </p>
+                  <RichStudyText
+                    text={currentCard.front}
+                    className="text-xl sm:text-2xl font-display font-semibold text-[#F4F3EF] leading-snug prose-measure mx-auto"
+                  />
                 </div>
 
-                <div className="flex items-center justify-between text-xs text-slate-400">
+                <div className="flex items-center justify-between text-xs text-[#94969C]">
                   <span>{isId ? 'Klik kartu untuk membalik' : 'Click card to flip'}</span>
-                  <RotateCw className="w-4 h-4 text-[#C4A5E8]" />
+                  <RotateCw className="w-4 h-4 text-[#E8A838]" />
                 </div>
               </div>
 
               {/* Back */}
-              <div className="absolute inset-0 backface-hidden rotate-y-180 rounded-2xl bg-[#16272B] border border-[#4ADE80]/50 p-8 flex flex-col justify-between shadow-xl">
-                <div className="flex items-center justify-between text-xs text-[#4ADE80] font-mono tabular-nums">
+              <div className="absolute inset-0 backface-hidden rotate-y-180 rounded-xl bg-[#0F211B] border border-[#34D399]/50 p-8 flex flex-col justify-between overflow-y-auto">
+                <div className="flex items-center justify-between text-xs text-[#34D399] font-mono tabular-nums">
                   <span>
                     {safeIndex + 1} / {cards.length} · Answer
                   </span>
@@ -303,31 +314,32 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
                 </div>
 
                 <div className="my-auto py-4 text-center">
-                  <p className="text-lg sm:text-xl font-medium text-white leading-relaxed">
-                    {currentCard.back}
-                  </p>
+                  <RichStudyText
+                    text={currentCard.back}
+                    className="text-lg sm:text-xl font-medium text-[#F4F3EF] leading-relaxed prose-measure mx-auto"
+                  />
                 </div>
 
-                <div className="flex items-center justify-between text-xs text-slate-300">
+                <div className="flex items-center justify-between text-xs text-[#D4D3CE]">
                   <span>{isId ? 'Klik untuk kembali ke depan' : 'Click to flip back'}</span>
-                  <RotateCw className="w-4 h-4 text-[#4ADE80]" />
+                  <RotateCw className="w-4 h-4 text-[#34D399]" />
                 </div>
               </div>
-            </button>
+            </div>
           </div>
 
           {/* Hint & Controls */}
           {currentCard.hint && (
             <div className="flex justify-center">
               {showHint ? (
-                <p className="text-xs text-[#E9D8FD] bg-[#1E1442] border border-[#3B2B6E] rounded-xl px-4 py-2">
-                  {currentCard.hint}
-                </p>
+                <div className="text-xs text-[#F4F3EF] bg-[#17191C] border border-[#272A30] rounded-lg px-4 py-2 prose-measure">
+                  <RichStudyText text={currentCard.hint} inlineOnly />
+                </div>
               ) : (
                 <button
                   type="button"
                   onClick={() => setShowHint(true)}
-                  className="inline-flex items-center gap-1.5 text-xs text-[#C4A5E8] hover:underline"
+                  className="inline-flex items-center gap-1.5 text-xs text-[#E8A838] hover:underline"
                 >
                   <Lightbulb className="w-3.5 h-3.5" />
                   {isId ? 'Tampilkan Petunjuk' : 'Show Hint'}
@@ -343,7 +355,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
                 type="button"
                 disabled={safeIndex === 0}
                 onClick={() => handleGo(safeIndex - 1)}
-                className="p-2.5 rounded-full bg-[#1B1238] border border-[#2E2252] text-white hover:border-[#C4A5E8] disabled:opacity-40 transition-colors"
+                className="p-2.5 rounded-lg bg-[#17191C] border border-[#272A30] text-[#F4F3EF] hover:border-[#E8A838]/70 disabled:opacity-40 transition-colors"
                 aria-label="Previous card"
               >
                 <ArrowLeft className="w-4 h-4" />
@@ -351,7 +363,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
               <button
                 type="button"
                 onClick={handleShuffle}
-                className="p-2.5 rounded-full bg-[#1B1238] border border-[#2E2252] text-slate-200 hover:text-white hover:border-[#C4A5E8] transition-colors"
+                className="p-2.5 rounded-lg bg-[#17191C] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] hover:border-[#E8A838]/70 transition-colors"
                 title="Shuffle"
                 aria-label="Shuffle cards"
               >
@@ -361,7 +373,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
                 type="button"
                 disabled={safeIndex >= cards.length - 1}
                 onClick={() => handleGo(safeIndex + 1)}
-                className="p-2.5 rounded-full bg-[#1B1238] border border-[#2E2252] text-white hover:border-[#C4A5E8] disabled:opacity-40 transition-colors"
+                className="p-2.5 rounded-lg bg-[#17191C] border border-[#272A30] text-[#F4F3EF] hover:border-[#E8A838]/70 disabled:opacity-40 transition-colors"
                 aria-label="Next card"
               >
                 <ArrowRight className="w-4 h-4" />
@@ -372,14 +384,14 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
               <button
                 type="button"
                 onClick={() => handleSetMastery('learning')}
-                className="px-4 py-2 rounded-full bg-[#2D1528] border border-[#F87171]/60 hover:bg-[#3B1B34] text-xs font-semibold text-[#FCA5A5] transition-colors"
+                className="px-4 py-2 rounded-lg bg-[#261214] border border-[#F87171]/60 hover:bg-[#31171A] text-xs font-semibold text-[#FCA5A5] transition-colors whitespace-nowrap shrink-0"
               >
                 {isId ? 'Perlu Diulang' : 'Still Learning'}
               </button>
               <button
                 type="button"
                 onClick={() => handleSetMastery('known')}
-                className="px-4 py-2 rounded-full bg-[#152B2B] border border-[#4ADE80]/70 hover:bg-[#1D3C3C] text-xs font-semibold text-[#4ADE80] transition-colors"
+                className="px-4 py-2 rounded-lg bg-[#0F211B] border border-[#34D399]/70 hover:bg-[#152D25] text-xs font-semibold text-[#34D399] transition-colors whitespace-nowrap shrink-0"
               >
                 {isId ? 'Sudah Hafal' : 'Got It'}
               </button>

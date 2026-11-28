@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { MindMapData, MindMapNode, UiLanguage } from '../types';
-import { Loader2, Network, Sparkles, ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
+import { ArrowRight, Loader2, Network, ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
 
 interface MindMapViewProps {
   mindMap: MindMapData | null;
@@ -24,7 +24,6 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
   const layout = useMemo(() => {
     if (!mindMap || mindMap.nodes.length === 0) return null;
 
-    // Assign stage column by explicit node.stage or BFS from rootId
     const stageMap = new Map<string, number>();
     const hasExplicitStages = mindMap.nodes.every((n) => typeof n.stage === 'number');
 
@@ -47,7 +46,6 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
       });
     }
 
-    // Group nodes by stage column
     const columns = new Map<number, MindMapNode[]>();
     mindMap.nodes.forEach((n) => {
       const st = stageMap.get(n.id) ?? 0;
@@ -92,13 +90,13 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
     mindMap?.nodes.find((n) => n.id === selectedNodeId) ?? mindMap?.nodes[0] ?? null;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-display font-semibold text-white">
+          <h2 className="text-base font-display font-semibold text-[#F4F3EF]">
             {mindMap?.title || (isId ? 'Peta Konsep & Diagram Alur Interaktif' : 'Interactive Concept Mind Map')}
           </h2>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs text-[#94969C]">
             {isId
               ? 'Klik simpul konsep untuk melihat penjelasan dan membuat soal latihan terarah.'
               : 'Click any concept node to inspect details and launch targeted questions.'}
@@ -107,22 +105,22 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
 
         <div className="flex items-center gap-2">
           {mindMap && (
-            <div className="inline-flex items-center gap-1 rounded-full bg-[#1B1238] border border-[#2E2252] px-2 py-1">
+            <div className="inline-flex items-center gap-1 rounded-lg bg-[#17191C] border border-[#272A30] px-2 py-1">
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.max(0.65, Number((z - 0.15).toFixed(2))))}
-                className="p-1 text-slate-300 hover:text-white"
+                className="p-1 text-[#94969C] hover:text-[#F4F3EF]"
                 aria-label="Zoom out"
               >
                 <ZoomOut className="w-3.5 h-3.5" />
               </button>
-              <span className="text-[11px] font-mono tabular-nums text-slate-300 px-1">
+              <span className="text-[11px] font-mono tabular-nums text-[#D4D3CE] px-1">
                 {Math.round(zoom * 100)}%
               </span>
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.min(1.5, Number((z + 0.15).toFixed(2))))}
-                className="p-1 text-slate-300 hover:text-white"
+                className="p-1 text-[#94969C] hover:text-[#F4F3EF]"
                 aria-label="Zoom in"
               >
                 <ZoomIn className="w-3.5 h-3.5" />
@@ -130,7 +128,7 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
               <button
                 type="button"
                 onClick={() => setZoom(1)}
-                className="p-1 text-slate-300 hover:text-white"
+                className="p-1 text-[#94969C] hover:text-[#F4F3EF]"
                 aria-label="Reset zoom"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
@@ -142,12 +140,12 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
             type="button"
             disabled={isGenerating}
             onClick={onGenerateMindMap}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#C4A5E8] hover:bg-[#d2b8f0] text-[#0D061F] text-xs font-semibold transition-colors disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
           >
             {isGenerating ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : (
-              <Sparkles className="w-3.5 h-3.5" />
+              <Network className="w-3.5 h-3.5" />
             )}
             {mindMap
               ? isId
@@ -161,14 +159,14 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
       </div>
 
       {!mindMap || !layout ? (
-        <div className="rounded-2xl bg-[#181032] border border-[#2E2252] p-10 text-center space-y-4">
-          <div className="w-12 h-12 rounded-2xl bg-[#24164A] border border-[#3B2B6E] flex items-center justify-center text-[#C4A5E8] mx-auto">
-            <Network className="w-6 h-6" />
+        <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-10 text-center space-y-4">
+          <div className="w-11 h-11 rounded-lg bg-[#0E0F11] border border-[#272A30] flex items-center justify-center text-[#E8A838] mx-auto">
+            <Network className="w-5 h-5" />
           </div>
-          <h3 className="text-lg font-display font-semibold text-white">
+          <h3 className="text-lg font-display font-semibold text-[#F4F3EF]">
             {isId ? 'Peta Konsep Belum Dibuat' : 'No Concept Map Yet'}
           </h3>
-          <p className="text-sm text-slate-300 max-w-lg mx-auto">
+          <p className="text-sm text-[#94969C] prose-measure mx-auto leading-relaxed">
             {isId
               ? 'Ubah materi atau catatan PDF panjang menjadi diagram alur visual antar-konsep agar alur materi langsung terlihat jelas.'
               : 'Transform long notes or PDFs into an interactive concept flow diagram.'}
@@ -177,7 +175,7 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
       ) : (
         <div className="space-y-4">
           {/* Scrollable Interactive Flowchart Stage */}
-          <div className="rounded-2xl bg-[#0B051B] border border-[#2E2252] overflow-auto p-3 max-h-[460px]">
+          <div className="rounded-xl bg-[#0E0F11] border border-[#272A30] overflow-auto p-3 max-h-[460px]">
             <div
               style={{
                 width: layout.canvasW * zoom,
@@ -209,7 +207,7 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
                       refY="3.5"
                       orient="auto"
                     >
-                      <polygon points="0 0, 8 3.5, 0 7" fill="#9F7AEA" />
+                      <polygon points="0 0, 8 3.5, 0 7" fill="#E8A838" />
                     </marker>
                   </defs>
 
@@ -233,7 +231,7 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
                         <path
                           d={`M ${x1} ${y1} C ${cx1} ${y1}, ${cx2} ${y2}, ${x2} ${y2}`}
                           fill="none"
-                          stroke="#7E66C9"
+                          stroke="#3E424B"
                           strokeWidth="2"
                           markerEnd="url(#mm-arrow)"
                         />
@@ -242,7 +240,7 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
                             x={midX}
                             y={midY - 6}
                             textAnchor="middle"
-                            fill="#C4A5E8"
+                            fill="#94969C"
                             fontSize="10"
                             fontWeight="500"
                           >
@@ -271,18 +269,18 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
                         width: pos.w,
                         height: pos.h,
                       }}
-                      className={`absolute rounded-xl border px-3.5 py-2.5 text-left transition-all flex flex-col justify-center ${
+                      className={`absolute rounded-xl border px-3.5 py-2.5 text-left transition-colors flex flex-col justify-center ${
                         active
-                          ? 'bg-[#281A54] border-[#C4A5E8] shadow-[0_0_20px_rgba(196,165,232,0.28)]'
-                          : 'bg-[#181032] border-[#38296B] hover:border-[#7E66C9]'
+                          ? 'bg-[#1E2025] border-[#E8A838]'
+                          : 'bg-[#17191C] border-[#272A30] hover:border-[#3E424B]'
                       }`}
                     >
                       {node.category && (
-                        <span className="text-[10px] font-mono text-[#C4A5E8] truncate">
+                        <span className="text-[10px] font-mono text-[#E8A838] truncate">
                           {node.category}
                         </span>
                       )}
-                      <span className="text-xs font-display font-semibold text-white line-clamp-2 leading-snug">
+                      <span className="text-xs font-display font-semibold text-[#F4F3EF] line-clamp-2 leading-snug">
                         {node.label}
                       </span>
                     </button>
@@ -294,22 +292,23 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
 
           {/* Selected Node Detail Inspector */}
           {selectedNode && (
-            <div className="rounded-2xl bg-[#181032] border border-[#2E2252] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2 text-xs font-mono text-[#C4A5E8]">
+            <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1 prose-measure">
+                <div className="flex items-center gap-2 text-xs font-mono text-[#E8A838]">
                   <span>{selectedNode.category || (isId ? 'Konsep' : 'Concept')}</span>
                 </div>
-                <h3 className="text-base font-display font-semibold text-white">
+                <h3 className="text-base font-display font-semibold text-[#F4F3EF]">
                   {selectedNode.label}
                 </h3>
-                <p className="text-sm text-slate-300 leading-relaxed">{selectedNode.summary}</p>
+                <p className="text-sm text-[#D4D3CE] leading-relaxed">{selectedNode.summary}</p>
               </div>
               <button
                 type="button"
                 onClick={() => onDrillConcept(selectedNode)}
-                className="px-4 py-2 rounded-full bg-white hover:bg-slate-100 text-[#0D061F] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
               >
-                {isId ? 'Latih Soal Konsep Ini' : 'Drill This Concept'}
+                <span>{isId ? 'Latih Soal Konsep Ini' : 'Drill This Concept'}</span>
+                <ArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>
           )}

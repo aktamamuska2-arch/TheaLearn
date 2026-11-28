@@ -43,7 +43,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Sparkles,
   Square,
   Trash2,
   Upload,
@@ -90,16 +89,16 @@ function getChannelLabel(ch: ResearchChannel, isId: boolean): string {
 function sourceTypeIcon(type: ResearchSource['sourceType']) {
   switch (type) {
     case 'youtube':
-      return <Video className="w-4 h-4 text-rose-400 shrink-0" />;
+      return <Video className="w-4 h-4 text-[#F87171] shrink-0" />;
     case 'arxiv':
     case 'pdf':
-      return <FileText className="w-4 h-4 text-sky-400 shrink-0" />;
+      return <FileText className="w-4 h-4 text-[#60A5FA] shrink-0" />;
     case 'wikipedia':
-      return <BookOpen className="w-4 h-4 text-emerald-400 shrink-0" />;
+      return <BookOpen className="w-4 h-4 text-[#34D399] shrink-0" />;
     case 'upload':
-      return <Upload className="w-4 h-4 text-amber-300 shrink-0" />;
+      return <Upload className="w-4 h-4 text-[#FBBF24] shrink-0" />;
     default:
-      return <Globe className="w-4 h-4 text-[#C4A5E8] shrink-0" />;
+      return <Globe className="w-4 h-4 text-[#E8A838] shrink-0" />;
   }
 }
 
@@ -367,17 +366,17 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
       {/* Top Studio Header & Project Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-[#272A30]">
         <div>
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-[#24164A] border border-[#3B2B6E] flex items-center justify-center text-[#C4A5E8]">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-lg bg-[#17191C] border border-[#272A30] flex items-center justify-center text-[#E8A838]">
               <Compass className="w-5 h-5" />
             </div>
             <div>
-              <h1 className="text-xl sm:text-2xl font-display font-bold text-white tracking-tight">
-                {isId ? 'Deep Research Studio' : 'Deep Research Studio'}
+              <h1 className="text-xl sm:text-2xl font-display font-bold text-[#F4F3EF] tracking-tight">
+                Deep Research Studio
               </h1>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-[#94969C]">
                 {isId
                   ? 'Orkestrator Multi-Agen Heterogen · Verifikasi Silang · Papan Excalidraw & Konversi 1-Klik ke Quiz'
                   : 'Heterogeneous Multi-Agent Research · Verified Citations · Interactive Excalidraw & 1-Click Quiz'}
@@ -395,7 +394,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                 onSelectProject(val || null);
                 setSpotlightSourceIds([]);
               }}
-              className="max-w-[230px] rounded-xl bg-[#150C2E] border border-[#2E2252] px-3 py-2 text-xs text-white focus:outline-none focus:border-[#C4A5E8] truncate"
+              className="max-w-[230px] rounded-lg bg-[#17191C] border border-[#272A30] px-3 py-2 text-xs text-[#F4F3EF] focus:outline-none focus:border-[#E8A838] truncate"
             >
               <option value="">
                 {isId ? '-- Buat Riset Baru --' : '-- New Research Mission --'}
@@ -415,7 +414,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                 onSelectProject(null);
                 setSpotlightSourceIds([]);
               }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#221647] hover:bg-[#2F1F61] border border-[#3B2B6E] text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
               {isId ? 'Riset Baru' : 'New Research'}
@@ -426,9 +425,9 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
             <button
               type="button"
               onClick={() => onConvertToStudySet(activeProject)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white hover:bg-slate-100 text-[#0D061F] text-xs font-bold transition-transform active:scale-95 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
             >
-              <Sparkles className="w-3.5 h-3.5" />
+              <BookOpen className="w-3.5 h-3.5" />
               {activeProject.linkedStudySetId
                 ? isId
                   ? 'Buka Study Set & Quiz'
@@ -443,16 +442,16 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
 
       {/* Mandatory 2-API-Key Gate Banner */}
       {healthySlots.length < 2 && (
-        <div className="rounded-2xl bg-[#1F1133] border border-amber-400/50 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="rounded-xl bg-[#241D0F] border border-[#FBBF24]/45 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
-            <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <AlertCircle className="w-5 h-5 text-[#FBBF24] shrink-0 mt-0.5" />
             <div>
-              <h2 className="text-sm font-display font-bold text-white">
+              <h2 className="text-sm font-display font-bold text-[#F4F3EF]">
                 {isId
                   ? `Deep Research Mewajibkan Minimal 2 API Key Aktif (${healthySlots.length}/2 siap)`
                   : `Deep Research Requires at Least 2 Active API Keys (${healthySlots.length}/2 ready)`}
               </h2>
-              <p className="text-xs text-slate-300 mt-1 leading-relaxed max-w-2xl">
+              <p className="text-xs text-[#D4D3CE] mt-1 leading-relaxed prose-measure">
                 {isId
                   ? 'Agar peran Orchestrator (pemberi perintah & evaluator) terpisah secara heterogen dari agen Eksplorer/Kritikus di bawahnya, aktifkan minimal 2 slot Coarena API Key. Dengan 3–6 key, peran Penulis, Kritikus Skeptis, Analis Grafik, dan Arsitek Kuis otomatis memisah tanpa tumpang tindih.'
                   : 'To keep the Orchestrator strictly separated from subordinate Explorer/Critic agents, configure at least 2 healthy Coarena API keys. Adding 3–6 keys unlocks dedicated Writer, Skeptic Critic, Graph Analyst, and Quiz Architect slots.'}
@@ -462,7 +461,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
           <button
             type="button"
             onClick={onOpenApiKeyModal}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#C4A5E8] hover:bg-[#d2b8f0] text-[#0D061F] text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
           >
             <KeyRound className="w-4 h-4" />
             {isId ? 'Isi / Kelola API Keys' : 'Configure API Keys'}
@@ -472,21 +471,21 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
 
       {/* Heterogeneous Agent Team Roster + Optional Per-Slot Model Selector */}
       {healthySlots.length >= 2 && (
-        <div className="rounded-2xl bg-[#150C2E] border border-[#2E2252] overflow-hidden">
+        <div className="rounded-xl bg-[#17191C] border border-[#272A30] overflow-hidden">
           <button
             type="button"
             onClick={() => setIsRosterOpen((v) => !v)}
-            className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-[#1A1038] transition-colors"
+            className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-[#1E2025] transition-colors"
           >
             <div className="flex items-center gap-2.5 text-left min-w-0">
-              <Bot className="w-4 h-4 text-[#C4A5E8] shrink-0" />
-              <span className="text-xs font-semibold text-white">
+              <Bot className="w-4 h-4 text-[#E8A838] shrink-0" />
+              <span className="text-xs font-semibold text-[#F4F3EF]">
                 {isId
                   ? `Tim Agen Heterogen (${roster.length} API Key Aktif · Peran Non-Tumpang-Tindih)`
                   : `Heterogeneous Agent Roster (${roster.length} Active Keys · Non-Overlapping Roles)`}
               </span>
             </div>
-            <div className="flex items-center gap-2 text-xs text-slate-400 shrink-0">
+            <div className="flex items-center gap-2 text-xs text-[#94969C] shrink-0">
               <span className="hidden sm:inline">
                 {isId ? 'Atur model per slot (opsional)' : 'Per-slot model override'}
               </span>
@@ -499,30 +498,30 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
           </button>
 
           {isRosterOpen && (
-            <div className="px-5 pb-4 pt-1 border-t border-[#2E2252]/70 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            <div className="border-t border-[#272A30] bg-[#0E0F11] grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 divide-y md:divide-y-0 md:gap-px md:bg-[#272A30]">
               {roster.map((role) => {
                 const overrideVal = slotModelOverrides[role.slotIndex] || '';
                 return (
                   <div
                     key={`${role.roleId}-${role.slotIndex}`}
-                    className="rounded-xl bg-[#100824] border border-[#2E2252] p-3.5 flex flex-col justify-between gap-2.5"
+                    className="bg-[#17191C] p-4 flex flex-col justify-between gap-2.5"
                   >
                     <div>
                       <div className="flex items-center justify-between gap-2 mb-1">
-                        <span className="text-xs font-display font-bold text-white truncate">
+                        <span className="text-xs font-display font-bold text-[#F4F3EF] truncate">
                           {isId ? role.roleTitleId : role.roleTitleEn}
                         </span>
-                        <span className="font-mono text-[11px] text-[#C4A5E8] shrink-0 tabular-nums">
+                        <span className="font-mono text-[11px] text-[#E8A838] shrink-0 tabular-nums">
                           Slot {role.slotIndex}
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                      <p className="text-[11px] text-[#94969C] leading-relaxed">
                         {isId ? role.responsibilityId : role.responsibilityEn}
                       </p>
                     </div>
 
-                    <div className="pt-1 border-t border-[#2E2252]/60 flex items-center gap-2">
-                      <span className="text-[10px] font-mono text-slate-400 shrink-0">Model:</span>
+                    <div className="pt-2 border-t border-[#272A30] flex items-center gap-2">
+                      <span className="text-[11px] font-mono text-[#94969C] shrink-0">Model:</span>
                       {availableModels.length > 0 ? (
                         <select
                           value={overrideVal}
@@ -530,10 +529,10 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                             onUpdateSlotModelOverride(role.slotIndex, e.target.value)
                           }
                           disabled={isRunning}
-                          className="flex-1 min-w-0 rounded-lg bg-[#181032] border border-[#2E2252] px-2 py-1 text-[11px] font-mono text-[#E9D8FD] focus:outline-none focus:border-[#C4A5E8] truncate"
+                          className="flex-1 min-w-0 rounded-lg bg-[#0E0F11] border border-[#272A30] px-2 py-1 text-[11px] font-mono text-[#D4D3CE] focus:outline-none focus:border-[#E8A838] truncate"
                         >
                           <option value="">
-                            {isId ? `Default (${selectedModel})` : `Default (${selectedModel})`}
+                            {`Default (${selectedModel})`}
                           </option>
                           {availableModels.map((m) => (
                             <option key={m.id} value={m.id}>
@@ -550,7 +549,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                           }
                           disabled={isRunning}
                           placeholder={`Default: ${selectedModel}`}
-                          className="flex-1 min-w-0 rounded-lg bg-[#181032] border border-[#2E2252] px-2 py-1 text-[11px] font-mono text-[#E9D8FD] placeholder:text-slate-500 focus:outline-none focus:border-[#C4A5E8]"
+                          className="flex-1 min-w-0 rounded-lg bg-[#0E0F11] border border-[#272A30] px-2 py-1 text-[11px] font-mono text-[#D4D3CE] placeholder:text-[#686B73] focus:outline-none focus:border-[#E8A838]"
                         />
                       )}
                     </div>
@@ -564,9 +563,9 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
 
       {/* MODE A: MISSION COMPOSER (when no active project selected) */}
       {!activeProject && (
-        <div className="rounded-2xl bg-[#150C2E] border border-[#2E2252] p-5 sm:p-6 space-y-5">
+        <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-5 sm:p-6 space-y-6 divide-y divide-[#272A30]">
           <div>
-            <label className="block text-sm font-display font-semibold text-white mb-2">
+            <label className="block text-sm font-display font-semibold text-[#F4F3EF] mb-2">
               {isId
                 ? 'Apa topik atau pertanyaan mendalam yang ingin diteliti?'
                 : 'What deep topic or research question should the agent team investigate?'}
@@ -580,15 +579,15 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                   ? 'Contoh: Bagaimana mekanisme CRISPR-Cas9 generasi terbaru (Prime Editing) dibandingkan dengan terapi gen konvensional dari sisi akurasi, risiko off-target, dan uji klinis terkini?'
                   : 'Example: Compare Prime Editing vs CRISPR-Cas9 base editing in recent clinical trials, accuracy, and off-target profiles...'
               }
-              className="w-full rounded-xl bg-[#0D061F] border border-[#2E2252] focus:border-[#C4A5E8] px-4 py-3 text-sm text-white placeholder:text-slate-500 focus:outline-none leading-relaxed"
+              className="w-full rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-4 py-3 text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none leading-relaxed"
             />
           </div>
 
           {/* Options Grid */}
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <div className="pt-5 grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Channels */}
-            <div className="lg:col-span-2 rounded-xl bg-[#100824] border border-[#2E2252] p-4 space-y-2.5">
-              <span className="block text-xs font-semibold text-slate-300">
+            <div className="lg:col-span-2 space-y-2.5">
+              <span className="block text-xs font-semibold text-[#D4D3CE]">
                 {isId ? 'Kanal Eksplorasi Eksternal (Semua Terverifikasi)' : 'External Research Channels'}
               </span>
               <div className="flex flex-wrap gap-2">
@@ -602,8 +601,8 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                         onClick={() => toggleChannel(ch)}
                         className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                           checked
-                            ? 'bg-[#281A4F] border-[#C4A5E8] text-white'
-                            : 'bg-[#160D30] border-[#2E2252] text-slate-400 hover:text-slate-200'
+                            ? 'bg-[#E8A838]/15 border-[#E8A838] text-[#F4F3EF]'
+                            : 'bg-[#0E0F11] border-[#272A30] text-[#94969C] hover:text-[#F4F3EF] hover:border-[#343840]'
                         }`}
                       >
                         {checked ? '✓ ' : ''}
@@ -616,19 +615,19 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
             </div>
 
             {/* Depth & Language */}
-            <div className="rounded-xl bg-[#100824] border border-[#2E2252] p-4 space-y-3">
+            <div className="space-y-3 lg:border-l lg:border-[#272A30] lg:pl-6">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-300">
+                <span className="text-xs font-semibold text-[#D4D3CE]">
                   {isId ? 'Kedalaman' : 'Depth'}
                 </span>
-                <div className="flex items-center p-0.5 rounded-lg bg-[#181032] border border-[#2E2252]">
+                <div className="flex items-center p-0.5 rounded-lg bg-[#0E0F11] border border-[#272A30]">
                   {(['quick', 'deep'] as ResearchDepth[]).map((d) => (
                     <button
                       key={d}
                       type="button"
                       onClick={() => setDepth(d)}
-                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
-                        depth === d ? 'bg-[#C4A5E8] text-[#0D061F]' : 'text-slate-300'
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                        depth === d ? 'bg-[#E8A838] text-[#111214]' : 'text-[#94969C] hover:text-[#F4F3EF]'
                       }`}
                     >
                       {d === 'quick' ? (isId ? 'Ringkas' : 'Quick') : isId ? 'Mendalam' : 'Deep'}
@@ -638,17 +637,17 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
               </div>
 
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-300">
+                <span className="text-xs font-semibold text-[#D4D3CE]">
                   {isId ? 'Bahasa Laporan' : 'Output Lang'}
                 </span>
-                <div className="flex items-center p-0.5 rounded-lg bg-[#181032] border border-[#2E2252]">
+                <div className="flex items-center p-0.5 rounded-lg bg-[#0E0F11] border border-[#272A30]">
                   {(['auto', 'id', 'en'] as StudyLanguage[]).map((lng) => (
                     <button
                       key={lng}
                       type="button"
                       onClick={() => setLanguage(lng)}
-                      className={`px-2.5 py-1 rounded-md text-xs font-semibold uppercase transition-colors ${
-                        language === lng ? 'bg-[#C4A5E8] text-[#0D061F]' : 'text-slate-300'
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold uppercase transition-colors whitespace-nowrap shrink-0 ${
+                        language === lng ? 'bg-[#E8A838] text-[#111214]' : 'text-[#94969C] hover:text-[#F4F3EF]'
                       }`}
                     >
                       {lng}
@@ -660,9 +659,9 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
           </div>
 
           {/* Seed URL / PDF / YouTube / File Attachments */}
-          <div className="rounded-xl bg-[#100824] border border-[#2E2252] p-4 space-y-3">
+          <div className="pt-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-slate-300">
+              <span className="text-xs font-semibold text-[#D4D3CE]">
                 {isId
                   ? 'Tambahkan Sumber Rujukan Awal (Opsional: URL Artikel, PDF Web, Video YouTube, atau Berkas Lokal)'
                   : 'Attach Seed Sources (Optional: Web URL, Remote PDF, YouTube, or Local Document)'}
@@ -678,7 +677,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={isUploadingFile}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#221647] hover:bg-[#2F1F61] border border-[#3B2B6E] text-xs font-medium text-[#C4A5E8] transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1E2025] hover:bg-[#272A30] border border-[#343840] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
               >
                 {isUploadingFile ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -691,7 +690,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
 
             <div className="flex flex-col sm:flex-row gap-2">
               <div className="relative flex-1">
-                <Link2 className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <Link2 className="w-3.5 h-3.5 text-[#94969C] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={seedUrlInput}
@@ -703,14 +702,14 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                     }
                   }}
                   placeholder="https://... (artikel web, tautan .pdf, atau youtube.com/watch?v=...)"
-                  className="w-full rounded-lg bg-[#0D061F] border border-[#2E2252] focus:border-[#C4A5E8] pl-9 pr-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                  className="w-full rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] pl-9 pr-3 py-2 text-xs text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
                 />
               </div>
               <button
                 type="button"
                 onClick={handleAddSeedUrl}
                 disabled={!seedUrlInput.trim() || isFetchingSeedUrl}
-                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#271B4D] hover:bg-[#352568] disabled:opacity-40 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#1E2025] hover:bg-[#272A30] border border-[#343840] disabled:opacity-40 text-xs font-semibold text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
               >
                 {isFetchingSeedUrl ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -726,7 +725,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                 {seedSources.map((src, i) => (
                   <div
                     key={`${src.title}-${i}`}
-                    className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#1B1238] border border-[#3B2B6E] text-xs text-slate-200 max-w-xs"
+                    className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#0E0F11] border border-[#272A30] text-xs text-[#D4D3CE] max-w-xs"
                   >
                     {sourceTypeIcon(src.sourceType)}
                     <span className="truncate">{src.title}</span>
@@ -735,7 +734,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                       onClick={() =>
                         setSeedSources((prev) => prev.filter((_, idx) => idx !== i))
                       }
-                      className="text-slate-400 hover:text-white shrink-0"
+                      className="text-[#94969C] hover:text-[#F4F3EF] shrink-0"
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
@@ -745,8 +744,8 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <span className="text-xs text-slate-400">
+          <div className="pt-5 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs text-[#94969C]">
               {isId
                 ? 'Setiap agen menggunakan custom prompt konsisten dari Orchestrator dan wajib merujuk ID [C#].'
                 : 'Every agent receives a consistent custom prompt from the Orchestrator and cites [C#] IDs.'}
@@ -755,7 +754,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
               type="button"
               onClick={() => handleStartResearch()}
               disabled={healthySlots.length < 2 || !query.trim()}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white hover:bg-slate-100 disabled:opacity-40 text-[#0D061F] text-sm font-bold transition-transform active:scale-95 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] disabled:opacity-40 text-[#111214] text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
             >
               <Compass className="w-4 h-4" />
               {isId ? 'Jalankan Riset Multi-Agen' : 'Launch Multi-Agent Research'}
@@ -768,16 +767,16 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
       {activeProject && (
         <div className="space-y-5">
           {/* Project Meta & Sub-Tab Bar */}
-          <div className="rounded-2xl bg-[#150C2E] border border-[#2E2252] p-4 sm:p-5 space-y-4">
+          <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="space-y-1 min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[#94969C]">
                   <span
                     className={`font-semibold ${
                       activeProject.status === 'completed'
-                        ? 'text-[#4ADE80]'
+                        ? 'text-[#34D399]'
                         : activeProject.status === 'running'
-                        ? 'text-[#C4A5E8]'
+                        ? 'text-[#E8A838]'
                         : 'text-[#F87171]'
                     }`}
                   >
@@ -806,12 +805,12 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                     {activeProject.agentTrace.length} {isId ? 'langkah agen' : 'agent steps'}
                   </span>
                 </div>
-                <h2 className="text-lg sm:text-xl font-display font-bold text-white">
+                <h2 className="text-lg sm:text-xl font-display font-bold text-[#F4F3EF]">
                   {activeProject.title}
                 </h2>
                 <div>
                   <p
-                    className={`text-xs text-slate-300 leading-relaxed whitespace-pre-line ${
+                    className={`text-xs text-[#D4D3CE] leading-relaxed whitespace-pre-line prose-measure ${
                       showFullHeaderQuery ? '' : 'line-clamp-2'
                     }`}
                   >
@@ -821,7 +820,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowFullHeaderQuery((v) => !v)}
-                      className="mt-1 text-[11px] font-medium text-[#C4A5E8] hover:text-white transition-colors"
+                      className="mt-1 text-[11px] font-medium text-[#E8A838] hover:text-[#F0B954] transition-colors"
                     >
                       {showFullHeaderQuery
                         ? isId
@@ -840,7 +839,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                   <button
                     type="button"
                     onClick={handleCancelRun}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#3A1626] hover:bg-[#4D1D33] border border-[#F87171]/60 text-xs font-semibold text-[#FCA5A5] whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#261214] hover:bg-[#35181B] border border-[#F87171]/50 text-xs font-semibold text-[#F87171] whitespace-nowrap shrink-0"
                   >
                     <Square className="w-3.5 h-3.5 fill-current" />
                     {isId ? 'Hentikan' : 'Stop'}
@@ -850,7 +849,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                     <button
                       type="button"
                       onClick={() => handleRerunProject(activeProject)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#221647] hover:bg-[#2F1F61] border border-[#3B2B6E] text-xs font-medium text-slate-200 whitespace-nowrap shrink-0"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] whitespace-nowrap shrink-0"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       {isId ? 'Teliti Ulang' : 'Re-run'}
@@ -861,7 +860,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                         onDeleteProject(activeProject.id);
                         setSpotlightSourceIds([]);
                       }}
-                      className="p-2 rounded-xl bg-[#221647] hover:bg-[#3A1626] border border-[#2E2252] text-slate-400 hover:text-[#F87171] transition-colors"
+                      className="p-2 rounded-lg bg-[#0E0F11] hover:bg-[#261214] border border-[#272A30] text-[#94969C] hover:text-[#F87171] transition-colors"
                       title={isId ? 'Hapus Proyek Riset' : 'Delete Project'}
                     >
                       <Trash2 className="w-4 h-4" />
@@ -872,13 +871,13 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
             </div>
 
             {activeProject.errorMessage && (
-              <div className="rounded-xl bg-[#2D1426] border border-[#F87171]/50 px-4 py-2.5 text-xs text-[#FCA5A5]">
+              <div className="rounded-lg bg-[#261214] border border-[#F87171]/45 px-4 py-2.5 text-xs text-[#F87171]">
                 {activeProject.errorMessage}
               </div>
             )}
 
             {/* Sub-Tabs */}
-            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#2E2252]">
+            <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-[#272A30]">
               {(
                 [
                   {
@@ -909,10 +908,10 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                     key={tab.id}
                     type="button"
                     onClick={() => setSubTab(tab.id)}
-                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                       active
-                        ? 'bg-[#C4A5E8] text-[#0D061F]'
-                        : 'bg-[#100824] border border-[#2E2252] text-slate-300 hover:text-white'
+                        ? 'bg-[#E8A838] text-[#111214]'
+                        : 'bg-[#0E0F11] border border-[#272A30] text-[#94969C] hover:text-[#F4F3EF]'
                     }`}
                   >
                     {tab.icon}
@@ -941,10 +940,10 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                   onInspectSource={(cid) => setSpotlightSourceIds([cid])}
                 />
               ) : (
-                <div className="rounded-2xl bg-[#150C2E] border border-[#2E2252] p-10 text-center text-sm text-slate-300">
+                <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-10 text-center text-sm text-[#D4D3CE]">
                   {activeProject.status === 'running' ? (
                     <div className="flex flex-col items-center gap-3">
-                      <Loader2 className="w-6 h-6 text-[#C4A5E8] animate-spin" />
+                      <Loader2 className="w-6 h-6 text-[#E8A838] animate-spin" />
                       <span>
                         {isId
                           ? 'Menunggu Agen Penulis & Arsitek Excalidraw menyusun peta temuan...'
@@ -965,7 +964,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
 
           {/* SUB-TAB 2: DIGITAL RESEARCH DOSSIER */}
           {subTab === 'dossier' && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               <div
                 className={`${
                   spotlightSources.length > 0 ? 'lg:col-span-8' : 'lg:col-span-12'
@@ -973,8 +972,8 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
               >
                 {/* Executive Summary */}
                 {activeProject.executiveSummary && (
-                  <div className="rounded-2xl bg-[#181032] border border-[#3B2B6E] p-5 sm:p-6 space-y-3">
-                    <span className="text-xs font-mono font-bold uppercase tracking-wider text-[#C4A5E8] block">
+                  <div className="rounded-xl bg-[#17191C] border border-[#E8A838]/40 p-5 sm:p-6 space-y-3">
+                    <span className="text-xs font-mono font-semibold text-[#E8A838] block">
                       {isId ? 'Ringkasan Eksekutif' : 'Executive Summary'}
                     </span>
                     <ResearchProseRenderer
@@ -990,17 +989,17 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                 {activeProject.reportSections.map((sec, idx) => (
                   <article
                     key={sec.id || idx}
-                    className="rounded-2xl bg-[#150C2E] border border-[#2E2252] p-5 sm:p-6 space-y-4"
+                    className="rounded-xl bg-[#17191C] border border-[#272A30] p-5 sm:p-6 space-y-4"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-[#2E2252]/60">
-                      <h3 className="text-lg font-display font-bold text-white">
+                    <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#272A30]">
+                      <h3 className="text-lg font-display font-bold text-[#F4F3EF]">
                         {idx + 1}. {sec.heading}
                       </h3>
                       {sec.citationIds.length > 0 && (
                         <button
                           type="button"
                           onClick={() => setSpotlightSourceIds(sec.citationIds)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#231747] hover:bg-[#312161] border border-[#4A3685] font-mono text-[11px] font-semibold text-[#D8B4FE] transition-colors whitespace-nowrap shrink-0"
+                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#343840] font-mono text-[11px] font-semibold text-[#E8A838] transition-colors whitespace-nowrap shrink-0"
                         >
                           <BookOpen className="w-3.5 h-3.5" />
                           <span>
@@ -1036,11 +1035,11 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                     )}
 
                     {sec.keyTakeaways.length > 0 && (
-                      <div className="rounded-xl bg-[#100824] border border-[#2E2252] p-4 space-y-2">
-                        <span className="text-xs font-semibold text-[#C4A5E8] block">
+                      <div className="pt-4 border-t border-[#272A30] space-y-2">
+                        <span className="text-xs font-semibold text-[#E8A838] block">
                           {isId ? 'Poin Kunci' : 'Key Takeaways'}
                         </span>
-                        <ul className="space-y-1.5 text-xs text-slate-300 list-disc pl-4">
+                        <ul className="space-y-1.5 text-xs text-[#D4D3CE] list-disc pl-4 prose-measure">
                           {sec.keyTakeaways.map((kt, kIdx) => (
                             <li key={kIdx} className="leading-relaxed">
                               <InlineTextWithGroupedCitations
@@ -1060,11 +1059,11 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
 
               {/* Sticky Multi-Source Citation Drawer (1 click shows ALL backing sources) */}
               {spotlightSources.length > 0 && (
-                <aside className="lg:col-span-4 lg:sticky lg:top-20 rounded-2xl bg-[#181032] border border-[#C4A5E8]/70 p-5 space-y-3 max-h-[82vh] flex flex-col">
-                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#2E2252]">
+                <aside className="lg:col-span-4 lg:sticky lg:top-20 rounded-xl bg-[#17191C] border border-[#E8A838]/60 p-5 space-y-3 max-h-[82vh] flex flex-col">
+                  <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[#272A30]">
                     <div className="flex items-center gap-2 min-w-0">
-                      <BookOpen className="w-4 h-4 text-[#C4A5E8] shrink-0" />
-                      <span className="text-xs font-display font-bold text-white truncate">
+                      <BookOpen className="w-4 h-4 text-[#E8A838] shrink-0" />
+                      <span className="text-xs font-display font-bold text-[#F4F3EF] truncate">
                         {spotlightSources.length}{' '}
                         {isId ? 'Sumber Latar Belakang' : 'Backing Sources'}
                       </span>
@@ -1072,28 +1071,28 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setSpotlightSourceIds([])}
-                      className="text-slate-400 hover:text-white shrink-0"
+                      className="text-[#94969C] hover:text-[#F4F3EF] shrink-0"
                     >
                       <X className="w-4 h-4" />
                     </button>
                   </div>
 
-                  <div className="overflow-y-auto space-y-3 pr-1">
+                  <div className="overflow-y-auto divide-y divide-[#272A30] pr-1">
                     {spotlightSources.map((src) => {
                       const isExpanded = !!expandedSourceIds[`drawer-${src.id}`];
                       return (
                         <div
                           key={src.id}
-                          className="rounded-xl bg-[#0E0721] border border-[#2E2252] p-3.5 space-y-2"
+                          className="py-3.5 first:pt-1 last:pb-1 space-y-2"
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="flex items-start gap-2 min-w-0">
                               <span className="mt-0.5">{sourceTypeIcon(src.sourceType)}</span>
                               <div className="min-w-0">
-                                <span className="font-mono text-[11px] font-bold text-[#C4A5E8]">
+                                <span className="font-mono text-[11px] font-bold text-[#E8A838]">
                                   [{src.id}] · {src.sourceType.toUpperCase()}
                                 </span>
-                                <h4 className="text-xs font-semibold text-white leading-snug">
+                                <h4 className="text-xs font-semibold text-[#F4F3EF] leading-snug">
                                   {src.title}
                                 </h4>
                               </div>
@@ -1103,7 +1102,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                                 href={src.url}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="p-1 rounded-md bg-[#1C123B] hover:bg-[#2C1E57] text-[#C4A5E8] shrink-0"
+                                className="p-1 rounded-md bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[#E8A838] shrink-0"
                                 title={src.url}
                               >
                                 <ExternalLink className="w-3.5 h-3.5" />
@@ -1111,12 +1110,12 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                             )}
                           </div>
 
-                          <p className="text-[11px] text-slate-400">
+                          <p className="text-[11px] text-[#94969C]">
                             {src.authorOrChannel || src.sourceType}
                             {src.publishedAt ? ` · ${src.publishedAt}` : ''}
                           </p>
 
-                          <p className="text-xs text-slate-300 leading-relaxed whitespace-pre-line">
+                          <p className="text-xs text-[#D4D3CE] leading-relaxed whitespace-pre-line">
                             {isExpanded ? src.fullText || src.excerpt : src.excerpt}
                           </p>
 
@@ -1129,7 +1128,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                                   [`drawer-${src.id}`]: !prev[`drawer-${src.id}`],
                                 }))
                               }
-                              className="text-[11px] font-semibold text-[#C4A5E8] hover:underline"
+                              className="text-[11px] font-semibold text-[#E8A838] hover:underline"
                             >
                               {isExpanded
                                 ? isId
@@ -1144,7 +1143,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                                 href={src.url}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="text-[11px] font-mono text-slate-400 hover:text-[#C4A5E8] truncate max-w-[180px]"
+                                className="text-[11px] font-mono text-[#94969C] hover:text-[#E8A838] truncate max-w-[180px]"
                               >
                                 {src.url}
                               </a>
@@ -1172,8 +1171,8 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                         onClick={() => setSourceFilter(f)}
                         className={`px-3 py-1.5 rounded-lg text-xs font-semibold uppercase transition-colors ${
                           sourceFilter === f
-                            ? 'bg-[#C4A5E8] text-[#0D061F]'
-                            : 'bg-[#150C2E] border border-[#2E2252] text-slate-300 hover:text-white'
+                            ? 'bg-[#E8A838] text-[#111214]'
+                            : 'bg-[#17191C] border border-[#272A30] text-[#94969C] hover:text-[#F4F3EF]'
                         }`}
                       >
                         {f}
@@ -1183,43 +1182,43 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                 </div>
 
                 <div className="relative w-full sm:w-64">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <Search className="w-3.5 h-3.5 text-[#94969C] absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
                     value={sourceSearch}
                     onChange={(e) => setSourceSearch(e.target.value)}
                     placeholder={isId ? 'Cari judul atau ID [C#]...' : 'Search title or [C#]...'}
-                    className="w-full rounded-lg bg-[#150C2E] border border-[#2E2252] focus:border-[#C4A5E8] pl-8 pr-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                    className="w-full rounded-lg bg-[#17191C] border border-[#272A30] focus:border-[#E8A838] pl-8 pr-3 py-1.5 text-xs text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
                   />
                 </div>
               </div>
 
               {filteredSources.length === 0 ? (
-                <div className="rounded-2xl bg-[#150C2E] border border-[#2E2252] p-8 text-center text-xs text-slate-400">
+                <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-8 text-center text-xs text-[#94969C]">
                   {isId ? 'Tidak ada sumber yang cocok.' : 'No matching sources found.'}
                 </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {filteredSources.map((src) => {
                     const isExpanded = !!expandedSourceIds[src.id];
                     return (
                       <div
                         key={src.id}
-                        className="rounded-xl bg-[#150C2E] border border-[#2E2252] p-4 space-y-2.5"
+                        className="rounded-xl bg-[#17191C] border border-[#272A30] p-4 space-y-2.5"
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="flex items-start gap-2 min-w-0">
                             <span className="mt-0.5">{sourceTypeIcon(src.sourceType)}</span>
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5">
-                                <span className="font-mono text-xs font-bold text-[#C4A5E8]">
+                                <span className="font-mono text-xs font-bold text-[#E8A838]">
                                   [{src.id}]
                                 </span>
-                                <span className="text-[11px] font-mono uppercase text-slate-400">
+                                <span className="text-[11px] font-mono uppercase text-[#94969C]">
                                   {src.sourceType}
                                 </span>
                               </div>
-                              <h4 className="text-sm font-display font-semibold text-white leading-snug">
+                              <h4 className="text-sm font-display font-semibold text-[#F4F3EF] leading-snug">
                                 {src.title}
                               </h4>
                             </div>
@@ -1229,7 +1228,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                               href={src.url}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="p-1.5 rounded-lg bg-[#221647] hover:bg-[#312161] text-[#C4A5E8] shrink-0"
+                              className="p-1.5 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[#E8A838] shrink-0"
                               title={src.url}
                             >
                               <ExternalLink className="w-3.5 h-3.5" />
@@ -1237,12 +1236,12 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                           )}
                         </div>
 
-                        <p className="text-[11px] text-slate-400">
+                        <p className="text-[11px] text-[#94969C]">
                           {src.authorOrChannel || '-'}
                           {src.publishedAt ? ` · ${src.publishedAt}` : ''}
                         </p>
 
-                        <p className="text-xs text-slate-300 leading-relaxed whitespace-pre-line">
+                        <p className="text-xs text-[#D4D3CE] leading-relaxed whitespace-pre-line prose-measure">
                           {isExpanded ? src.fullText || src.excerpt : src.excerpt}
                         </p>
 
@@ -1255,7 +1254,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                                 [src.id]: !prev[src.id],
                               }))
                             }
-                            className="text-[11px] font-semibold text-[#C4A5E8] hover:underline"
+                            className="text-[11px] font-semibold text-[#E8A838] hover:underline"
                           >
                             {isExpanded
                               ? isId
@@ -1270,7 +1269,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                               href={src.url}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="text-[11px] font-mono text-slate-400 hover:text-[#C4A5E8] truncate max-w-[220px]"
+                              className="text-[11px] font-mono text-[#94969C] hover:text-[#E8A838] truncate max-w-[220px]"
                             >
                               {src.url}
                             </a>
@@ -1286,31 +1285,31 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
 
           {/* SUB-TAB 4: AGENT ORCHESTRATION TRACE & CUSTOM PROMPTS */}
           {subTab === 'trace' && (
-            <div className="space-y-3">
+            <div className="rounded-xl bg-[#17191C] border border-[#272A30] divide-y divide-[#272A30]">
               {activeProject.agentTrace.map((step, idx) => {
                 const promptExpanded = !!expandedPromptIds[step.id];
                 return (
                   <div
                     key={step.id}
-                    className={`rounded-2xl p-4 space-y-2.5 border ${
+                    className={`p-4 sm:p-5 space-y-2.5 ${
                       step.roleId === 'deputy' || step.status === 'warning'
-                        ? 'bg-[#1D1234] border-amber-400/45'
+                        ? 'bg-[#241D0F]/35'
                         : step.status === 'recovered'
-                        ? 'bg-[#131936] border-sky-400/45'
-                        : 'bg-[#150C2E] border-[#2E2252]'
+                        ? 'bg-[#101D2C]/35'
+                        : ''
                     }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="w-6 h-6 rounded-full bg-[#24164A] text-[#C4A5E8] font-mono text-xs font-bold flex items-center justify-center shrink-0 tabular-nums">
+                        <span className="w-6 h-6 rounded-md bg-[#0E0F11] border border-[#272A30] text-[#E8A838] font-mono text-xs font-bold flex items-center justify-center shrink-0 tabular-nums">
                           {idx + 1}
                         </span>
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-display font-bold text-white">
+                            <span className="text-sm font-display font-bold text-[#F4F3EF]">
                               {step.roleTitle}
                             </span>
-                            <span className="font-mono text-[11px] text-[#C4A5E8]">
+                            <span className="font-mono text-[11px] text-[#94969C]">
                               Slot {step.slotIndex} · {step.modelId}
                             </span>
                           </div>
@@ -1319,29 +1318,29 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
 
                       <div className="flex items-center gap-2 shrink-0 text-xs">
                         {step.status === 'running' ? (
-                          <span className="inline-flex items-center gap-1 text-[#C4A5E8] font-medium">
+                          <span className="inline-flex items-center gap-1 text-[#E8A838] font-medium">
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
                             {isId ? 'Bekerja...' : 'Running...'}
                           </span>
                         ) : step.status === 'warning' ? (
-                          <span className="inline-flex items-center gap-1 text-amber-300 font-medium">
+                          <span className="inline-flex items-center gap-1 text-[#FBBF24] font-medium">
                             <AlertCircle className="w-3.5 h-3.5" />
                             {isId ? 'Peringatan Wakil' : 'Deputy Warning'}
                           </span>
                         ) : step.status === 'recovered' ? (
-                          <span className="inline-flex items-center gap-1 text-sky-300 font-medium">
+                          <span className="inline-flex items-center gap-1 text-[#60A5FA] font-medium">
                             <RefreshCw className="w-3.5 h-3.5" />
                             {isId ? 'Dipulihkan Wakil' : 'Recovered'}
                           </span>
                         ) : step.status === 'revised' ? (
-                          <span className="inline-flex items-center gap-1 text-amber-300 font-medium">
+                          <span className="inline-flex items-center gap-1 text-[#FBBF24] font-medium">
                             <RefreshCw className="w-3.5 h-3.5" />
                             {isId ? 'Revisi Mid-Flight' : 'Mid-Flight Revised'}
                           </span>
                         ) : step.status === 'error' ? (
                           <span className="text-[#F87171] font-medium">Error</span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 text-[#4ADE80] font-medium">
+                          <span className="inline-flex items-center gap-1 text-[#34D399] font-medium">
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             {isId ? 'Selesai' : 'Completed'}
                           </span>
@@ -1349,18 +1348,18 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                       </div>
                     </div>
 
-                    <p className="text-xs text-slate-200 leading-relaxed pl-8">
+                    <p className="text-xs text-[#D4D3CE] leading-relaxed pl-8 prose-measure">
                       {step.outputSummary}
                     </p>
 
                     {Array.isArray(step.warnings) && step.warnings.length > 0 && (
-                      <div className="ml-8 rounded-xl bg-[#27181E] border border-amber-400/35 px-3.5 py-2.5 space-y-1">
-                        <span className="text-[11px] font-semibold text-amber-300 block">
+                      <div className="ml-8 rounded-lg bg-[#241D0F] border border-[#FBBF24]/35 px-3.5 py-2.5 space-y-1">
+                        <span className="text-[11px] font-semibold text-[#FBBF24] block">
                           {isId
                             ? 'Peringatan Wakil kepada Orchestrator:'
                             : 'Deputy Warnings to Orchestrator:'}
                         </span>
-                        <ul className="list-disc pl-4 space-y-1 text-xs text-amber-100/90">
+                        <ul className="list-disc pl-4 space-y-1 text-xs text-[#D4D3CE]">
                           {step.warnings.map((w, wIdx) => (
                             <li key={wIdx}>{w}</li>
                           ))}
@@ -1377,7 +1376,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                             [step.id]: !prev[step.id],
                           }))
                         }
-                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#C4A5E8] hover:underline"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#E8A838] hover:underline"
                       >
                         {promptExpanded ? (
                           <ChevronUp className="w-3.5 h-3.5" />
@@ -1394,7 +1393,7 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                       </button>
 
                       {promptExpanded && (
-                        <pre className="mt-2 rounded-xl bg-[#0C051C] border border-[#2E2252] p-3 text-[11px] font-mono text-slate-300 whitespace-pre-wrap leading-relaxed max-h-60 overflow-y-auto">
+                        <pre className="mt-2 rounded-lg bg-[#0E0F11] border border-[#272A30] p-3 text-[11px] font-mono text-[#D4D3CE] whitespace-pre-wrap leading-relaxed max-h-60 overflow-y-auto">
                           {step.authoredPrompt}
                         </pre>
                       )}

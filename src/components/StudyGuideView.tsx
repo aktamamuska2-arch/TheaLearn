@@ -8,17 +8,18 @@ import {
   UiLanguage,
 } from '../types';
 import { GlossaryText } from './GlossaryText';
+import { RichStudyText } from './RichStudyText';
 import { MindMapView } from './MindMapView';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
 import { generateGraphFromPrompt } from '../services/coarenaService';
 import {
   BookOpen,
+  BookOpenCheck,
   Check,
   Copy,
   LineChart,
   Loader2,
   Network,
-  Sparkles,
 } from 'lucide-react';
 
 interface StudyGuideViewProps {
@@ -53,13 +54,13 @@ const PRESET_GRAPHS: Array<{ labelId: string; labelEn: string; spec: ScientificG
       yMin: -8,
       yMax: 8,
       functions: [
-        { expr: '2*x - 1', label: 'y = 2x - 1', color: '#C4A5E8' },
-        { expr: '-0.5*x + 4', label: 'y = -0.5x + 4', color: '#38BDF8', dashed: true },
+        { expr: '2*x - 1', label: 'y = 2x - 1', color: '#E8A838' },
+        { expr: '-0.5*x + 4', label: 'y = -0.5x + 4', color: '#60A5FA', dashed: true },
       ],
       series: [
         {
           label: 'Titik Koordinat',
-          color: '#4ADE80',
+          color: '#34D399',
           points: [
             { x: 4, y: 6, label: 'A(4, 6)' },
             { x: -5, y: 4, label: 'B(-5, 4)' },
@@ -85,8 +86,8 @@ const PRESET_GRAPHS: Array<{ labelId: string; labelEn: string; spec: ScientificG
       yMin: -5,
       yMax: 8,
       functions: [
-        { expr: 'x^2 - 4*x + 3', label: 'f(x) = x² - 4x + 3', color: '#C4A5E8' },
-        { expr: '2*x - 4', label: "f'(x) = 2x - 4", color: '#4ADE80', dashed: true },
+        { expr: 'x^2 - 4*x + 3', label: 'f(x) = x² - 4x + 3', color: '#E8A838' },
+        { expr: '2*x - 4', label: "f'(x) = 2x - 4", color: '#34D399', dashed: true },
       ],
       markers: [
         { x: 2, y: -1, label: 'Minimum (2, -1)' },
@@ -109,7 +110,7 @@ const PRESET_GRAPHS: Array<{ labelId: string; labelEn: string; spec: ScientificG
       yMin: 0,
       yMax: 13,
       functions: [
-        { expr: 'x - (9.8 / 400) * x^2', label: 'Lintasan y(x)', color: '#38BDF8' },
+        { expr: 'x - (9.8 / 400) * x^2', label: 'Lintasan y(x)', color: '#60A5FA' },
       ],
       markers: [
         { x: 20.4, y: 10.2, label: 'Puncak (20.4m, 10.2m)' },
@@ -133,7 +134,7 @@ const PRESET_GRAPHS: Array<{ labelId: string; labelEn: string; spec: ScientificG
       series: [
         {
           label: 'Kurva pH',
-          color: '#FBBF24',
+          color: '#E8A838',
           points: [
             { x: 0, y: 2.87 },
             { x: 5, y: 4.14 },
@@ -230,12 +231,14 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
   };
 
   return (
-    <div className="max-w-5xl mx-auto px-6 py-8 space-y-6">
+    <div className="max-w-5xl mx-auto px-6 py-10 space-y-8">
       {/* Header + Sub-tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#2E2252] pb-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#272A30] pb-5">
         <div>
-          <h1 className="text-2xl font-display font-bold text-white">{studySet.title}</h1>
-          <p className="text-xs text-slate-400 mt-1">
+          <h1 className="text-2xl font-display font-bold tracking-tight text-[#F4F3EF]">
+            {studySet.title}
+          </h1>
+          <p className="text-xs text-[#94969C] mt-1">
             {isId
               ? 'Panduan Belajar, Peta Konsep Interaktif & Lab Grafik Sains AI'
               : 'Study Guide, Interactive Mind Map & AI Scientific Graph Lab'}
@@ -243,35 +246,41 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
         </div>
 
         {/* Segmented Control */}
-        <div className="flex items-center p-1 rounded-xl bg-[#140B2D] border border-[#2E2252]">
+        <div className="flex items-center p-1 rounded-lg bg-[#0E0F11] border border-[#272A30]">
           <button
             type="button"
             onClick={() => setSubTab('guide')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-              subTab === 'guide' ? 'bg-[#2C1E57] text-white' : 'text-slate-400 hover:text-white'
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+              subTab === 'guide'
+                ? 'bg-[#17191C] text-[#F4F3EF] border border-[#343840]'
+                : 'text-[#94969C] hover:text-[#F4F3EF]'
             }`}
           >
-            <BookOpen className="w-3.5 h-3.5" />
+            <BookOpen className="w-3.5 h-3.5 text-[#E8A838]" />
             {isId ? 'Ringkasan' : 'Guide'}
           </button>
           <button
             type="button"
             onClick={() => setSubTab('mindmap')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-              subTab === 'mindmap' ? 'bg-[#2C1E57] text-white' : 'text-slate-400 hover:text-white'
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+              subTab === 'mindmap'
+                ? 'bg-[#17191C] text-[#F4F3EF] border border-[#343840]'
+                : 'text-[#94969C] hover:text-[#F4F3EF]'
             }`}
           >
-            <Network className="w-3.5 h-3.5" />
+            <Network className="w-3.5 h-3.5 text-[#E8A838]" />
             {isId ? 'Peta Konsep' : 'Mind Map'}
           </button>
           <button
             type="button"
             onClick={() => setSubTab('graph_lab')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-              subTab === 'graph_lab' ? 'bg-[#2C1E57] text-white' : 'text-slate-400 hover:text-white'
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+              subTab === 'graph_lab'
+                ? 'bg-[#17191C] text-[#F4F3EF] border border-[#343840]'
+                : 'text-[#94969C] hover:text-[#F4F3EF]'
             }`}
           >
-            <LineChart className="w-3.5 h-3.5" />
+            <LineChart className="w-3.5 h-3.5 text-[#E8A838]" />
             {isId ? 'Lab Grafik AI' : 'AI Graph Lab'}
           </button>
         </div>
@@ -285,9 +294,9 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
               <button
                 type="button"
                 onClick={handleCopyMarkdown}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#1B1238] hover:bg-[#271B4D] border border-[#2E2252] text-xs font-medium text-slate-100 transition-colors"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
               >
-                {copied ? <Check className="w-3.5 h-3.5 text-[#4ADE80]" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? <Check className="w-3.5 h-3.5 text-[#34D399]" /> : <Copy className="w-3.5 h-3.5" />}
                 {copied ? (isId ? 'Tersalin' : 'Copied') : 'Copy Markdown'}
               </button>
             )}
@@ -295,12 +304,12 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
               type="button"
               disabled={isGenerating}
               onClick={onGenerateStudyGuide}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#C4A5E8] hover:bg-[#d2b8f0] text-[#0D061F] text-xs font-semibold transition-colors disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               {isGenerating ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <Sparkles className="w-3.5 h-3.5" />
+                <BookOpenCheck className="w-3.5 h-3.5" />
               )}
               {guide
                 ? isId
@@ -313,14 +322,14 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
           </div>
 
           {!guide ? (
-            <div className="rounded-2xl bg-[#181032] border border-[#2E2252] p-10 text-center space-y-4">
-              <div className="w-12 h-12 rounded-2xl bg-[#24164A] border border-[#3B2B6E] flex items-center justify-center text-[#C4A5E8] mx-auto">
-                <BookOpen className="w-6 h-6" />
+            <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-10 text-center space-y-4">
+              <div className="w-11 h-11 rounded-lg bg-[#0E0F11] border border-[#272A30] flex items-center justify-center text-[#E8A838] mx-auto">
+                <BookOpen className="w-5 h-5" />
               </div>
-              <h3 className="text-lg font-display font-semibold text-white">
+              <h3 className="text-lg font-display font-semibold text-[#F4F3EF]">
                 {isId ? 'Study Guide Belum Dibuat' : 'No Study Guide Yet'}
               </h3>
-              <p className="text-sm text-slate-300 max-w-lg mx-auto">
+              <p className="text-sm text-[#94969C] prose-measure mx-auto leading-relaxed">
                 {isId
                   ? 'Ringkas seluruh materi atau topik Anda menjadi catatan terstruktur, poin kunci, dan glosarium istilah secara otomatis menggunakan Coarena AI.'
                   : 'Summarize your materials or topic prompt into structured sections, bullet points, and interactive glossary definitions using Coarena AI.'}
@@ -328,48 +337,61 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
             </div>
           ) : (
             <div className="space-y-6">
-              <div className="rounded-2xl bg-[#181032] border border-[#2E2252] p-6 space-y-3">
+              {/* Executive Overview */}
+              <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-6 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-sm font-display font-semibold text-[#C4A5E8]">
+                  <h2 className="text-sm font-display font-semibold text-[#E8A838]">
                     {isId ? 'Ringkasan Eksekutif' : 'Executive Overview'}
                   </h2>
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums text-[#94969C]">
                     {guide.isLocalFallback && (
-                      <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-400/40">
-                        {isId ? 'Mode Cadangan Lokal' : 'Local Fallback'}
+                      <span className="text-[#FBBF24]">
+                        {isId ? 'Cadangan Lokal' : 'Local Fallback'}
                       </span>
                     )}
                     {guide.architectSlot && (
-                      <span className="px-2 py-0.5 rounded bg-[#231747] text-[#D8C5F3] border border-[#3B2B6E]">
-                        {isId
-                          ? `Agen Arsitek: Slot ${guide.architectSlot}`
-                          : `Architect: Slot ${guide.architectSlot}`}
-                      </span>
+                      <>
+                        {guide.isLocalFallback && <span aria-hidden="true">·</span>}
+                        <span>
+                          {isId
+                            ? `Arsitek: Slot ${guide.architectSlot}`
+                            : `Architect: Slot ${guide.architectSlot}`}
+                        </span>
+                      </>
                     )}
                     {guide.checklist && guide.checklist.length > 0 && (
-                      <span className="px-2 py-0.5 rounded bg-[#152B2B] text-[#4ADE80] border border-[#4ADE80]/35">
-                        {guide.checklist.length}{' '}
-                        {isId ? 'Topik Checklist Acuan Smart Study' : 'Checklist Topics'}
-                      </span>
+                      <>
+                        {(guide.isLocalFallback || guide.architectSlot) && (
+                          <span aria-hidden="true">·</span>
+                        )}
+                        <span className="text-[#34D399]">
+                          {guide.checklist.length}{' '}
+                          {isId ? 'Topik Checklist' : 'Checklist Topics'}
+                        </span>
+                      </>
                     )}
                   </div>
                 </div>
-                <p className="text-[15px] text-slate-100 leading-relaxed">{guide.overview}</p>
+                <RichStudyText
+                  text={guide.overview}
+                  className="text-[15px] text-[#D4D3CE] prose-measure"
+                />
               </div>
 
-              <div className="space-y-4">
+              {/* Hairline-divided Guide Sections */}
+              <div className="rounded-xl bg-[#17191C] border border-[#272A30] divide-y divide-[#272A30]">
                 {guide.sections.map((section, sIdx) => (
-                  <section
-                    key={sIdx}
-                    className="rounded-2xl bg-[#150D2D] border border-[#2E2252] p-6 space-y-3"
-                  >
-                    <h3 className="text-lg font-display font-semibold text-white">
-                      {String(sIdx + 1).padStart(2, '0')}. {section.title}
+                  <section key={sIdx} className="p-6 space-y-3.5">
+                    <h3 className="text-lg font-display font-semibold text-[#F4F3EF]">
+                      <span className="font-mono text-[#E8A838] mr-2">
+                        {String(sIdx + 1).padStart(2, '0')}.
+                      </span>
+                      <RichStudyText text={section.title} inlineOnly />
                     </h3>
-                    <p className="text-sm text-slate-300 leading-relaxed">
+                    <div className="text-sm text-[#D4D3CE] prose-measure">
                       <GlossaryText text={section.summary} terms={section.glossary} />
-                    </p>
-                    <ul className="space-y-2 pt-1 list-disc pl-5 text-sm text-slate-200 leading-relaxed">
+                    </div>
+                    <ul className="space-y-2.5 pt-1 list-disc pl-5 text-sm text-[#D4D3CE] leading-relaxed prose-measure">
                       {section.keyPoints.map((pt, pIdx) => (
                         <li key={pIdx}>
                           <GlossaryText text={pt} terms={section.glossary} />
@@ -402,15 +424,15 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
 
       {/* TAB 3: LAB GRAFIK SAINS AI */}
       {subTab === 'graph_lab' && (
-        <div className="space-y-5">
-          <div className="rounded-2xl bg-[#181032] border border-[#2E2252] p-5 space-y-4">
-            <div>
-              <h2 className="text-base font-display font-semibold text-white">
+        <div className="space-y-6">
+          <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-6 space-y-4">
+            <div className="prose-measure">
+              <h2 className="text-base font-display font-semibold text-[#F4F3EF]">
                 {isId
                   ? 'Generator Grafik Matematika, Fisika, Kimia & Biologi'
                   : 'AI Scientific Graph & Function Plotter'}
               </h2>
-              <p className="text-xs text-slate-400 mt-1">
+              <p className="text-xs text-[#94969C] mt-1 leading-relaxed">
                 {isId
                   ? 'Ketik persamaan atau fenomena sains yang ingin divisualisasikan — AI menyusun kode grafik interaktif yang dapat Anda inspeksi, edit langsung, dan unduh sebagai SVG.'
                   : 'Describe any math function or scientific curve — AI writes live editable plotting code rendered cleanly as interactive SVG.'}
@@ -427,29 +449,29 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                     ? 'Contoh: Diagram Kartesius garis y = 2x - 3 dan titik A(-4,5), atau gelombang teredam y = exp(-0.2*x)*sin(3*x)...'
                     : 'e.g., Cartesian plane for y = 2x - 3 with point A(-4,5), or damped wave y = exp(-0.2*x)*sin(3*x)...'
                 }
-                className="flex-1 rounded-xl bg-[#0D061F] border border-[#2E2252] focus:border-[#C4A5E8] px-4 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none"
+                className="flex-1 rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-4 py-2.5 text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={isGraphLoading || !graphPrompt.trim()}
-                className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl bg-[#C4A5E8] hover:bg-[#d2b8f0] text-[#0D061F] text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 {isGraphLoading ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
-                  <Sparkles className="w-4 h-4" />
+                  <LineChart className="w-4 h-4" />
                 )}
                 {isId ? 'Buat Grafik AI' : 'Plot with AI'}
               </button>
             </form>
 
             {graphError && (
-              <p className="text-xs text-[#FCA5A5]">{graphError}</p>
+              <p className="text-xs text-[#F87171]">{graphError}</p>
             )}
 
             {/* Quick Presets */}
             <div className="flex flex-wrap items-center gap-2 pt-1">
-              <span className="text-[11px] text-slate-400">
+              <span className="text-[11px] text-[#94969C]">
                 {isId ? 'Contoh cepat:' : 'Quick presets:'}
               </span>
               {PRESET_GRAPHS.map((preset, idx) => (
@@ -457,7 +479,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                   key={idx}
                   type="button"
                   onClick={() => setLabGraph(preset.spec)}
-                  className="px-3 py-1 rounded-lg bg-[#231847] hover:bg-[#2F215E] border border-[#38296B] text-[11px] text-slate-200 transition-colors"
+                  className="px-3 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[11px] text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors"
                 >
                   {isId ? preset.labelId : preset.labelEn}
                 </button>

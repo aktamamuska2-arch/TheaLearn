@@ -6,50 +6,55 @@
   --font-sans: "DM Sans", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", monospace;
 
-  --color-canvas: #0D061F;
-  --color-sidebar: #080315;
-  --color-surface: #1B1238;
-  --color-surface-hover: #24194A;
-  --color-border-subtle: #2E2252;
-  --color-lavender: #C4A5E8;
-  --color-lavender-deep: #A78BFA;
-  --color-emerald-glow: #4ADE80;
+  --color-canvas: #111214;
+  --color-sidebar: #0B0C0E;
+  --color-surface: #17191C;
+  --color-surface-hover: #1E2025;
+  --color-border-subtle: #272A30;
+  --color-accent: #E8A838;
+  --color-accent-hover: #F0B954;
+  --color-emerald-glow: #34D399;
   --color-coral-warn: #F87171;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
-    background-color: #0D061F;
-    color: #F8FAFC;
+    background-color: #111214;
+    color: #F4F3EF;
   }
 
   h1, h2, h3, h4, .font-display {
     font-family: var(--font-display);
+    text-wrap: balance;
   }
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+
+  .prose-measure {
+    max-width: 68ch;
+  }
 }
 
-/* Custom subtle dark scrollbar */
+/* Custom neutral dark scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #080315;
+  background: #0B0C0E;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #2E2252;
+  background: #272A30;
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #463578;
+  background: #3E424B;
 }
 
 /* 3D Flashcard flip helpers */
@@ -70,18 +75,9 @@
   transform: rotateY(180deg);
 }
 
-/* Green glow effect matching reference correct answer card */
+/* Crisp emerald elevation for verified correct options */
 .correct-card-glow {
-  box-shadow: 0 0 24px rgba(74, 222, 128, 0.36), inset 0 0 14px rgba(74, 222, 128, 0.14);
-}
-
-/* Subtle celestial aurora & fine constellation texture */
-.celestial-aura {
-  background-image:
-    radial-gradient(ellipse 65% 45% at 55% 0%, rgba(167, 139, 250, 0.13), transparent 70%),
-    radial-gradient(ellipse 45% 40% at 85% 85%, rgba(196, 165, 232, 0.08), transparent 70%),
-    radial-gradient(rgba(196, 165, 232, 0.08) 1px, transparent 1px);
-  background-size: 100% 100%, 100% 100%, 34px 34px;
+  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.35), 0 8px 24px -8px rgba(52, 211, 153, 0.2);
 }
 
 @keyframes barShimmer {
@@ -99,19 +95,56 @@
 
 @keyframes starBloom {
   0% {
-    transform: scale(0.75);
-    filter: drop-shadow(0 0 0px rgba(196, 165, 232, 0));
+    transform: scale(0.8);
   }
   50% {
-    transform: scale(1.25);
-    filter: drop-shadow(0 0 12px rgba(250, 204, 21, 0.85));
+    transform: scale(1.22);
   }
   100% {
     transform: scale(1);
-    filter: drop-shadow(0 0 6px rgba(196, 165, 232, 0.5));
   }
 }
 
 .star-unlocked-bloom {
-  animation: starBloom 0.55s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: starBloom 0.45s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-shimmer,
+  .star-unlocked-bloom {
+    animation: none;
+  }
+}
+
+/* Yellow Stabilo Highlighter ("Stabilo Kuning") */
+.stabilo-yellow {
+  background-color: rgba(250, 204, 21, 0.22);
+  color: #FEF08A;
+  border-bottom: 1.5px solid rgba(250, 204, 21, 0.72);
+  padding: 0.04em 0.3em;
+  border-radius: 3px;
+  font-weight: 500;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+/* Desmos-grade KaTeX styling tuned for Obsidian Editorial dark canvas */
+.katex {
+  font-size: 1.05em;
+  color: #F4F3EF;
+}
+
+.katex-display {
+  margin: 0 !important;
+  text-align: left !important;
+}
+
+.katex-display > .katex {
+  font-size: 1.15em;
+  text-align: left !important;
+  white-space: normal;
+}
+
+.katex .frac-line {
+  border-bottom-width: 0.06em;
 }

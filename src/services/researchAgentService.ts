@@ -1963,11 +1963,12 @@ Balas HANYA JSON valid.`;
   const writeStepId = `step-write-${Date.now()}`;
   const writerSystemPrompt = `${subPrompts.writerPrompt}
 TUGAS FOKUS TAHAP INI: Tulis HANYA Ringkasan Eksekutif dan Bagian Dossier Riset (jangan membuat diagramNodes di tahap ini—diagram ditangani tahap berikutnya agar penulisan mendalam).
-ATURAN WAJIB KETERBACAAN & SITASI:
+ATURAN WAJIB KETERBACAAN, RUMUS, STABILO & SITASI:
 1. Setiap bagian laporan WAJIB merujuk ID sumber nyata dari: ${[...validCitationIds].join(', ') || 'sumber tersedia'}.
 2. PENULISAN SITASI RAPI: Gabungkan rujukan di akhir kalimat/poin dalam SATU tanda kurung siku berkelompok seperti [C1, C2, C5]. JANGAN menulis [C1] [C2] [C3] terpisah-pisah.
 3. Jangan mengulang-ulang isi matriks dalam bentuk tabel Markdown mentah jika matriks sudah disediakan; cukup analisis maknanya secara jernih memakai subheading ### dan poin-poin rapi.
-4. ${langRule}
+4. FORMAT RUMUS & STABILO KUNING: Tulis rumus/persamaan matematis dalam LaTeX (\\\\frac, \\\\sqrt, \\\\lim) dan WAJIB letakkan rumus yang diperkenalkan di baris tersendiri dengan $$...$$ (jangan diselipkan di tengah kalimat), sementara simbol singkat ($x$, $f(x)$) boleh inline. Tandai 1–3 poin paling krusial per bagian dengan stabilo kuning ==frasa penting==.
+5. ${langRule}
 Balas HANYA dalam JSON valid tanpa markdown fence.`;
 
   const writerUserPrompt = `Judul: ${projectTitle}

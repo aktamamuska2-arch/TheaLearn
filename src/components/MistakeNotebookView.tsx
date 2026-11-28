@@ -1,12 +1,12 @@
 import React, { useState } from 'react';
 import { MistakeRecord, StudySet, UiLanguage } from '../types';
+import { RichStudyText } from './RichStudyText';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
 import {
   AlertCircle,
   BrainCircuit,
   CheckCircle2,
   Loader2,
-  Sparkles,
   Target,
   Trash2,
 } from 'lucide-react';
@@ -52,14 +52,14 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
   const analysis = studySet.weakSpotAnalysis;
 
   return (
-    <div className="max-w-4xl mx-auto px-6 py-8 space-y-6">
+    <div className="max-w-4xl mx-auto px-6 py-10 space-y-8">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#2E2252] pb-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#272A30] pb-5">
         <div>
-          <h1 className="text-2xl font-display font-bold text-white">
+          <h1 className="text-2xl font-display font-bold tracking-tight text-[#F4F3EF]">
             {isId ? 'Bank Soal Salah & Analisis Kelemahan' : 'Mistake Notebook & Weak-Spot Drill'}
           </h1>
-          <p className="text-xs text-slate-400 font-mono tabular-nums mt-1">
+          <p className="text-xs text-[#94969C] font-mono tabular-nums mt-1">
             {mistakes.length} {isId ? 'total salah' : 'total logged'} · {unresolvedCount}{' '}
             {isId ? 'belum tuntas' : 'unresolved'} · {resolvedCount}{' '}
             {isId ? 'sudah dikuasai' : 'mastered'}
@@ -71,12 +71,12 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
             type="button"
             disabled={isAnalyzing || mistakes.length === 0}
             onClick={onAnalyzePatterns}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#1B1238] hover:bg-[#271B4D] border border-[#38296B] text-xs font-medium text-slate-100 transition-colors disabled:opacity-45"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors disabled:opacity-45 whitespace-nowrap shrink-0"
           >
             {isAnalyzing ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : (
-              <BrainCircuit className="w-3.5 h-3.5 text-[#C4A5E8]" />
+              <BrainCircuit className="w-3.5 h-3.5 text-[#E8A838]" />
             )}
             {isId ? 'Analisis Pola Kesalahan AI' : 'Analyze Error Patterns'}
           </button>
@@ -85,7 +85,7 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
             type="button"
             disabled={isGeneratingDrill || unresolvedCount === 0}
             onClick={onLaunchWeakSpotDrill}
-            className="inline-flex items-center gap-1.5 px-5 py-2 rounded-full bg-[#C4A5E8] hover:bg-[#d2b8f0] text-[#0D061F] text-xs font-semibold transition-colors disabled:opacity-45"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-45 whitespace-nowrap shrink-0"
           >
             {isGeneratingDrill ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -97,35 +97,41 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
         </div>
       </div>
 
-      {/* AI Misconception Pattern Analysis */}
+      {/* AI Misconception Pattern Analysis (flat hairline-divided panel) */}
       {analysis && (
-        <div className="rounded-2xl bg-[#181032] border border-[#3B2B6E] p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-display font-semibold text-[#C4A5E8] flex items-center gap-2">
-              <Sparkles className="w-4 h-4" />
+        <div className="rounded-xl bg-[#17191C] border border-[#272A30] overflow-hidden">
+          <div className="px-6 py-4 border-b border-[#272A30] flex items-center justify-between gap-2">
+            <h2 className="text-sm font-display font-semibold text-[#E8A838] flex items-center gap-2">
+              <BrainCircuit className="w-4 h-4" />
               {isId ? 'Ringkasan Pola Kesalahan Konsep' : 'Misconception Pattern Summary'}
             </h2>
             {analysis.modelId && (
-              <span className="text-[11px] font-mono text-slate-400">{analysis.modelId}</span>
+              <span className="text-[11px] font-mono text-[#94969C]">{analysis.modelId}</span>
             )}
           </div>
-          <p className="text-sm text-slate-200 leading-relaxed">{analysis.summary}</p>
+          <div className="px-6 py-4">
+            <RichStudyText
+              text={analysis.summary}
+              className="text-sm text-[#D4D3CE] prose-measure"
+            />
+          </div>
 
           {analysis.patterns.length > 0 && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+            <div className="border-t border-[#272A30] divide-y divide-[#272A30] bg-[#0E0F11]">
               {analysis.patterns.map((pat, idx) => (
-                <div
-                  key={idx}
-                  className="rounded-xl bg-[#120A28] border border-[#2E2252] p-3.5 space-y-1.5"
-                >
+                <div key={idx} className="px-6 py-4 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-white">{pat.concept}</span>
-                    <span className="text-[11px] font-mono tabular-nums text-amber-300">
+                    <span className="text-xs font-semibold text-[#F4F3EF]">{pat.concept}</span>
+                    <span className="text-[11px] font-mono tabular-nums text-[#FBBF24]">
                       {pat.frequency}x
                     </span>
                   </div>
-                  <p className="text-xs text-slate-300">{pat.misconception}</p>
-                  <p className="text-[11px] text-[#C4A5E8]">{pat.recommendation}</p>
+                  <div className="text-xs text-[#94969C] prose-measure">
+                    <RichStudyText text={pat.misconception} />
+                  </div>
+                  <div className="text-xs text-[#E8A838] prose-measure">
+                    <RichStudyText text={pat.recommendation} />
+                  </div>
                 </div>
               ))}
             </div>
@@ -134,7 +140,7 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
       )}
 
       {/* Filter Bar */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-[#140B2D] border border-[#2E2252] w-fit">
+      <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#0E0F11] border border-[#272A30] w-fit">
         {(
           [
             ['unresolved', isId ? `Belum Tuntas (${unresolvedCount})` : `Unresolved (${unresolvedCount})`],
@@ -148,10 +154,10 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
             key={key}
             type="button"
             onClick={() => setFilter(key)}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+            className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
               filter === key
-                ? 'bg-[#2C1E57] text-white'
-                : 'text-slate-400 hover:text-white'
+                ? 'bg-[#17191C] text-[#F4F3EF] border border-[#343840]'
+                : 'text-[#94969C] hover:text-[#F4F3EF]'
             }`}
           >
             {label}
@@ -161,8 +167,8 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
 
       {/* Mistakes List */}
       {filtered.length === 0 ? (
-        <div className="rounded-2xl bg-[#181032] border border-[#2E2252] p-10 text-center space-y-2">
-          <p className="text-sm text-slate-200">
+        <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-10 text-center space-y-2">
+          <p className="text-sm text-[#94969C] prose-measure mx-auto">
             {mistakes.length === 0
               ? isId
                 ? 'Belum ada kesalahan tercatat. Setiap jawaban salah di Smart Study atau Test akan otomatis masuk ke sini.'
@@ -177,15 +183,15 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
           {filtered.map((item) => (
             <div
               key={item.id}
-              className={`rounded-2xl border p-5 space-y-3 transition-colors ${
+              className={`rounded-xl border p-5 space-y-3 transition-colors ${
                 item.resolved
-                  ? 'bg-[#122023] border-[#4ADE80]/35'
-                  : 'bg-[#190E2E] border-[#38296B]'
+                  ? 'bg-[#0F211B]/50 border-[#34D399]/35'
+                  : 'bg-[#17191C] border-[#272A30]'
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2 font-mono tabular-nums text-slate-400">
-                  <span className="text-[#C4A5E8]">
+                <div className="flex items-center gap-2 font-mono tabular-nums text-[#94969C]">
+                  <span className="text-[#E8A838]">
                     {item.source === 'test' ? 'Test Mode' : 'Smart Study'}
                   </span>
                   <span>·</span>
@@ -193,7 +199,7 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
                   <span>·</span>
                   <span
                     className={`inline-flex items-center gap-1 font-sans font-semibold ${
-                      item.resolved ? 'text-[#4ADE80]' : 'text-amber-300'
+                      item.resolved ? 'text-[#34D399]' : 'text-[#FBBF24]'
                     }`}
                   >
                     {item.resolved ? (
@@ -215,7 +221,7 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onToggleResolved(item.id)}
-                    className="px-3 py-1 rounded-full bg-[#24194A] hover:bg-[#312263] text-xs font-medium text-white transition-colors"
+                    className="px-3 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
                   >
                     {item.resolved
                       ? isId
@@ -228,7 +234,7 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onRemoveMistake(item.id)}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-[#F87171]"
+                    className="p-1.5 rounded-lg text-[#94969C] hover:text-[#F87171] hover:bg-[#261214] transition-colors"
                     aria-label="Remove mistake"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -236,33 +242,39 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
                 </div>
               </div>
 
-              <h3 className="text-base font-display font-semibold text-white">
-                {item.question.question}
-              </h3>
+              <div className="text-base font-display font-semibold text-[#F4F3EF] prose-measure">
+                <RichStudyText text={item.question.question} terms={item.question.glossaryTerms} />
+              </div>
 
               {item.question.visualGraph && (
                 <ScientificGraphRenderer spec={item.question.visualGraph} uiLang={uiLang} />
               )}
 
-              <div className="text-xs space-y-1 text-slate-300">
-                <p>
+              <div className="text-xs space-y-1 text-[#D4D3CE] prose-measure">
+                <div>
                   <strong className="text-[#F87171]">
                     {isId ? 'Jawaban Anda:' : 'Your Answer:'}
                   </strong>{' '}
-                  {item.question.options[item.userSelectedIndex] ?? '-'}
-                </p>
-                <p>
-                  <strong className="text-[#4ADE80]">
+                  {item.question.options[item.userSelectedIndex] ? (
+                    <RichStudyText text={item.question.options[item.userSelectedIndex]} inlineOnly />
+                  ) : (
+                    '-'
+                  )}
+                </div>
+                <div>
+                  <strong className="text-[#34D399]">
                     {isId ? 'Jawaban Benar:' : 'Correct Answer:'}
                   </strong>{' '}
-                  {item.question.options[item.question.correctIndex]}
-                </p>
+                  <RichStudyText text={item.question.options[item.question.correctIndex]} inlineOnly />
+                </div>
               </div>
 
               {item.question.explanationBullets.length > 0 && (
-                <ul className="list-disc pl-5 text-xs text-slate-300 space-y-1 pt-1">
+                <ul className="list-disc pl-5 text-xs text-[#D4D3CE] space-y-1.5 pt-1 prose-measure">
                   {item.question.explanationBullets.map((b, i) => (
-                    <li key={i}>{b}</li>
+                    <li key={i}>
+                      <RichStudyText text={b} terms={item.question.glossaryTerms} />
+                    </li>
                   ))}
                 </ul>
               )}
