@@ -4,6 +4,7 @@ import {
   parseRichStudyContent,
   repairMangledLatexControlChars,
 } from './mathFormat';
+import { normalizeAuditSummary } from './questionAudit';
 
 export interface QuestionLintResult {
   question: QuestionItem;
@@ -274,6 +275,19 @@ export function sanitizeAndLintQuestion(q: QuestionItem): QuestionLintResult {
     }
   }
 
+  const mergedLayoutFixes =
+    autoFixes.length > 0
+      ? Array.from(new Set([...(q.auditSummary?.layoutAutoFixes || []), ...autoFixes]))
+      : q.auditSummary?.layoutAutoFixes;
+
+  const nextAuditSummary =
+    q.auditSummary || (mergedLayoutFixes && mergedLayoutFixes.length > 0)
+      ? normalizeAuditSummary({
+          ...(q.auditSummary || {}),
+          layoutAutoFixes: mergedLayoutFixes,
+        })
+      : undefined;
+
   const nextQuestion: QuestionItem = {
     ...q,
     question: stem,
@@ -281,13 +295,7 @@ export function sanitizeAndLintQuestion(q: QuestionItem): QuestionLintResult {
     solutionSteps: cleanedSteps,
     explanationBullets: cleanedBullets,
     glossaryTerms: keptGlossary,
-    auditSummary: {
-      ...(q.auditSummary || {}),
-      layoutAutoFixes:
-        autoFixes.length > 0
-          ? Array.from(new Set([...(q.auditSummary?.layoutAutoFixes || []), ...autoFixes]))
-          : q.auditSummary?.layoutAutoFixes,
-    },
+    auditSummary: nextAuditSummary,
   };
 
   return {

@@ -9,6 +9,7 @@ import {
 } from '../types';
 import { resolveSixRoleAssignments, SIX_AGENT_ROLES } from '../constants/agentRoles';
 import { getHealthMetricsList } from '../utils/modelHealth';
+import { computeOverallAuditStatus } from '../utils/questionAudit';
 import {
   Activity,
   Brain,
@@ -165,11 +166,23 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
     }
   };
 
-  const verdictBadge = (verdict?: GenerationTraceEvent['critiqueVerdict'] | 'approved' | 'reconciled' | 'rebuilt') => {
+  const verdictBadge = (
+    verdict?:
+      | GenerationTraceEvent['critiqueVerdict']
+      | 'approved'
+      | 'reconciled'
+      | 'rebuilt'
+      | 'not_required'
+      | 'rejected'
+  ) => {
     if (!verdict) return null;
     const map: Record<string, { label: string; cls: string }> = {
       pass: {
         label: isId ? 'LULUS' : 'PASS',
+        cls: 'text-[#34D399] bg-[#0F211B] border-[#34D399]/40',
+      },
+      not_required: {
+        label: isId ? 'MUFAKAT (TANPA ARBITRASE)' : 'UNANIMOUS PASS',
         cls: 'text-[#34D399] bg-[#0F211B] border-[#34D399]/40',
       },
       approved: {
@@ -188,13 +201,21 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
         label: isId ? 'DIBERSIHKAN' : 'CLEANED',
         cls: 'text-[#FBBF24] bg-[#241D0F] border-[#FBBF24]/40',
       },
+      unverified: {
+        label: isId ? 'BELUM TERVERIFIKASI' : 'UNVERIFIED',
+        cls: 'text-[#FBBF24] bg-[#241D0F] border-[#FBBF24]/40',
+      },
       reject: {
         label: isId ? 'TOLAK' : 'REJECT',
         cls: 'text-[#F87171] bg-[#261214] border-[#F87171]/40',
       },
-      rebuilt: {
-        label: isId ? 'DIBUAT ULANG' : 'REBUILT',
+      rejected: {
+        label: isId ? 'DITOLAK' : 'REJECTED',
         cls: 'text-[#F87171] bg-[#261214] border-[#F87171]/40',
+      },
+      rebuilt: {
+        label: isId ? 'DIBUAT ULANG (BELUM DIAUDIT)' : 'REBUILT (UNAUDITED)',
+        cls: 'text-[#FBBF24] bg-[#241D0F] border-[#FBBF24]/40',
       },
     };
     const item = map[verdict];
@@ -380,14 +401,25 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
 
                     {activeQuestion.auditSummary && (
                       <div className="pt-3 border-t border-[#272A30] space-y-3">
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <p className="text-xs font-medium text-[#E8A838] flex items-center gap-1.5">
                             <Scale className="w-3.5 h-3.5" />
                             {isId
                               ? 'Audit Dewan 6 Agen (Check & Balance)'
                               : '6-Agent Check & Balance Audit'}
                           </p>
-                          {verdictBadge(activeQuestion.auditSummary.arbitratorDecision)}
+                          {(() => {
+                            const overall = activeQuestion.isLocalFallback
+                              ? 'unverified'
+                              : computeOverallAuditStatus(activeQuestion.auditSummary);
+                            if (overall === 'pass') {
+                              return verdictBadge('pass');
+                            }
+                            if (overall === 'rejected') {
+                              return verdictBadge('rejected');
+                            }
+                            return verdictBadge('unverified');
+                          })()}
                         </div>
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
@@ -489,12 +521,15 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
 
                         {activeQuestion.auditSummary.arbitratorNote && (
                           <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3 text-xs space-y-1">
-                            <span className="font-mono text-[11px] text-[#E8A838]">
-                              6. {isId ? 'Putusan Arbitrator' : 'Arbitrator Decision'}
-                              {activeQuestion.auditSummary.arbitratorSlot
-                                ? ` (Slot ${activeQuestion.auditSummary.arbitratorSlot})`
-                                : ''}
-                            </span>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono text-[11px] text-[#E8A838]">
+                                6. {isId ? 'Putusan Arbitrator' : 'Arbitrator Decision'}
+                                {activeQuestion.auditSummary.arbitratorSlot
+                                  ? ` (Slot ${activeQuestion.auditSummary.arbitratorSlot})`
+                                  : ''}
+                              </span>
+                              {verdictBadge(activeQuestion.auditSummary.arbitratorDecision)}
+                            </div>
                             <p className="text-[#D4D3CE] leading-relaxed">
                               {activeQuestion.auditSummary.arbitratorNote}
                             </p>

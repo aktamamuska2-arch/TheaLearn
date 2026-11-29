@@ -1,5 +1,6 @@
-import { FlashcardItem, LikertLevel, StudySet } from '../types';
+import { FlashcardItem, LikertLevel, MistakeRecord, QuestionItem, StudySet } from '../types';
 import { getDefaultIndicatorsForLikert } from '../constants/variability';
+import { normalizeAuditSummary } from './questionAudit';
 
 function downloadTextFile(filename: string, content: string, mimeType: string) {
   const blob = new Blob([content], { type: mimeType });
@@ -52,11 +53,27 @@ export function parseImportedStudySetJson(rawJson: string): StudySet {
     language:
       candidate.language === 'id' || candidate.language === 'en' ? candidate.language : 'auto',
     materials: Array.isArray(candidate.materials) ? candidate.materials : [],
-    questions: Array.isArray(candidate.questions) ? candidate.questions : [],
+    questions: Array.isArray(candidate.questions)
+      ? (candidate.questions as QuestionItem[]).map((q) =>
+          q?.auditSummary ? { ...q, auditSummary: normalizeAuditSummary(q.auditSummary) } : q
+        )
+      : [],
     flashcards: Array.isArray(candidate.flashcards) ? candidate.flashcards : [],
     studyGuide: candidate.studyGuide ?? null,
     mindMap: candidate.mindMap ?? null,
-    mistakes: Array.isArray(candidate.mistakes) ? candidate.mistakes : [],
+    mistakes: Array.isArray(candidate.mistakes)
+      ? (candidate.mistakes as MistakeRecord[]).map((m) =>
+          m?.question?.auditSummary
+            ? {
+                ...m,
+                question: {
+                  ...m.question,
+                  auditSummary: normalizeAuditSummary(m.question.auditSummary),
+                },
+              }
+            : m
+        )
+      : [],
     weakSpotAnalysis: candidate.weakSpotAnalysis ?? null,
     level: typeof candidate.level === 'number' ? candidate.level : 1,
     xpPercent: typeof candidate.xpPercent === 'number' ? candidate.xpPercent : 0,

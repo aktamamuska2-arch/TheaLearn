@@ -15,6 +15,7 @@ import {
 } from '../types';
 import { VARIABILITY_INDICATORS } from '../constants/variability';
 import { computeMaterialFingerprint } from '../utils/storage';
+import { computeOverallAuditStatus } from '../utils/questionAudit';
 import { sanitizeAndLintQuestion } from '../utils/questionLayoutLinter';
 import {
   getQuestionType,
@@ -858,6 +859,37 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                       </div>
 
                       <div className="flex items-center gap-2 font-mono text-[11px] shrink-0">
+                        {(() => {
+                          const auditStatus = activeQuestion.isLocalFallback
+                            ? 'unverified'
+                            : computeOverallAuditStatus(activeQuestion.auditSummary);
+                          return (
+                            <span
+                              className={
+                                auditStatus === 'pass'
+                                  ? 'text-[#34D399]'
+                                  : auditStatus === 'rejected'
+                                  ? 'text-[#F87171]'
+                                  : 'text-[#FBBF24]'
+                              }
+                            >
+                              {auditStatus === 'pass'
+                                ? isId
+                                  ? 'Terverifikasi Audit'
+                                  : 'Audit Passed'
+                                : auditStatus === 'rejected'
+                                ? isId
+                                  ? 'Ditolak Audit'
+                                  : 'Audit Rejected'
+                                : isId
+                                ? 'Belum Terverifikasi'
+                                : 'Unverified'}
+                            </span>
+                          );
+                        })()}
+                        <span aria-hidden="true" className="text-[#686B73]">
+                          ·
+                        </span>
                         {activeQuestion.isLocalFallback ? (
                           <span className="text-[#FBBF24]">
                             {isId ? 'Mode Lokal' : 'Local Mode'}

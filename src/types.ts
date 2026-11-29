@@ -484,21 +484,34 @@ export interface QuestionItem {
   auditSummary?: QuestionAuditSummary;
 }
 
+export type CriticVerdict = 'pass' | 'revise' | 'reject' | 'unverified';
+
+export type ArbitratorDecision =
+  | 'not_required'
+  | 'approved'
+  | 'reconciled'
+  | 'rebuilt'
+  | 'rejected'
+  | 'unverified';
+
+export type OverallAuditStatus = 'pass' | 'unverified' | 'rejected';
+
 export interface QuestionAuditSummary {
   architectTopic?: string;
   builderSlot?: number;
   builderModel?: string;
+  overallStatus?: OverallAuditStatus;
   substanceSlot?: number;
-  substanceVerdict?: 'pass' | 'revise' | 'reject';
+  substanceVerdict?: CriticVerdict;
   substanceNote?: string;
   psychometricSlot?: number;
-  psychometricVerdict?: 'pass' | 'revise' | 'reject';
+  psychometricVerdict?: CriticVerdict;
   psychometricNote?: string;
   editorialSlot?: number;
-  editorialVerdict?: 'pass' | 'revise' | 'reject';
+  editorialVerdict?: CriticVerdict;
   editorialNote?: string;
   arbitratorSlot?: number;
-  arbitratorDecision?: 'approved' | 'reconciled' | 'rebuilt';
+  arbitratorDecision?: ArbitratorDecision;
   arbitratorNote?: string;
   layoutAutoFixes?: string[];
 }
@@ -847,7 +860,7 @@ export interface GenerationTraceEvent {
   timestamp: number;
   phase: GenerationTracePhase;
   agentRole?: AgentRoleId6;
-  critiqueVerdict?: 'pass' | 'revise' | 'reject' | 'fixed';
+  critiqueVerdict?: 'pass' | 'revise' | 'reject' | 'fixed' | 'unverified';
   slotIndex?: number;
   modelId?: string;
   batchLabel?: string;

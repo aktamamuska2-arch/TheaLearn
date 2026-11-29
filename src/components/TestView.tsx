@@ -27,6 +27,7 @@ import {
   normalizeExamAnswer,
 } from '../utils/questionHelpers';
 import { sanitizeAndLintQuestion } from '../utils/questionLayoutLinter';
+import { computeOverallAuditStatus } from '../utils/questionAudit';
 import { generateAdaptiveQuestions } from '../services/coarenaService';
 import { inferMisconceptionTagsForMistake } from '../constants/misconceptions';
 import { InteractiveQuestionBody } from './InteractiveQuestionBody';
@@ -542,9 +543,40 @@ export const TestView: React.FC<TestViewProps> = ({
           {/* Question Area */}
           <div className="lg:col-span-3 rounded-xl bg-[#17191C] border border-[#272A30] p-6 space-y-5">
             <div className="flex items-center justify-between text-xs text-[#94969C] font-mono">
-              <span>
-                {isId ? 'Soal' : 'Question'} {activeIdx + 1} / {session.questions.length} · {typeLabel} · Likert{' '}
-                {q.difficultyLikert}/6
+              <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span>
+                  {isId ? 'Soal' : 'Question'} {activeIdx + 1} / {session.questions.length} · {typeLabel} · Likert{' '}
+                  {q.difficultyLikert}/6
+                </span>
+                <span aria-hidden="true" className="text-[#686B73]">·</span>
+                {(() => {
+                  const auditStatus = q.isLocalFallback
+                    ? 'unverified'
+                    : computeOverallAuditStatus(q.auditSummary);
+                  return (
+                    <span
+                      className={
+                        auditStatus === 'pass'
+                          ? 'text-[#34D399]'
+                          : auditStatus === 'rejected'
+                          ? 'text-[#F87171]'
+                          : 'text-[#FBBF24]'
+                      }
+                    >
+                      {auditStatus === 'pass'
+                        ? isId
+                          ? 'Terverifikasi Audit'
+                          : 'Audit Passed'
+                        : auditStatus === 'rejected'
+                        ? isId
+                          ? 'Ditolak Audit'
+                          : 'Audit Rejected'
+                        : isId
+                        ? 'Belum Terverifikasi'
+                        : 'Unverified'}
+                    </span>
+                  );
+                })()}
               </span>
               <button
                 type="button"
@@ -795,8 +827,39 @@ export const TestView: React.FC<TestViewProps> = ({
                 }`}
               >
                 <div className="flex items-center justify-between text-xs font-mono">
-                  <span className="text-[#94969C]">
-                    #{idx + 1} · {typeLabel} · Likert {q.difficultyLikert}/6
+                  <span className="text-[#94969C] flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span>
+                      #{idx + 1} · {typeLabel} · Likert {q.difficultyLikert}/6
+                    </span>
+                    <span aria-hidden="true" className="text-[#686B73]">·</span>
+                    {(() => {
+                      const auditStatus = q.isLocalFallback
+                        ? 'unverified'
+                        : computeOverallAuditStatus(q.auditSummary);
+                      return (
+                        <span
+                          className={
+                            auditStatus === 'pass'
+                              ? 'text-[#34D399]'
+                              : auditStatus === 'rejected'
+                              ? 'text-[#F87171]'
+                              : 'text-[#FBBF24]'
+                          }
+                        >
+                          {auditStatus === 'pass'
+                            ? isId
+                              ? 'Terverifikasi Audit'
+                              : 'Audit Passed'
+                            : auditStatus === 'rejected'
+                            ? isId
+                              ? 'Ditolak Audit'
+                              : 'Audit Rejected'
+                            : isId
+                            ? 'Belum Terverifikasi'
+                            : 'Unverified'}
+                        </span>
+                      );
+                    })()}
                   </span>
                   <span
                     className={`inline-flex items-center gap-1 font-semibold ${

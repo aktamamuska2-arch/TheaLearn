@@ -36,6 +36,10 @@ import {
 import { getLikertMeta, VARIABILITY_INDICATORS } from '../constants/variability';
 import { getMisconceptionLabel } from '../constants/misconceptions';
 import { resolveSixRoleAssignments, SIX_AGENT_ROLES } from '../constants/agentRoles';
+import {
+  normalizeAuditSummary,
+  runMultiAgentAuditEngine,
+} from '../utils/questionAudit';
 import { buildHumanScreenPreview, sanitizeAndLintQuestion } from '../utils/questionLayoutLinter';
 import {
   applyDeterministicChemistrySpec,
@@ -1587,6 +1591,7 @@ function normalizeAiQuestionList(params: {
       architectTopic: resolvedChecklistLabels?.[0],
       builderSlot: params.usedSlotIndex,
       builderModel: params.modelId,
+      overallStatus: 'unverified',
     };
 
     const linted = sanitizeAndLintQuestion(finalQuestion);
@@ -2300,102 +2305,103 @@ export async function generateAdaptiveQuestions(params: {
   }
 
   // =========================================================================
-  // STAGE 3: PARALLEL 3-DIMENSION CRITIQUE COUNCIL (Slots 3, 4, 5)
-  // Runs across ALL Likert levels (1–6) and ALL question types!
+  // STAGE 3 & 4: FAIL-CLOSED 3-DIMENSION CRITIQUE COUNCIL + ARBITRATOR
+  // Audits ALL non-fallback AI questions in chunks of up to 6 (never fail-open).
   // =========================================================================
-  const aiCandidates = finalQuestions.filter((q) => !q.isLocalFallback).slice(0, 6);
   const configuredHealthySlots = liveSlots.filter(
     (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid'
   );
 
-  interface SubstanceFinding {
-    index: number;
-    verdict: 'pass' | 'revise' | 'reject';
-    blindCorrectIndex?: number;
-    defensibleDistractors?: number[];
-    reason: string;
-  }
-  interface PsychometricFinding {
-    index: number;
-    verdict: 'pass' | 'revise' | 'reject';
-    bloomMatch?: boolean;
-    distractorQuality?: 'strong' | 'weak';
-    reason: string;
-  }
-  interface EditorialFinding {
-    index: number;
-    verdict: 'pass' | 'revise';
-    polishedQuestion?: string;
-    polishedOptions?: string[];
-    reason: string;
-  }
+  const stampFallbackAudit = (q: QuestionItem, reason?: string): QuestionItem => {
+    const baseAudit = normalizeAuditSummary({
+      ...(q.auditSummary || {}),
+      substanceVerdict: 'unverified',
+      substanceNote: reason || 'Tidak diaudit oleh Kritikus Ilmu (Cadangan Lokal).',
+      psychometricVerdict: 'unverified',
+      psychometricNote: reason || 'Tidak diaudit oleh Psikometrik Bloom (Cadangan Lokal).',
+      editorialVerdict: 'unverified',
+      editorialNote: reason || 'Tidak diaudit oleh Editor Visual (Cadangan Lokal).',
+      arbitratorDecision: 'unverified',
+      arbitratorNote:
+        reason || 'Soal disusun oleh Cadangan Lokal — berstatus belum terverifikasi.',
+    });
+    return { ...q, auditSummary: baseAudit };
+  };
 
-  const substanceMap = new Map<string, SubstanceFinding>();
-  const psychometricMap = new Map<string, PsychometricFinding>();
-  const editorialMap = new Map<string, EditorialFinding>();
+  // Mark any pre-existing local fallback questions honestly as unverified
+  finalQuestions = finalQuestions.map((q) => (q.isLocalFallback ? stampFallbackAudit(q) : q));
 
-  if (aiCandidates.length > 0 && configuredHealthySlots.length > 0) {
+  const aiCandidatesAll = finalQuestions.filter((q) => !q.isLocalFallback);
+
+  if (aiCandidatesAll.length > 0 && configuredHealthySlots.length === 0) {
+    finalQuestions = finalQuestions.map((q) =>
+      q.isLocalFallback
+        ? q
+        : stampFallbackAudit(
+            q,
+            'Tidak ada API slot sehat yang tersedia untuk menjalankan audit Dewan 6 Agen.'
+          )
+    );
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'arbitrator',
+      agentRole: 'arbitrator',
+      critiqueVerdict: 'unverified',
+      title: `Audit dilewati: ${aiCandidatesAll.length} soal berstatus BELUM TERVERIFIKASI`,
+      detail: 'Tidak ada API slot sehat untuk memanggil 3 Kritikus & Arbitrator.',
+    });
+  } else if (aiCandidatesAll.length > 0) {
     const subSlot = roleMap.substance_critic.assignedSlotIndex;
     const psySlot = roleMap.psychometric_critic.assignedSlotIndex;
     const edSlot = roleMap.editorial_critic.assignedSlotIndex;
     const arbSlot = roleMap.arbitrator.assignedSlotIndex;
 
-    const substancePayload = aiCandidates.map((q, idx) => ({
-      index: idx,
-      questionType: q.questionType || 'single_choice',
-      question: q.question,
-      options: q.options,
-      matchingPairs: q.matchingPairs,
-      dragDropConfig: q.dragDropConfig,
-      shortAnswerConfig: q.shortAnswerConfig,
-      matrixConfig: q.matrixConfig,
-      rewriteConfig: q.rewriteConfig,
-      chemistryVisualKind: q.chemistryVisual?.kind,
-      readingPassage: q.readingPassage?.paragraphs.map((p) => p.text).join('\n'),
-    }));
-
-    const psychometricPayload = aiCandidates.map((q, idx) => ({
-      index: idx,
-      targetLikert: likertLevel,
-      questionType: q.questionType || 'single_choice',
-      question: q.question,
-      options: q.options,
-      correctIndex: q.correctIndex,
-      correctIndices: q.correctIndices,
-      appliedIndicators: q.activeIndicators,
-    }));
-
-    const editorialPayload = aiCandidates.map((q, idx) => ({
-      index: idx,
-      screenPreview: buildHumanScreenPreview(q),
-      linterWarnings: lintWarningsByQId.get(q.id) || [],
-    }));
-
-    const runSubstanceCritic = async () => {
-      try {
-        const res = await callCoarenaWithFailover({
-          slots: liveSlots,
-          activeSlotIndex: subSlot,
-          model: params.model,
-          slotModelOverrides: params.slotModelOverrides,
-          availableModels: params.availableModels,
-          allowModelFallback: false,
-          temperature: 0.12,
-          maxTokens: 2000,
-          useJsonMode: true,
-          messages: [
-            {
-              role: 'system',
-              content: `You are an Adversarial Substance & Logic Critic.
-Evaluate each draft question WITHOUT trusting any author key:
-1. Solve from scratch (for single_choice, record blindCorrectIndex 0..N-1).
+    const runAuditChunk = async (chunkCandidates: QuestionItem[], labelPrefix?: string) => {
+      const tag = labelPrefix ? ` [${labelPrefix}]` : '';
+      return runMultiAgentAuditEngine({
+        candidates: chunkCandidates,
+        substanceSlot: subSlot,
+        psychometricSlot: psySlot,
+        editorialSlot: edSlot,
+        arbitratorSlot: arbSlot,
+        arbitratorModelId: roleMap.arbitrator.modelId,
+        lintWarningsByQId,
+        buildHumanPreviewFn: buildHumanScreenPreview,
+        sanitizeStemFn: (q, polishedStem) =>
+          sanitizeAndLintQuestion({ ...q, question: polishedStem }).question.question,
+        sanitizeQuestionFn: (q) => sanitizeAndLintQuestion(q).question,
+        invokeSubstanceCritic: async (substancePayload) => {
+          const res = await callCoarenaWithFailover({
+            slots: liveSlots,
+            activeSlotIndex: subSlot,
+            model: params.model,
+            slotModelOverrides: params.slotModelOverrides,
+            availableModels: params.availableModels,
+            allowModelFallback: false,
+            temperature: 0.12,
+            maxTokens: 2200,
+            useJsonMode: true,
+            messages: [
+              {
+                role: 'system',
+                content: `You are an Adversarial Substance & Logic Critic.
+Evaluate each draft question BLINDLY WITHOUT any author key (you are NOT given answer keys):
+1. Solve from scratch according to questionType:
+   - single_choice: record blindCorrectIndex (0..N-1).
+   - multiple_choice: determine which options are scientifically/conceptually valid.
+   - matching: verify whether each matchingLeftItems entry maps uniquely to matchingRightOptions.
+   - drag_drop: verify whether dragDropConfig.slots can be solved uniquely from dragDropConfig.tokens.
+   - short_answer: solve the required numeric/term answer cleanly from the stem and unit hints.
+   - categorical_matrix: evaluate every row statement against columns.
+   - active_passive_rewrite: verify grammar & tense rules from sourceSentence and targetTense.
 2. Try to defend every wrong distractor — flag defensibleDistractors if another option could also be valid.
 3. Verify scientific/conceptual accuracy and alignment with the provided study context (reject hallucinations or missing data).
 Verdicts:
-- "pass": strictly accurate, unique unambiguous key, grounded in material.
-- "revise": small ambiguity, wrong key index, or fixable phrasing.
+- "pass": strictly accurate, unique unambiguous answer, grounded in material.
+- "revise": small ambiguity, potential key conflict, or fixable phrasing.
 - "reject": broken logic, contradictory data, unfixable ambiguity, or hallucinated outside material.
-Return ONLY valid JSON:
+Return ONLY valid JSON with one entry for EVERY question index 0..${chunkCandidates.length - 1}:
 {
   "findings": [
     {
@@ -2407,79 +2413,44 @@ Return ONLY valid JSON:
     }
   ]
 }`,
-            },
-            {
-              role: 'user',
-              content: `STUDY CONTEXT EXCERPT:\n${context.slice(0, 6500)}\n\nQUESTIONS TO AUDIT:\n${JSON.stringify(substancePayload)}`,
-            },
-          ],
-          onSlotsChange: syncSlots,
-          onActiveSlotChange: () => {},
-          onRotationNotice: params.onRotationNotice,
-        });
-
-        const parsed = parseJsonResilient<{ findings?: SubstanceFinding[] }>(res.content);
-        const list = Array.isArray(parsed?.findings) ? parsed.findings : [];
-        let passC = 0;
-        let revC = 0;
-        let rejC = 0;
-        const notes: string[] = [];
-
-        for (const f of list) {
-          const targetQ = aiCandidates[f.index];
-          if (!targetQ) continue;
-          const v = f.verdict === 'reject' || f.verdict === 'revise' ? f.verdict : 'pass';
-          substanceMap.set(targetQ.id, { ...f, verdict: v });
-          if (v === 'pass') passC++;
-          else if (v === 'revise') revC++;
-          else rejC++;
-          if (v !== 'pass' && f.reason) {
-            notes.push(`Soal ${f.index + 1}: ${f.reason}`);
-          }
-        }
-
-        params.onTraceEvent?.({
-          id: makeTraceId(),
-          timestamp: Date.now(),
-          phase: 'critic_substance',
-          agentRole: 'substance_critic',
-          critiqueVerdict: rejC > 0 ? 'reject' : revC > 0 ? 'revise' : 'pass',
-          slotIndex: res.usedSlotIndex,
-          modelId: res.modelId,
-          title: `Kritikus Ilmu (Slot ${res.usedSlotIndex}): ${passC} lulus · ${revC} revisi · ${rejC} tolak`,
-          detail:
-            notes.length > 0
-              ? notes.join('\n')
-              : `Uji buta & pembelaan pengecoh pada ${aiCandidates.length} soal terverifikasi akurat dan berdasar materi.`,
-          latencyMs: res.latencyMs,
-        });
-      } catch {
-        // Non-blocking critic fallback
-      }
-    };
-
-    const runPsychometricCritic = async () => {
-      try {
-        const res = await callCoarenaWithFailover({
-          slots: liveSlots,
-          activeSlotIndex: psySlot,
-          model: params.model,
-          slotModelOverrides: params.slotModelOverrides,
-          availableModels: params.availableModels,
-          allowModelFallback: false,
-          temperature: 0.2,
-          maxTokens: 1800,
-          useJsonMode: true,
-          messages: [
-            {
-              role: 'system',
-              content: `You are a Bloom & Distractor Psychometrician.
+              },
+              {
+                role: 'user',
+                content: `STUDY CONTEXT EXCERPT:\n${context.slice(0, 6500)}\n\nQUESTIONS TO AUDIT:\n${JSON.stringify(substancePayload)}`,
+              },
+            ],
+            onSlotsChange: syncSlots,
+            onActiveSlotChange: () => {},
+            onRotationNotice: params.onRotationNotice,
+          });
+          return {
+            content: res.content,
+            usedSlotIndex: res.usedSlotIndex,
+            modelId: res.modelId,
+            latencyMs: res.latencyMs,
+          };
+        },
+        invokePsychometricCritic: async (psychometricPayload) => {
+          const res = await callCoarenaWithFailover({
+            slots: liveSlots,
+            activeSlotIndex: psySlot,
+            model: params.model,
+            slotModelOverrides: params.slotModelOverrides,
+            availableModels: params.availableModels,
+            allowModelFallback: false,
+            temperature: 0.2,
+            maxTokens: 1800,
+            useJsonMode: true,
+            messages: [
+              {
+                role: 'system',
+                content: `You are a Bloom & Distractor Psychometrician.
 Audit the PEDAGOGICAL & COGNITIVE quality of each question (do NOT just check facts; judge exam craft):
 1. Does cognitive depth truly match Likert ${likertLevel}/6? (e.g., reject/revise trivial definition recall when Likert >= 4).
 2. Is there clue leakage (keyword giveaway in stem matching answer, or correct option blatantly longer/more specific than distractors)?
 3. Are distractors plausible misconceptions rather than silly filler?
 Verdicts: "pass" | "revise" | "reject".
-Return ONLY valid JSON:
+Return ONLY valid JSON with one entry for EVERY question index 0..${chunkCandidates.length - 1}:
 {
   "findings": [
     {
@@ -2491,80 +2462,45 @@ Return ONLY valid JSON:
     }
   ]
 }`,
-            },
-            {
-              role: 'user',
-              content: JSON.stringify(psychometricPayload),
-            },
-          ],
-          onSlotsChange: syncSlots,
-          onActiveSlotChange: () => {},
-          onRotationNotice: params.onRotationNotice,
-        });
-
-        const parsed = parseJsonResilient<{ findings?: PsychometricFinding[] }>(res.content);
-        const list = Array.isArray(parsed?.findings) ? parsed.findings : [];
-        let passC = 0;
-        let revC = 0;
-        let rejC = 0;
-        const notes: string[] = [];
-
-        for (const f of list) {
-          const targetQ = aiCandidates[f.index];
-          if (!targetQ) continue;
-          const v = f.verdict === 'reject' || f.verdict === 'revise' ? f.verdict : 'pass';
-          psychometricMap.set(targetQ.id, { ...f, verdict: v });
-          if (v === 'pass') passC++;
-          else if (v === 'revise') revC++;
-          else rejC++;
-          if (v !== 'pass' && f.reason) {
-            notes.push(`Soal ${f.index + 1}: ${f.reason}`);
-          }
-        }
-
-        params.onTraceEvent?.({
-          id: makeTraceId(),
-          timestamp: Date.now(),
-          phase: 'critic_psychometric',
-          agentRole: 'psychometric_critic',
-          critiqueVerdict: rejC > 0 ? 'reject' : revC > 0 ? 'revise' : 'pass',
-          slotIndex: res.usedSlotIndex,
-          modelId: res.modelId,
-          title: `Psikometrik Bloom & Pengecoh (Slot ${res.usedSlotIndex}): ${passC} lulus · ${revC} revisi · ${rejC} tolak`,
-          detail:
-            notes.length > 0
-              ? notes.join('\n')
-              : `Kedalaman Likert ${likertLevel}/6 dan daya jebak pengecoh dinyatakan kuat tanpa kebocoran pola.`,
-          latencyMs: res.latencyMs,
-        });
-      } catch {
-        // Non-blocking critic fallback
-      }
-    };
-
-    const runEditorialCritic = async () => {
-      try {
-        const res = await callCoarenaWithFailover({
-          slots: liveSlots,
-          activeSlotIndex: edSlot,
-          model: params.model,
-          slotModelOverrides: params.slotModelOverrides,
-          availableModels: params.availableModels,
-          allowModelFallback: false,
-          temperature: 0.2,
-          maxTokens: 2400,
-          useJsonMode: true,
-          messages: [
-            {
-              role: 'system',
-              content: `You are a Human-Eye Editorial & Layout Critic.
+              },
+              {
+                role: 'user',
+                content: JSON.stringify(psychometricPayload),
+              },
+            ],
+            onSlotsChange: syncSlots,
+            onActiveSlotChange: () => {},
+            onRotationNotice: params.onRotationNotice,
+          });
+          return {
+            content: res.content,
+            usedSlotIndex: res.usedSlotIndex,
+            modelId: res.modelId,
+            latencyMs: res.latencyMs,
+          };
+        },
+        invokeEditorialCritic: async (editorialPayload) => {
+          const res = await callCoarenaWithFailover({
+            slots: liveSlots,
+            activeSlotIndex: edSlot,
+            model: params.model,
+            slotModelOverrides: params.slotModelOverrides,
+            availableModels: params.availableModels,
+            allowModelFallback: false,
+            temperature: 0.2,
+            maxTokens: 2400,
+            useJsonMode: true,
+            messages: [
+              {
+                role: 'system',
+                content: `You are a Human-Eye Editorial & Layout Critic.
 You ONLY review readability, typography, layout clarity, and formatting from a HUMAN STUDENT's perspective on screen (ignore answer correctness):
 - Check if dense paragraphs need line breaks between context, data, and the final question/directive ("Pilih SEMUA...", "Tentukan...").
 - Fix awkward symbols, leftover pipe characters, raw "->", or messy phrasing.
 - If a visual panel (chemistryVisual/visualGraph) is active, ensure text does NOT repeat a broken text table.
 - NEVER change numbers, chemical formulas, or alter the intended answer.
 If readable & crisp already, set verdict "pass". If improvements help human reading, set verdict "revise" and provide polishedQuestion (preserving LaTeX $...$).
-Return ONLY valid JSON:
+Return ONLY valid JSON with one entry for EVERY question index 0..${chunkCandidates.length - 1}:
 {
   "findings": [
     {
@@ -2575,177 +2511,45 @@ Return ONLY valid JSON:
     }
   ]
 }`,
-            },
-            {
-              role: 'user',
-              content: JSON.stringify(editorialPayload),
-            },
-          ],
-          onSlotsChange: syncSlots,
-          onActiveSlotChange: () => {},
-          onRotationNotice: params.onRotationNotice,
-        });
-
-        const parsed = parseJsonResilient<{ findings?: EditorialFinding[] }>(res.content);
-        const list = Array.isArray(parsed?.findings) ? parsed.findings : [];
-        let passC = 0;
-        let revC = 0;
-        const notes: string[] = [];
-
-        for (const f of list) {
-          const targetQ = aiCandidates[f.index];
-          if (!targetQ) continue;
-          const v = f.verdict === 'revise' ? 'revise' : 'pass';
-          editorialMap.set(targetQ.id, { ...f, verdict: v });
-          if (v === 'pass') passC++;
-          else revC++;
-          if (v !== 'pass' && f.reason) {
-            notes.push(`Soal ${f.index + 1}: ${f.reason}`);
-          }
-        }
-
-        params.onTraceEvent?.({
-          id: makeTraceId(),
-          timestamp: Date.now(),
-          phase: 'critic_editorial',
-          agentRole: 'editorial_critic',
-          critiqueVerdict: revC > 0 ? 'revise' : 'pass',
-          slotIndex: res.usedSlotIndex,
-          modelId: res.modelId,
-          title: `Editor Mata Manusia (Slot ${res.usedSlotIndex}): ${passC} rapi · ${revC} dipoles tata letak`,
-          detail:
-            notes.length > 0
-              ? notes.join('\n')
-              : `Keterbacaan teks, jeda paragraf, dan keselarasan visual terverifikasi nyaman dibaca.`,
-          latencyMs: res.latencyMs,
-        });
-      } catch {
-        // Non-blocking critic fallback
-      }
-    };
-
-    // Execute all 3 orthogonal critics simultaneously!
-    await Promise.all([
-      runSubstanceCritic(),
-      runPsychometricCritic(),
-      runEditorialCritic(),
-    ]);
-
-    // =========================================================================
-    // STAGE 4: ARBITRATOR & FINAL RECONCILER (Slot 6)
-    // Weighs all 3 critic reports, reconciles keys + solutionSteps, or rejects & triggers Builder rebuild.
-    // =========================================================================
-    const needsArbitrationIds = new Set<string>();
-    const hardRejectedIds = new Set<string>();
-
-    for (const q of aiCandidates) {
-      const sub = substanceMap.get(q.id);
-      const psy = psychometricMap.get(q.id);
-      const ed = editorialMap.get(q.id);
-
-      const hasKeyConflict =
-        sub &&
-        (!q.questionType || q.questionType === 'single_choice') &&
-        typeof sub.blindCorrectIndex === 'number' &&
-        sub.blindCorrectIndex >= 0 &&
-        sub.blindCorrectIndex < q.options.length &&
-        sub.blindCorrectIndex !== q.correctIndex;
-
-      if (sub?.verdict === 'reject' || psy?.verdict === 'reject') {
-        hardRejectedIds.add(q.id);
-        needsArbitrationIds.add(q.id);
-      } else if (
-        hasKeyConflict ||
-        sub?.verdict === 'revise' ||
-        psy?.verdict === 'revise' ||
-        ed?.verdict === 'revise'
-      ) {
-        needsArbitrationIds.add(q.id);
-      }
-    }
-
-    // Apply pure editorial layout polish right away before/alongside arbitration
-    finalQuestions = finalQuestions.map((q) => {
-      const sub = substanceMap.get(q.id);
-      const psy = psychometricMap.get(q.id);
-      const ed = editorialMap.get(q.id);
-      const updatedQuestionText =
-        ed?.verdict === 'revise' && typeof ed.polishedQuestion === 'string' && ed.polishedQuestion.trim().length >= 12
-          ? sanitizeAndLintQuestion({ ...q, question: ed.polishedQuestion.trim() }).question.question
-          : q.question;
-
-      const updatedAudit: QuestionAuditSummary = {
-        ...(q.auditSummary || {}),
-        substanceSlot: subSlot,
-        substanceVerdict: sub?.verdict || 'pass',
-        substanceNote: sub?.reason,
-        psychometricSlot: psySlot,
-        psychometricVerdict: psy?.verdict || 'pass',
-        psychometricNote: psy?.reason,
-        editorialSlot: edSlot,
-        editorialVerdict: ed?.verdict || 'pass',
-        editorialNote: ed?.reason,
-        arbitratorSlot: arbSlot,
-        arbitratorDecision: 'approved',
-      };
-
-      return {
-        ...q,
-        question: updatedQuestionText,
-        verificationDerivation: sub?.reason || q.verificationDerivation,
-        auditSummary: updatedAudit,
-      };
-    });
-
-    if (needsArbitrationIds.size > 0) {
-      const disputed = finalQuestions.filter((q) => needsArbitrationIds.has(q.id));
-      const arbPayload = disputed.map((q, idx) => ({
-        index: idx,
-        id: q.id,
-        questionType: q.questionType || 'single_choice',
-        question: q.question,
-        options: q.options,
-        builderCorrectIndex: q.correctIndex,
-        solutionSteps: q.solutionSteps,
-        explanationBullets: q.explanationBullets,
-        substanceCritique: substanceMap.get(q.id),
-        psychometricCritique: psychometricMap.get(q.id),
-        editorialCritique: editorialMap.get(q.id),
-      }));
-
-      interface ArbitratorDecisionItem {
-        index: number;
-        decision: 'approve' | 'reconcile' | 'reject';
-        question?: string;
-        options?: string[];
-        correctIndex?: number;
-        solutionSteps?: string[];
-        explanationBullets?: string[];
-        arbitratorNote?: string;
-      }
-
-      try {
-        const arbRes = await callCoarenaWithFailover({
-          slots: liveSlots,
-          activeSlotIndex: arbSlot,
-          model: params.model,
-          slotModelOverrides: params.slotModelOverrides,
-          availableModels: params.availableModels,
-          allowModelFallback: false,
-          temperature: 0.15,
-          maxTokens: 2800,
-          useJsonMode: true,
-          messages: [
-            {
-              role: 'system',
-              content: `You are the Arbitrator & Final Reconciler (Judge #6).
+              },
+              {
+                role: 'user',
+                content: JSON.stringify(editorialPayload),
+              },
+            ],
+            onSlotsChange: syncSlots,
+            onActiveSlotChange: () => {},
+            onRotationNotice: params.onRotationNotice,
+          });
+          return {
+            content: res.content,
+            usedSlotIndex: res.usedSlotIndex,
+            modelId: res.modelId,
+            latencyMs: res.latencyMs,
+          };
+        },
+        invokeArbitrator: async (arbPayload) => {
+          const res = await callCoarenaWithFailover({
+            slots: liveSlots,
+            activeSlotIndex: arbSlot,
+            model: params.model,
+            slotModelOverrides: params.slotModelOverrides,
+            availableModels: params.availableModels,
+            allowModelFallback: false,
+            temperature: 0.15,
+            maxTokens: 2800,
+            useJsonMode: true,
+            messages: [
+              {
+                role: 'system',
+                content: `You are the Arbitrator & Final Reconciler (Judge #6).
 Review each disputed question along with the reports from 3 independent critics (Substance, Psychometrician, Editorial):
 - If the flaw is unfixable (broken premise, ungrounded outside material, or severe ambiguity), set decision: "reject".
 - Otherwise set decision: "reconcile" and provide unified, consistent fixes:
   * If correctIndex changes or a weak distractor is strengthened, you MUST rewrite "solutionSteps" and "explanationBullets" so they 100% agree with the final correctIndex and options (NEVER leave contradictory steps!).
   * Keep clean formatting, concise readable paragraphs, and LaTeX $...$.
 - If critics raised only trivial concerns and the item is actually solid, set decision: "approve".
-Return ONLY valid JSON:
+Return ONLY valid JSON with one entry for EVERY disputed index:
 {
   "decisions": [
     {
@@ -2760,210 +2564,207 @@ Return ONLY valid JSON:
     }
   ]
 }`,
-            },
-            {
-              role: 'user',
-              content: `STUDY CONTEXT:\n${context.slice(0, 5000)}\n\nDISPUTED QUESTIONS & CRITIC REPORTS:\n${JSON.stringify(arbPayload)}`,
-            },
-          ],
-          onSlotsChange: syncSlots,
-          onActiveSlotChange: () => {},
-          onRotationNotice: params.onRotationNotice,
-        });
-
-        const parsedArb = parseJsonResilient<{ decisions?: ArbitratorDecisionItem[] }>(arbRes.content);
-        const decisionById = new Map<string, ArbitratorDecisionItem>();
-        if (Array.isArray(parsedArb?.decisions)) {
-          for (const d of parsedArb.decisions) {
-            const target = disputed[d.index];
-            if (target) decisionById.set(target.id, d);
-          }
-        }
-
-        let reconciledCount = 0;
-        let approvedCount = 0;
-        const rejectedReasons: string[] = [];
-        const rejectedIdsFinal = new Set<string>();
-
-        finalQuestions = finalQuestions
-          .map((q) => {
-            if (!needsArbitrationIds.has(q.id)) return q;
-            const d = decisionById.get(q.id);
-            if (!d) {
-              if (hardRejectedIds.has(q.id)) {
-                rejectedIdsFinal.add(q.id);
-                rejectedReasons.push(
-                  substanceMap.get(q.id)?.reason ||
-                    psychometricMap.get(q.id)?.reason ||
-                    'Ditolak oleh kritikus'
-                );
-                return null;
-              }
-              return q;
-            }
-
-            if (d.decision === 'reject') {
-              rejectedIdsFinal.add(q.id);
-              rejectedReasons.push(d.arbitratorNote || 'Ditolak oleh Arbitrator');
-              return null;
-            }
-
-            if (d.decision === 'reconcile') {
-              reconciledCount++;
-              const nextOpts =
-                Array.isArray(d.options) && d.options.length === q.options.length
-                  ? d.options.map((o) => String(o).trim()).filter(Boolean)
-                  : q.options;
-              const safeOpts = nextOpts.length === q.options.length ? nextOpts : q.options;
-              const nextCorrectIdx =
-                typeof d.correctIndex === 'number' &&
-                d.correctIndex >= 0 &&
-                d.correctIndex < safeOpts.length
-                  ? Math.round(d.correctIndex)
-                  : q.correctIndex;
-              const nextSteps =
-                Array.isArray(d.solutionSteps) && d.solutionSteps.length > 0
-                  ? d.solutionSteps.map(String)
-                  : q.solutionSteps;
-              const nextBullets =
-                Array.isArray(d.explanationBullets) && d.explanationBullets.length > 0
-                  ? d.explanationBullets.map(String)
-                  : q.explanationBullets;
-
-              const updated: QuestionItem = {
-                ...q,
-                question: d.question?.trim() ? d.question.trim() : q.question,
-                options: safeOpts,
-                correctIndex: nextCorrectIdx,
-                solutionSteps: nextSteps,
-                explanationBullets: nextBullets,
-                auditSummary: {
-                  ...(q.auditSummary || {}),
-                  arbitratorSlot: arbRes.usedSlotIndex,
-                  arbitratorDecision: 'reconciled',
-                  arbitratorNote:
-                    d.arbitratorNote || 'Kunci, opsi, dan pembahasan disinkronkan oleh Arbitrator.',
-                },
-              };
-              return sanitizeAndLintQuestion(updated).question;
-            }
-
-            approvedCount++;
-            return {
-              ...q,
-              auditSummary: {
-                ...(q.auditSummary || {}),
-                arbitratorSlot: arbRes.usedSlotIndex,
-                arbitratorDecision: 'approved' as const,
-                arbitratorNote:
-                  d.arbitratorNote || 'Disetujui Arbitrator setelah meninjau catatan kritikus.',
               },
-            };
-          })
-          .filter((item): item is QuestionItem => item !== null);
-
-        // Rebuild rejected questions via Builder (Slot 2) with explicit critic feedback
-        let rebuiltCount = 0;
-        if (rejectedIdsFinal.size > 0) {
-          try {
-            const rebuildRes = await generateSingleQuestionSubBatch({
-              studySet,
-              context: `${context}\n\nPERBAIKAN WAJIB DARI PENGAWAS (hindari kesalahan sebelumnya):\n- ${rejectedReasons.join('\n- ')}`,
-              count: rejectedIdsFinal.size,
-              likertLevel,
-              activeIndicators,
-              targetChecklistItems: targetItems.slice(0, Math.max(1, rejectedIdsFinal.size)),
-              avoidStems: [
-                ...avoidStems,
-                ...finalQuestions.map((q) => q.question),
-              ],
-              leanMode: false,
-              batchLabel: `Rebuild ${rejectedIdsFinal.size} soal ditolak`,
-              slots: liveSlots,
-              activeSlotIndex: roleMap.builder.assignedSlotIndex,
-              model: params.model,
-              slotModelOverrides: params.slotModelOverrides,
-              availableModels: params.availableModels,
-              onSlotsChange: syncSlots,
-              onActiveSlotChange: syncActiveSlot,
-              onRotationNotice: params.onRotationNotice,
-              onTraceEvent: params.onTraceEvent,
-              onStreamUpdate: emitLiveThinkingMerged,
-            });
-            const cleanRebuilt = rebuildRes.questions.map((rq) => ({
-              ...rq,
-              auditSummary: {
-                ...(rq.auditSummary || {}),
-                arbitratorSlot: arbRes.usedSlotIndex,
-                arbitratorDecision: 'rebuilt' as const,
-                arbitratorNote: `Dibuat ulang oleh Builder (Slot ${rebuildRes.usedSlotIndex}) menggantikan soal yang ditolak Arbitrator.`,
+              {
+                role: 'user',
+                content: `STUDY CONTEXT:\n${context.slice(0, 5000)}\n\nDISPUTED QUESTIONS & CRITIC REPORTS:\n${JSON.stringify(arbPayload)}`,
               },
-            }));
-            rebuiltCount = cleanRebuilt.length;
-            finalQuestions = [...finalQuestions, ...cleanRebuilt].slice(0, count);
-          } catch {
-            // If rebuild fails, top up with deterministic fallback so count never breaks
-            const shortfallAfterReject = count - finalQuestions.length;
-            if (shortfallAfterReject > 0) {
-              finalQuestions = [
-                ...finalQuestions,
-                ...buildLocalQuestionsFallback({
-                  studySet,
-                  count: shortfallAfterReject,
-                  likertLevel,
-                  activeIndicators,
-                  targetChecklistItems: targetItems,
-                }),
-              ];
-            }
-          }
-        }
-
-        params.onTraceEvent?.({
-          id: makeTraceId(),
-          timestamp: Date.now(),
-          phase: 'arbitrator',
-          agentRole: 'arbitrator',
-          critiqueVerdict: rejectedIdsFinal.size > 0 ? 'reject' : reconciledCount > 0 ? 'revise' : 'pass',
-          slotIndex: arbRes.usedSlotIndex,
-          modelId: arbRes.modelId,
-          title: `Arbitrator (Slot ${arbRes.usedSlotIndex}): ${reconciledCount} direkonsiliasi · ${rejectedIdsFinal.size} ditolak (${rebuiltCount} dibuat ulang) · ${approvedCount} disetujui`,
-          detail:
-            rejectedReasons.length > 0
-              ? `Alasan penolakan: ${rejectedReasons.join(' | ')}`
-              : 'Seluruh kunci jawaban, pengecoh, dan langkah penyelesaian kini sinkron.',
-          latencyMs: arbRes.latencyMs,
-        });
-      } catch {
-        // Non-blocking arbitrator fallback
-      }
-    } else {
-      // Unanimous pass across all 3 critics
-      finalQuestions = finalQuestions.map((q) =>
-        q.isLocalFallback
-          ? q
-          : {
-              ...q,
-              auditSummary: {
-                ...(q.auditSummary || {}),
-                arbitratorSlot: arbSlot,
-                arbitratorDecision: 'approved',
-                arbitratorNote: 'Lolos mufakat 3 kritikus (Ilmu, Psikometrik, Tata Letak).',
-              },
-            }
-      );
-
-      params.onTraceEvent?.({
-        id: makeTraceId(),
-        timestamp: Date.now(),
-        phase: 'arbitrator',
-        agentRole: 'arbitrator',
-        critiqueVerdict: 'pass',
-        slotIndex: arbSlot,
-        modelId: roleMap.arbitrator.modelId,
-        title: `Arbitrator (Slot ${arbSlot}): Mufakat lolos 100% dari 3 kritikus`,
-        detail: `Seluruh ${aiCandidates.length} soal lolos audit keilmuan, kedalaman Likert, dan keterbacaan manusia tanpa konflik.`,
+            ],
+            onSlotsChange: syncSlots,
+            onActiveSlotChange: () => {},
+            onRotationNotice: params.onRotationNotice,
+          });
+          return {
+            content: res.content,
+            usedSlotIndex: res.usedSlotIndex,
+            modelId: res.modelId,
+            latencyMs: res.latencyMs,
+          };
+        },
+        onSubstanceDone: (info) => {
+          const verdict: GenerationTraceEvent['critiqueVerdict'] =
+            info.unverifiedCount > 0
+              ? 'unverified'
+              : info.rejectCount > 0
+              ? 'reject'
+              : info.reviseCount > 0
+              ? 'revise'
+              : 'pass';
+          params.onTraceEvent?.({
+            id: makeTraceId(),
+            timestamp: Date.now(),
+            phase: 'critic_substance',
+            agentRole: 'substance_critic',
+            critiqueVerdict: verdict,
+            slotIndex: info.usedSlotIndex,
+            modelId: info.modelId,
+            title: `Kritikus Ilmu${tag} (Slot ${info.usedSlotIndex}): ${info.passCount} lulus · ${info.reviseCount} revisi · ${info.rejectCount} tolak${info.unverifiedCount > 0 ? ` · ${info.unverifiedCount} belum terverifikasi` : ''}`,
+            detail:
+              info.notes.length > 0
+                ? info.notes.join('\n')
+                : `Uji buta & pembelaan pengecoh pada ${chunkCandidates.length} soal terverifikasi akurat dan berdasar materi.`,
+            latencyMs: info.latencyMs,
+          });
+        },
+        onPsychometricDone: (info) => {
+          const verdict: GenerationTraceEvent['critiqueVerdict'] =
+            info.unverifiedCount > 0
+              ? 'unverified'
+              : info.rejectCount > 0
+              ? 'reject'
+              : info.reviseCount > 0
+              ? 'revise'
+              : 'pass';
+          params.onTraceEvent?.({
+            id: makeTraceId(),
+            timestamp: Date.now(),
+            phase: 'critic_psychometric',
+            agentRole: 'psychometric_critic',
+            critiqueVerdict: verdict,
+            slotIndex: info.usedSlotIndex,
+            modelId: info.modelId,
+            title: `Psikometrik Bloom & Pengecoh${tag} (Slot ${info.usedSlotIndex}): ${info.passCount} lulus · ${info.reviseCount} revisi · ${info.rejectCount} tolak${info.unverifiedCount > 0 ? ` · ${info.unverifiedCount} belum terverifikasi` : ''}`,
+            detail:
+              info.notes.length > 0
+                ? info.notes.join('\n')
+                : `Kedalaman Likert ${likertLevel}/6 dan daya jebak pengecoh dinyatakan kuat tanpa kebocoran pola.`,
+            latencyMs: info.latencyMs,
+          });
+        },
+        onEditorialDone: (info) => {
+          const verdict: GenerationTraceEvent['critiqueVerdict'] =
+            info.unverifiedCount > 0
+              ? 'unverified'
+              : info.rejectCount > 0
+              ? 'reject'
+              : info.reviseCount > 0
+              ? 'revise'
+              : 'pass';
+          params.onTraceEvent?.({
+            id: makeTraceId(),
+            timestamp: Date.now(),
+            phase: 'critic_editorial',
+            agentRole: 'editorial_critic',
+            critiqueVerdict: verdict,
+            slotIndex: info.usedSlotIndex,
+            modelId: info.modelId,
+            title: `Editor Mata Manusia${tag} (Slot ${info.usedSlotIndex}): ${info.passCount} rapi · ${info.reviseCount} dipoles tata letak${info.unverifiedCount > 0 ? ` · ${info.unverifiedCount} belum terverifikasi` : ''}`,
+            detail:
+              info.notes.length > 0
+                ? info.notes.join('\n')
+                : `Keterbacaan teks, jeda paragraf, dan keselarasan visual terverifikasi nyaman dibaca.`,
+            latencyMs: info.latencyMs,
+          });
+        },
+        onArbitratorDone: (info) => {
+          params.onTraceEvent?.({
+            id: makeTraceId(),
+            timestamp: Date.now(),
+            phase: 'arbitrator',
+            agentRole: 'arbitrator',
+            critiqueVerdict: info.decisionSummaryVerdict,
+            slotIndex: info.usedSlotIndex,
+            modelId: info.modelId,
+            title: `Arbitrator${tag} (Slot ${info.usedSlotIndex}): ${info.notRequiredCount} mufakat · ${info.reconciledCount} direkonsiliasi · ${info.approvedCount} disetujui · ${info.rejectedCount} ditolak${info.unverifiedCount > 0 ? ` · ${info.unverifiedCount} belum terverifikasi` : ''}`,
+            detail:
+              info.rejectedReasons.length > 0
+                ? `Alasan penolakan: ${info.rejectedReasons.join(' | ')}`
+                : info.unverifiedCount > 0
+                ? 'Sebagian hasil audit/arbitrase tidak lengkap atau gagal sehingga ditandai belum terverifikasi (fail-closed).'
+                : 'Seluruh kunci jawaban, pengecoh, dan langkah penyelesaian telah tervalidasi.',
+            latencyMs: info.latencyMs,
+          });
+        },
       });
+    };
+
+    // Process ALL AI candidates in chunks of up to 6 (never silently drop questions > 6!)
+    const auditedById = new Map<string, QuestionItem>();
+    const rejectedIdsAll = new Set<string>();
+    const rejectedReasonsAll: string[] = [];
+
+    for (let offset = 0; offset < aiCandidatesAll.length; offset += 6) {
+      const chunk = aiCandidatesAll.slice(offset, offset + 6);
+      const chunkLabel =
+        aiCandidatesAll.length > 6
+          ? `Batch Audit ${Math.floor(offset / 6) + 1}/${Math.ceil(aiCandidatesAll.length / 6)}`
+          : undefined;
+      const auditRes = await runAuditChunk(chunk, chunkLabel);
+      for (const aq of auditRes.auditedQuestions) {
+        auditedById.set(aq.id, aq);
+      }
+      for (const rq of auditRes.rejectedQuestions) {
+        rejectedIdsAll.add(rq.id);
+      }
+      rejectedReasonsAll.push(...auditRes.rejectedReasons);
+    }
+
+    finalQuestions = finalQuestions
+      .map((q) => {
+        if (q.isLocalFallback) return q;
+        if (rejectedIdsAll.has(q.id)) return null;
+        return auditedById.get(q.id) ?? stampFallbackAudit(q, 'Soal tidak masuk hasil audit akhir.');
+      })
+      .filter((item): item is QuestionItem => item !== null);
+
+    // Rebuild rejected questions via Builder (Slot 2) with critic feedback, then AUDIT the rebuilt questions once!
+    if (rejectedIdsAll.size > 0) {
+      try {
+        const rebuildRes = await generateSingleQuestionSubBatch({
+          studySet,
+          context: `${context}\n\nPERBAIKAN WAJIB DARI PENGAWAS (hindari kesalahan sebelumnya):\n- ${rejectedReasonsAll.join('\n- ')}`,
+          count: rejectedIdsAll.size,
+          likertLevel,
+          activeIndicators,
+          targetChecklistItems: targetItems.slice(0, Math.max(1, rejectedIdsAll.size)),
+          avoidStems: [...avoidStems, ...finalQuestions.map((q) => q.question)],
+          leanMode: false,
+          batchLabel: `Rebuild ${rejectedIdsAll.size} soal ditolak`,
+          slots: liveSlots,
+          activeSlotIndex: roleMap.builder.assignedSlotIndex,
+          model: params.model,
+          slotModelOverrides: params.slotModelOverrides,
+          availableModels: params.availableModels,
+          onSlotsChange: syncSlots,
+          onActiveSlotChange: syncActiveSlot,
+          onRotationNotice: params.onRotationNotice,
+          onTraceEvent: params.onTraceEvent,
+          onStreamUpdate: emitLiveThinkingMerged,
+        });
+
+        const lintedRebuilt = rebuildRes.questions.map((rq) => sanitizeAndLintQuestion(rq).question);
+        if (lintedRebuilt.length > 0) {
+          const rebuiltAudit = await runAuditChunk(lintedRebuilt, 'Audit Rebuild');
+          const verifiedRebuilt = rebuiltAudit.auditedQuestions.map((aq) => {
+            const notePrefix = `Hasil rebuild Builder (Slot ${rebuildRes.usedSlotIndex}) pengganti soal ditolak. `;
+            const nextSummary = normalizeAuditSummary({
+              ...(aq.auditSummary || {}),
+              arbitratorNote: `${notePrefix}${aq.auditSummary?.arbitratorNote || ''}`.trim(),
+            });
+            return { ...aq, auditSummary: nextSummary };
+          });
+          finalQuestions = [...finalQuestions, ...verifiedRebuilt].slice(0, count);
+        }
+      } catch {
+        // Handled below by deterministic fallback top-up
+      }
+
+      const shortfallAfterRebuild = count - finalQuestions.length;
+      if (shortfallAfterRebuild > 0) {
+        const fallbackFill = buildLocalQuestionsFallback({
+          studySet,
+          count: shortfallAfterRebuild,
+          likertLevel,
+          activeIndicators,
+          targetChecklistItems: targetItems,
+        }).map((fq) =>
+          stampFallbackAudit(
+            fq,
+            'Cadangan Lokal pengganti soal yang ditolak/gagal rebuild — berstatus belum terverifikasi.'
+          )
+        );
+        finalQuestions = [...finalQuestions, ...fallbackFill];
+      }
     }
   }
 
@@ -3060,12 +2861,19 @@ Return ONLY valid JSON:
                   ...q,
                   correctIndex: nextIdx,
                   verificationDerivation: audit.note || q.verificationDerivation,
+                  auditSummary: q.auditSummary ? normalizeAuditSummary(q.auditSummary) : undefined,
                 };
               }
             } else if (audit.validIndices.length > 1) {
               return {
                 ...q,
                 verificationDerivation: `[Uniqueness Warning: ${audit.validIndices.length} opsi berpotensi gramatikal] ${audit.note || ''}`.trim(),
+                auditSummary: normalizeAuditSummary({
+                  ...(q.auditSummary || {}),
+                  substanceVerdict: 'revise',
+                  arbitratorDecision: 'unverified',
+                  arbitratorNote: `Peringatan Cek Grammar: ${audit.validIndices.length} opsi berpotensi gramatikal — perlu tinjauan.`,
+                }),
               };
             }
             return q;
@@ -3179,6 +2987,19 @@ Return ONLY valid JSON:
                 ...q,
                 correctIndex: chk.passageSupportedIndex,
                 verificationDerivation: chk.note || q.verificationDerivation,
+                auditSummary: q.auditSummary ? normalizeAuditSummary(q.auditSummary) : undefined,
+              };
+            }
+            if (hasDefensible) {
+              return {
+                ...q,
+                verificationDerivation: `${chk.note || q.verificationDerivation || ''} [Perhatian: pengecoh masih dapat dibela dari teks]`.trim(),
+                auditSummary: normalizeAuditSummary({
+                  ...(q.auditSummary || {}),
+                  substanceVerdict: 'revise',
+                  arbitratorDecision: 'unverified',
+                  arbitratorNote: 'Pengecoh masih dapat dibela berdasarkan teks bacaan — berstatus belum terverifikasi.',
+                }),
               };
             }
             return chk.note
@@ -4447,7 +4268,15 @@ Return ONLY valid JSON:
     usedSlotIndex: result.usedSlotIndex,
     modelId: result.modelId,
     modelThinking: result.thinking,
-  }).map((q) => ({ ...q, isRemedial: true }));
+  }).map((q) => ({
+    ...q,
+    isRemedial: true,
+    auditSummary: normalizeAuditSummary({
+      ...(q.auditSummary || {}),
+      arbitratorDecision: 'unverified',
+      arbitratorNote: 'Soal latihan remedial Weak-Spot Drill (belum melalui audit 3 kritikus).',
+    }),
+  }));
 
   if (normalized.length === 0) {
     throw new Error('Gagal membangkitkan soal Weak-Spot Drill.');

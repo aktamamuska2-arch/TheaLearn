@@ -3,12 +3,25 @@ import {
   CoarenaModel,
   ExamSession,
   FeedbackLogEntry,
+  QuestionItem,
   ResearchProject,
   SlotModelOverrides,
   StudySet,
   UiLanguage,
 } from '../types';
 import { CATALOG_STUDY_SETS } from '../data/catalogSets';
+import { normalizeAuditSummary } from './questionAudit';
+
+function normalizeQuestionListAudit(items: unknown): QuestionItem[] {
+  if (!Array.isArray(items)) return [];
+  return items.map((item) => {
+    const q = item as QuestionItem;
+    if (!q || typeof q !== 'object') return q;
+    return q.auditSummary
+      ? { ...q, auditSummary: normalizeAuditSummary(q.auditSummary) }
+      : q;
+  });
+}
 
 const KEYS = {
   STUDY_SETS: 'thealearn_study_sets_v1',
@@ -82,7 +95,20 @@ export function loadStudySets(): StudySet[] {
         : 'auto',
     optionCount: s.optionCount === 5 ? 5 : 4,
     mindMap: s.mindMap ?? null,
-    mistakes: Array.isArray(s.mistakes) ? s.mistakes : [],
+    questions: normalizeQuestionListAudit(s.questions),
+    mistakes: Array.isArray(s.mistakes)
+      ? s.mistakes.map((m) =>
+          m?.question?.auditSummary
+            ? {
+                ...m,
+                question: {
+                  ...m.question,
+                  auditSummary: normalizeAuditSummary(m.question.auditSummary),
+                },
+              }
+            : m
+        )
+      : [],
     weakSpotAnalysis: s.weakSpotAnalysis ?? null,
     barBaseTarget: typeof s.barBaseTarget === 'number' && s.barBaseTarget > 0 ? s.barBaseTarget : 20,
     barCompleted: typeof s.barCompleted === 'number' ? s.barCompleted : 0,
@@ -198,7 +224,12 @@ export function saveFeedbackLogs(logs: FeedbackLogEntry[]): void {
 }
 
 export function loadExamHistory(): ExamSession[] {
-  return safeRead<ExamSession[]>(KEYS.EXAM_HISTORY, []);
+  const exams = safeRead<ExamSession[]>(KEYS.EXAM_HISTORY, []);
+  if (!Array.isArray(exams)) return [];
+  return exams.map((ex) => ({
+    ...ex,
+    questions: normalizeQuestionListAudit(ex.questions),
+  }));
 }
 
 export function saveExamHistory(exams: ExamSession[]): void {
