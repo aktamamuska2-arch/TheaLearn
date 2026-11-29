@@ -52,6 +52,19 @@ function safeWrite(key: string, value: unknown): void {
   }
 }
 
+const VALID_SUBJECT_FOCUSES = new Set([
+  'general',
+  'chemistry',
+  'english',
+  'mathematics',
+  'physics',
+  'biology',
+  'indonesian',
+  'history',
+  'economics',
+  'upcoming',
+]);
+
 export function loadStudySets(): StudySet[] {
   const saved = safeRead<StudySet[] | null>(KEYS.STUDY_SETS, null);
   if (!saved || !Array.isArray(saved) || saved.length === 0) {
@@ -59,6 +72,15 @@ export function loadStudySets(): StudySet[] {
   }
   return saved.map((s) => ({
     ...s,
+    subjectFocus:
+      s.subjectFocus && VALID_SUBJECT_FOCUSES.has(s.subjectFocus)
+        ? s.subjectFocus
+        : 'general',
+    explanationLanguage:
+      s.explanationLanguage === 'id' || s.explanationLanguage === 'en' || s.explanationLanguage === 'auto'
+        ? s.explanationLanguage
+        : 'auto',
+    optionCount: s.optionCount === 5 ? 5 : 4,
     mindMap: s.mindMap ?? null,
     mistakes: Array.isArray(s.mistakes) ? s.mistakes : [],
     weakSpotAnalysis: s.weakSpotAnalysis ?? null,
@@ -67,6 +89,7 @@ export function loadStudySets(): StudySet[] {
     barRemedialAdded: typeof s.barRemedialAdded === 'number' ? s.barRemedialAdded : 0,
     barChecklistStatuses: s.barChecklistStatuses && typeof s.barChecklistStatuses === 'object' ? s.barChecklistStatuses : {},
     completedStarChecklists: Array.isArray(s.completedStarChecklists) ? s.completedStarChecklists : [],
+    feynmanSessions: s.feynmanSessions && typeof s.feynmanSessions === 'object' ? s.feynmanSessions : {},
   }));
 }
 
@@ -138,7 +161,11 @@ export function saveActiveSlotIndex(slotIndex: number): void {
 }
 
 export function loadSelectedModel(): string {
-  return safeRead<string>(KEYS.SELECTED_MODEL, 'ministral-3-3b');
+  const saved = safeRead<string>(KEYS.SELECTED_MODEL, 'gpt-6-luna');
+  if (!saved || saved === 'ministral-3-3b') {
+    return 'gpt-6-luna';
+  }
+  return saved;
 }
 
 export function saveSelectedModel(modelId: string): void {

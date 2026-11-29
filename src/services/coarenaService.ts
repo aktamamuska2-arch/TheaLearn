@@ -1,12 +1,26 @@
 import {
+  ActivePassiveRewriteConfig,
   ApiKeySlot,
+  CategoricalMatrixConfig,
   CoarenaModel,
+  EnglishSkillKind,
+  ErrorCorrectionConfig,
+  FeynmanDiagnosisStatus,
+  FeynmanEvaluation,
+  FeynmanTurn,
   FlashcardItem,
   GenerationTraceEvent,
   LikertLevel,
   MindMapData,
   MistakeRecord,
+  MochiChatMessage,
+  QuestionAuditSummary,
   QuestionItem,
+  QuestionType,
+  ReadingEvidenceAnchor,
+  ReadingPassageData,
+  ReadingSkillTag,
+  RewriteEvaluationResult,
   ScientificGraphSpec,
   SlotModelOverrides,
   StudyGuideChecklistItem,
@@ -14,11 +28,30 @@ import {
   StudyGuideSection,
   StudyLanguage,
   StudySet,
+  SubjectFocus,
   TutorMessage,
   VariabilityIndicatorId,
   WeakSpotAnalysis,
 } from '../types';
 import { getLikertMeta, VARIABILITY_INDICATORS } from '../constants/variability';
+import { getMisconceptionLabel } from '../constants/misconceptions';
+import { resolveSixRoleAssignments, SIX_AGENT_ROLES } from '../constants/agentRoles';
+import { buildHumanScreenPreview, sanitizeAndLintQuestion } from '../utils/questionLayoutLinter';
+import {
+  applyDeterministicChemistrySpec,
+  ChemistryScenarioSpec,
+} from '../utils/chemistryEngine';
+import {
+  applyDeterministicEnglishSpec,
+  EnglishScenarioSpec,
+  evaluateActivePassiveRewrite,
+  verifyPassiveUniquenessLocally,
+} from '../utils/englishEngine';
+import {
+  formatCorrectAnswerSummary,
+  formatUserAnswerSummary,
+  shuffleStringArrayDeterministic,
+} from '../utils/questionHelpers';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 import {
   extractThinkingFromRaw,
@@ -285,10 +318,9 @@ async function readSseChatResponse(params: {
         const choice = parsed.choices?.[0];
         const delta = choice?.delta || choice?.message;
         if (delta) {
-          if (typeof delta.reasoning_content === 'string') {
+          if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
             reasoning += delta.reasoning_content;
-          }
-          if (typeof delta.reasoning === 'string') {
+          } else if (typeof delta.reasoning === 'string' && delta.reasoning.length > 0) {
             reasoning += delta.reasoning;
           }
           if (typeof delta.content === 'string') {
@@ -315,7 +347,7 @@ export async function callCoarenaWithFailover({
   model,
   slotModelOverrides,
   availableModels,
-  allowModelFallback = true,
+  allowModelFallback = false,
   preferLightweightFallback = false,
   messages,
   temperature = 0.7,
@@ -606,6 +638,17 @@ export async function callCoarenaWithFailover({
 
         const failureKind = isQuotaOrAuthFailure(response.status, errMsg);
 
+        onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'error',
+          slotIndex: candidate.slotIndex,
+          modelId: effectiveModel,
+          title: `Slot ${candidate.slotIndex} (${effectiveModel}) HTTP ${response.status}`,
+          detail: errMsg.slice(0, 220),
+          latencyMs,
+        });
+
         if (failureKind) {
           workingSlots = workingSlots.map((s) =>
             s.slotIndex === candidate.slotIndex
@@ -632,7 +675,7 @@ export async function callCoarenaWithFailover({
           continue;
         }
 
-        // Model-specific 400/404/422 error -> rotate slot or try fallback model
+        // Model-specific 400/404/422 error -> rotate slot
         if (i < ordered.length - 1) {
           const nextCandidate = ordered[i + 1];
           onRotationNotice?.(
@@ -922,26 +965,118 @@ function retrieveMaterialContextForChecklist(
     .join('\n\n');
 }
 
-function buildLanguageInstruction(lang: StudyLanguage): string {
+function buildLanguageInstruction(
+  lang: StudyLanguage,
+  explanationLang?: StudyLanguage,
+  subjectFocus?: SubjectFocus
+): string {
+  const effectiveExpl =
+    explanationLang && explanationLang !== 'auto'
+      ? explanationLang
+      : subjectFocus === 'english' && lang === 'auto'
+      ? 'id'
+      : lang;
+
+  if (subjectFocus === 'english') {
+    const explDirective =
+      effectiveExpl === 'en'
+        ? 'Write solutionSteps, explanationBullets, glossaryTerms[].definition, and tutor guidance in clear English.'
+        : 'Write ALL solutionSteps, explanationBullets, glossaryTerms[].definition, and tutor guidance in clear Indonesian (Bahasa Indonesia), while keeping English grammar/reading stems, passages, and options in natural academic English.';
+    return `For Bahasa Inggris (English), ALL question stems, reading passages, options, and target English sentences MUST be in natural academic English. ${explDirective}`;
+  }
+
+  let base = '';
   if (lang === 'id') {
-    return 'Gunakan Bahasa Indonesia akademis yang jelas dan natural untuk seluruh soal, opsi, istilah glosarium, dan pembahasan.';
+    base = 'Gunakan Bahasa Indonesia akademis yang jelas dan natural untuk seluruh soal, opsi, dan bacaan.';
+  } else if (lang === 'en') {
+    base = 'Use clear, natural academic English for all questions, options, and reading passages.';
+  } else {
+    base = 'Match the primary language of the user topic/materials (Indonesian if the material/topic is Indonesian, English if English; preserve technical terms naturally).';
   }
-  if (lang === 'en') {
-    return 'Use clear, natural academic English for all questions, options, glossary terms, and explanations.';
+
+  if (explanationLang && explanationLang !== 'auto' && explanationLang !== lang) {
+    base +=
+      explanationLang === 'id'
+        ? ' Write solutionSteps, explanationBullets, and glossaryTerms[].definition in clear Bahasa Indonesia.'
+        : ' Write solutionSteps, explanationBullets, and glossaryTerms[].definition in clear academic English.';
+  } else {
+    base += ' Keep glossary terms and explanations aligned with the same language rule.';
   }
-  return 'Match the primary language of the user topic/materials (Indonesian if the material/topic is Indonesian, English if English; preserve technical terms naturally).';
+  return base;
 }
 
 interface RawAiQuestion {
+  questionType?: QuestionType;
   reasoningScratchpad?: string;
   question?: string;
   options?: unknown[];
   correctIndex?: number;
+  correctIndices?: unknown[];
+  expectedSelectCount?: number;
+  matchingPairs?: unknown[];
+  matchingRightOptions?: unknown[];
+  dragDropConfig?: {
+    slots?: unknown[];
+    tokens?: unknown[];
+  } | null;
+  shortAnswerConfig?: {
+    acceptedAnswers?: unknown[];
+    unit?: string;
+    placeholder?: string;
+    caseSensitive?: boolean;
+    numericTolerance?: number;
+    numericTolerancePercent?: number;
+    requireUnit?: boolean;
+  } | null;
+  matrixConfig?: {
+    columns?: unknown[];
+    rows?: Array<{
+      id?: string;
+      statement?: string;
+      correctColumnIndex?: number;
+      explanation?: string;
+    }>;
+  } | null;
+  rewriteConfig?: Partial<ActivePassiveRewriteConfig> | null;
+  solutionSteps?: unknown[];
   explanationBullets?: unknown[];
   glossaryTerms?: Array<{ term?: string; definition?: string }>;
   appliedIndicators?: VariabilityIndicatorId[];
   coveredChecklistIds?: string[];
   visualGraph?: ScientificGraphSpec | null;
+  chemistrySpec?: ChemistryScenarioSpec | null;
+  englishSpec?: EnglishScenarioSpec | null;
+  englishSkill?: EnglishSkillKind;
+  cueWords?: unknown[];
+  isTrapQuestion?: boolean;
+  readingSkillTag?: ReadingSkillTag;
+  readingPassage?: {
+    title?: string;
+    paragraphs?: Array<{
+      id?: string;
+      label?: string;
+      text?: string;
+      structureRole?: 'issue' | 'arguments_for' | 'arguments_against' | 'conclusion';
+    }>;
+    signalWords?: unknown[];
+  } | null;
+  readingEvidence?: {
+    paragraphIndex?: number;
+    quote?: string;
+    explanation?: string;
+  } | null;
+  errorCorrectionConfig?: {
+    sentenceSegments?: Array<{
+      id?: string;
+      text?: string;
+      isError?: boolean;
+      correction?: string;
+    }>;
+    cueWords?: unknown[];
+  } | null;
+  optionMisconceptions?: Record<string, string>;
+  sourcePageNumber?: number;
+  sourceExcerpt?: string;
 }
 
 function normalizeAiQuestionList(params: {
@@ -959,6 +1094,7 @@ function normalizeAiQuestionList(params: {
   const checklistById = new Map<string, StudyGuideChecklistItem>(
     (params.studySet.studyGuide?.checklist || []).map((item) => [item.id, item])
   );
+  const desiredOptionCount: 4 | 5 = params.studySet.optionCount === 5 ? 5 : 4;
 
   const normalized: QuestionItem[] = [];
 
@@ -966,17 +1102,266 @@ function normalizeAiQuestionList(params: {
     const qText = String(raw?.question || '').trim();
     if (qText.length < 8) return;
 
-    const opts = Array.isArray(raw.options)
-      ? raw.options
-          .map((o) => String(o ?? '').trim())
-          .filter(Boolean)
-          .slice(0, 4)
-      : [];
-    if (opts.length < 2) return;
-    while (opts.length < 4) opts.push(`Pilihan ${opts.length + 1}`);
+    const qId = `q-ai-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
 
-    const rawIdx = typeof raw.correctIndex === 'number' ? Math.round(raw.correctIndex) : 0;
-    const correctIdx = rawIdx >= 0 && rawIdx <= 3 ? rawIdx : 0;
+    // Determine candidate question type
+    let declaredType: QuestionType = 'single_choice';
+    if (
+      raw.questionType &&
+      [
+        'single_choice',
+        'multiple_choice',
+        'matching',
+        'drag_drop',
+        'short_answer',
+        'categorical_matrix',
+        'active_passive_rewrite',
+      ].includes(raw.questionType)
+    ) {
+      declaredType = raw.questionType;
+    } else if (
+      raw.rewriteConfig &&
+      raw.rewriteConfig.sourceSentence &&
+      raw.rewriteConfig.expectedAnswer
+    ) {
+      declaredType = 'active_passive_rewrite';
+    } else if (
+      raw.matrixConfig &&
+      Array.isArray(raw.matrixConfig.rows) &&
+      raw.matrixConfig.rows.length >= 2
+    ) {
+      declaredType = 'categorical_matrix';
+    } else if (Array.isArray(raw.matchingPairs) && raw.matchingPairs.length >= 2) {
+      declaredType = 'matching';
+    } else if (
+      raw.dragDropConfig &&
+      Array.isArray(raw.dragDropConfig.slots) &&
+      raw.dragDropConfig.slots.length >= 1
+    ) {
+      declaredType = 'drag_drop';
+    } else if (
+      raw.shortAnswerConfig &&
+      Array.isArray(raw.shortAnswerConfig.acceptedAnswers) &&
+      raw.shortAnswerConfig.acceptedAnswers.length >= 1
+    ) {
+      declaredType = 'short_answer';
+    } else if (Array.isArray(raw.correctIndices) && raw.correctIndices.length >= 2) {
+      declaredType = 'multiple_choice';
+    }
+
+    const rawOpts = Array.isArray(raw.options)
+      ? raw.options.map((o) => String(o ?? '').trim()).filter(Boolean)
+      : [];
+
+    let finalType: QuestionType = declaredType;
+    let finalOptions: string[] = [];
+    let finalCorrectIndex = 0;
+    let finalCorrectIndices: number[] | undefined;
+    let finalExpectedSelectCount: number | undefined;
+    let finalMatchingPairs: Array<{ id: string; left: string; right: string }> | undefined;
+    let finalMatchingRights: string[] | undefined;
+    let finalDragDropConfig:
+      | {
+          slots: Array<{ id: string; prompt: string; correctTokenId: string }>;
+          tokens: Array<{ id: string; text: string }>;
+        }
+      | undefined;
+    let finalShortAnswerConfig:
+      | {
+          acceptedAnswers: string[];
+          unit?: string;
+          placeholder?: string;
+          caseSensitive?: boolean;
+          numericTolerance?: number;
+          numericTolerancePercent?: number;
+          requireUnit?: boolean;
+        }
+      | undefined;
+    let finalMatrixConfig: CategoricalMatrixConfig | undefined;
+    let finalRewriteConfig: ActivePassiveRewriteConfig | undefined;
+
+    if (declaredType === 'matching') {
+      const pairs: Array<{ id: string; left: string; right: string }> = [];
+      if (Array.isArray(raw.matchingPairs)) {
+        raw.matchingPairs.forEach((item, pIdx) => {
+          if (item && typeof item === 'object') {
+            const pObj = item as Record<string, unknown>;
+            const left = String(pObj.left || '').trim();
+            const right = String(pObj.right || '').trim();
+            if (left && right) {
+              pairs.push({
+                id: String(pObj.id || `mp-${pIdx + 1}`),
+                left,
+                right,
+              });
+            }
+          }
+        });
+      }
+
+      if (pairs.length >= 2) {
+        finalType = 'matching';
+        finalMatchingPairs = pairs;
+        finalMatchingRights = shuffleStringArrayDeterministic(
+          pairs.map((p) => p.right),
+          qId
+        );
+      } else {
+        finalType = 'single_choice';
+      }
+    } else if (declaredType === 'drag_drop') {
+      const rawSlots = raw.dragDropConfig?.slots;
+      const rawTokens = raw.dragDropConfig?.tokens;
+      const validSlots: Array<{ id: string; prompt: string; correctTokenId: string }> = [];
+      const validTokens: Array<{ id: string; text: string }> = [];
+
+      if (Array.isArray(rawSlots)) {
+        rawSlots.forEach((s, sIdx) => {
+          if (s && typeof s === 'object') {
+            const sObj = s as Record<string, unknown>;
+            const prompt = String(sObj.prompt || '').trim();
+            const correctTokenId = String(sObj.correctTokenId || `tok-${sIdx + 1}`).trim();
+            if (prompt) {
+              validSlots.push({
+                id: String(sObj.id || `slot-${sIdx + 1}`),
+                prompt,
+                correctTokenId,
+              });
+            }
+          }
+        });
+      }
+
+      if (Array.isArray(rawTokens)) {
+        rawTokens.forEach((t, tIdx) => {
+          if (t && typeof t === 'object') {
+            const tObj = t as Record<string, unknown>;
+            const text = String(tObj.text || '').trim();
+            if (text) {
+              validTokens.push({
+                id: String(tObj.id || `tok-${tIdx + 1}`),
+                text,
+              });
+            }
+          }
+        });
+      }
+
+      if (validSlots.length >= 1 && validTokens.length >= validSlots.length) {
+        finalType = 'drag_drop';
+        finalDragDropConfig = {
+          slots: validSlots,
+          tokens: validTokens,
+        };
+      } else {
+        finalType = 'single_choice';
+      }
+    } else if (declaredType === 'short_answer') {
+      const acc = Array.isArray(raw.shortAnswerConfig?.acceptedAnswers)
+        ? raw.shortAnswerConfig!.acceptedAnswers
+            .map((a) => String(a ?? '').trim())
+            .filter(Boolean)
+        : [];
+      if (acc.length >= 1) {
+        finalType = 'short_answer';
+        finalShortAnswerConfig = {
+          acceptedAnswers: acc,
+          unit: raw.shortAnswerConfig?.unit?.trim() || undefined,
+          placeholder: raw.shortAnswerConfig?.placeholder?.trim() || undefined,
+          caseSensitive: Boolean(raw.shortAnswerConfig?.caseSensitive),
+          numericTolerance:
+            typeof raw.shortAnswerConfig?.numericTolerance === 'number'
+              ? raw.shortAnswerConfig.numericTolerance
+              : undefined,
+          numericTolerancePercent:
+            typeof raw.shortAnswerConfig?.numericTolerancePercent === 'number'
+              ? raw.shortAnswerConfig.numericTolerancePercent
+              : params.studySet.subjectFocus === 'chemistry'
+              ? 1
+              : undefined,
+          requireUnit: Boolean(raw.shortAnswerConfig?.requireUnit),
+        };
+      } else {
+        finalType = 'single_choice';
+      }
+    } else if (declaredType === 'multiple_choice') {
+      const opts = rawOpts.length >= 2 ? rawOpts : ['Opsi A', 'Opsi B', 'Opsi C', 'Opsi D'];
+      const rawIndices = Array.isArray(raw.correctIndices)
+        ? raw.correctIndices
+            .map((n) => Math.round(Number(n)))
+            .filter((n) => Number.isFinite(n) && n >= 0 && n < opts.length)
+        : [];
+      const uniqueIndices = Array.from(new Set(rawIndices));
+      if (uniqueIndices.length >= 1) {
+        finalType = 'multiple_choice';
+        finalOptions = opts;
+        finalCorrectIndices = uniqueIndices;
+        finalCorrectIndex = uniqueIndices[0];
+        if (
+          typeof raw.expectedSelectCount === 'number' &&
+          raw.expectedSelectCount > 0 &&
+          raw.expectedSelectCount <= opts.length
+        ) {
+          finalExpectedSelectCount = Math.round(raw.expectedSelectCount);
+        }
+      } else {
+        finalType = 'single_choice';
+      }
+    } else if (declaredType === 'categorical_matrix') {
+      const colsRaw = Array.isArray(raw.matrixConfig?.columns)
+        ? raw.matrixConfig!.columns.map((c) => String(c ?? '').trim()).filter(Boolean)
+        : [];
+      const col0 = colsRaw[0] || 'True';
+      const col1 = colsRaw[1] || 'False';
+      const rowsRaw = Array.isArray(raw.matrixConfig?.rows) ? raw.matrixConfig!.rows : [];
+      const cleanRows = rowsRaw
+        .filter((r) => r && String(r.statement || '').trim().length >= 3)
+        .map((r, rIdx) => ({
+          id: String(r.id || `row-${rIdx + 1}`),
+          statement: String(r.statement || '').trim(),
+          correctColumnIndex: (Number(r.correctColumnIndex) === 1 ? 1 : 0) as 0 | 1,
+          explanation: r.explanation ? String(r.explanation).trim() : undefined,
+        }));
+      if (cleanRows.length >= 2) {
+        finalType = 'categorical_matrix';
+        finalMatrixConfig = { columns: [col0, col1], rows: cleanRows };
+      } else {
+        finalType = 'single_choice';
+      }
+    } else if (declaredType === 'active_passive_rewrite') {
+      const src = String(raw.rewriteConfig?.sourceSentence || '').trim();
+      const exp = String(raw.rewriteConfig?.expectedAnswer || '').trim();
+      if (src.length >= 5 && exp.length >= 5) {
+        finalType = 'active_passive_rewrite';
+        finalRewriteConfig = {
+          direction:
+            raw.rewriteConfig?.direction === 'passive_to_active'
+              ? 'passive_to_active'
+              : 'active_to_passive',
+          sourceSentence: src,
+          targetTense: String(raw.rewriteConfig?.targetTense || 'Simple Present').trim(),
+          expectedAnswer: exp,
+          acceptedVariants: Array.isArray(raw.rewriteConfig?.acceptedVariants)
+            ? raw.rewriteConfig!.acceptedVariants.map((v) => String(v ?? '').trim()).filter(Boolean)
+            : [],
+          allowOptionalByAgent: raw.rewriteConfig?.allowOptionalByAgent !== false,
+          rubricNotes: raw.rewriteConfig?.rubricNotes
+            ? String(raw.rewriteConfig.rubricNotes).trim()
+            : undefined,
+        };
+      } else {
+        finalType = 'single_choice';
+      }
+    }
+
+    // Default or fallback to single_choice
+    if (finalType === 'single_choice') {
+      const opts = [...rawOpts];
+      while (opts.length < desiredOptionCount) opts.push(`Pilihan ${opts.length + 1}`);
+      const rawIdx = typeof raw.correctIndex === 'number' ? Math.round(raw.correctIndex) : 0;
+      finalCorrectIndex = rawIdx >= 0 && rawIdx < desiredOptionCount ? rawIdx : 0;
+      finalOptions = opts.slice(0, desiredOptionCount);
+    }
 
     const applied = Array.isArray(raw.appliedIndicators)
       ? raw.appliedIndicators.filter((id) => validIds.has(id))
@@ -1010,19 +1395,109 @@ function normalizeAiQuestionList(params: {
     const scratchpad =
       typeof raw.reasoningScratchpad === 'string' ? raw.reasoningScratchpad.trim() : undefined;
 
-    const bullets = Array.isArray(raw.explanationBullets)
+    const rawBullets = Array.isArray(raw.explanationBullets)
       ? raw.explanationBullets.map((b) => String(b ?? '').trim()).filter(Boolean)
       : [];
-    if (bullets.length === 0 && scratchpad) {
-      bullets.push(scratchpad.slice(0, 280));
+    if (rawBullets.length === 0 && scratchpad) {
+      rawBullets.push(scratchpad.slice(0, 280));
     }
 
-    normalized.push({
-      id: `q-ai-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+    // Solution steps (Cara Penyelesaian)
+    let steps = Array.isArray(raw.solutionSteps)
+      ? raw.solutionSteps.map((s) => String(s ?? '').trim()).filter(Boolean)
+      : [];
+    if (steps.length === 0) {
+      if (scratchpad) {
+        steps = [scratchpad];
+      } else if (rawBullets.length > 0) {
+        steps = rawBullets.slice(0, 3);
+      }
+    }
+
+    const parsedPassage: ReadingPassageData | undefined =
+      raw.readingPassage &&
+      Array.isArray(raw.readingPassage.paragraphs) &&
+      raw.readingPassage.paragraphs.length > 0
+        ? {
+            title: raw.readingPassage.title ? String(raw.readingPassage.title).trim() : undefined,
+            paragraphs: raw.readingPassage.paragraphs
+              .filter((p) => p && String(p.text || '').trim().length > 0)
+              .map((p, pIdx) => ({
+                id: String(p.id || `p-${pIdx + 1}`),
+                label: p.label ? String(p.label).trim() : `Paragraf ${pIdx + 1}`,
+                text: String(p.text || '').trim(),
+                structureRole: p.structureRole,
+              })),
+            signalWords: Array.isArray(raw.readingPassage.signalWords)
+              ? raw.readingPassage.signalWords.map((s) => String(s ?? '').trim()).filter(Boolean)
+              : undefined,
+          }
+        : undefined;
+
+    const parsedEvidence: ReadingEvidenceAnchor | undefined =
+      raw.readingEvidence && String(raw.readingEvidence.quote || '').trim().length > 0
+        ? {
+            paragraphIndex:
+              typeof raw.readingEvidence.paragraphIndex === 'number' &&
+              raw.readingEvidence.paragraphIndex >= 1
+                ? Math.round(raw.readingEvidence.paragraphIndex)
+                : 1,
+            quote: String(raw.readingEvidence.quote).trim(),
+            explanation: raw.readingEvidence.explanation
+              ? String(raw.readingEvidence.explanation).trim()
+              : undefined,
+          }
+        : undefined;
+
+    const parsedErrorCorrection: ErrorCorrectionConfig | undefined =
+      raw.errorCorrectionConfig &&
+      Array.isArray(raw.errorCorrectionConfig.sentenceSegments) &&
+      raw.errorCorrectionConfig.sentenceSegments.length > 0
+        ? {
+            sentenceSegments: raw.errorCorrectionConfig.sentenceSegments
+              .filter((s) => s && String(s.text || '').trim().length > 0)
+              .map((s, sIdx) => ({
+                id: String(s.id || `seg-${sIdx + 1}`),
+                text: String(s.text || '').trim(),
+                isError: Boolean(s.isError),
+                correction: s.correction ? String(s.correction).trim() : undefined,
+              })),
+            cueWords: Array.isArray(raw.errorCorrectionConfig.cueWords)
+              ? raw.errorCorrectionConfig.cueWords.map((c) => String(c ?? '').trim()).filter(Boolean)
+              : undefined,
+          }
+        : undefined;
+
+    const parsedOptionMisconceptions: Record<number, string> | undefined =
+      raw.optionMisconceptions && typeof raw.optionMisconceptions === 'object'
+        ? Object.entries(raw.optionMisconceptions).reduce<Record<number, string>>(
+            (acc, [k, v]) => {
+              const idxNum = Number(k);
+              if (Number.isFinite(idxNum) && typeof v === 'string' && v.trim()) {
+                acc[idxNum] = v.trim();
+              }
+              return acc;
+            },
+            {}
+          )
+        : undefined;
+
+    const baseQuestion: QuestionItem = {
+      id: qId,
+      questionType: finalType,
       question: qText,
-      options: [opts[0], opts[1], opts[2], opts[3]],
-      correctIndex: correctIdx,
-      explanationBullets: bullets,
+      options: finalOptions,
+      correctIndex: finalCorrectIndex,
+      correctIndices: finalCorrectIndices,
+      expectedSelectCount: finalExpectedSelectCount,
+      matchingPairs: finalMatchingPairs,
+      matchingRightOptions: finalMatchingRights,
+      dragDropConfig: finalDragDropConfig,
+      shortAnswerConfig: finalShortAnswerConfig,
+      matrixConfig: finalMatrixConfig,
+      rewriteConfig: finalRewriteConfig,
+      solutionSteps: steps.length > 0 ? steps : undefined,
+      explanationBullets: rawBullets,
       glossaryTerms: Array.isArray(raw.glossaryTerms)
         ? raw.glossaryTerms
             .filter((g) => g && g.term && g.definition)
@@ -1031,16 +1506,93 @@ function normalizeAiQuestionList(params: {
       difficultyLikert: params.likertLevel,
       activeIndicators: applied.length > 0 ? applied : params.activeIndicators.slice(0, 4),
       visualGraph: validGraph,
+      subjectFocus: params.studySet.subjectFocus || 'general',
+      englishSkill: raw.englishSkill,
+      cueWords: Array.isArray(raw.cueWords)
+        ? raw.cueWords.map((c) => String(c ?? '').trim()).filter(Boolean)
+        : undefined,
+      isTrapQuestion: Boolean(raw.isTrapQuestion),
+      readingSkillTag: raw.readingSkillTag,
+      readingPassage: parsedPassage,
+      readingEvidence: parsedEvidence,
+      errorCorrectionConfig: parsedErrorCorrection,
+      optionMisconceptions: parsedOptionMisconceptions,
       coarenaRequestId: params.requestId,
       generatedBySlot: params.usedSlotIndex,
       modelId: params.modelId,
       userAnswerIndex: null,
+      userSelectedIndices: null,
+      userMatchingAnswers: null,
+      userDragDropAnswers: null,
+      userShortAnswer: null,
+      userMatrixAnswers: null,
+      userRewriteAnswer: null,
+      rewriteEvaluation: null,
+      userIsCorrect: null,
       userRating: null,
       coveredChecklistIds: resolvedChecklistIds,
       coveredChecklistLabels: resolvedChecklistLabels,
+      sourcePageNumber:
+        typeof raw.sourcePageNumber === 'number' && raw.sourcePageNumber >= 1
+          ? Math.round(raw.sourcePageNumber)
+          : undefined,
+      sourceExcerpt:
+        typeof raw.sourceExcerpt === 'string' && raw.sourceExcerpt.trim()
+          ? raw.sourceExcerpt.trim().slice(0, 260)
+          : undefined,
+      sourceMaterialId:
+        params.studySet.materials.length === 1
+          ? params.studySet.materials[0].id
+          : params.studySet.materials.find((m) => m.hasNativeBinary)?.id ||
+            params.studySet.materials[0]?.id,
       reasoningScratchpad: scratchpad || undefined,
       modelThinking: params.modelThinking?.trim() || undefined,
-    });
+    };
+
+    let finalQuestion = baseQuestion;
+    if (
+      (params.studySet.subjectFocus === 'chemistry' || raw.chemistrySpec) &&
+      raw.chemistrySpec &&
+      typeof raw.chemistrySpec === 'object'
+    ) {
+      try {
+        finalQuestion = applyDeterministicChemistrySpec(
+          baseQuestion,
+          raw.chemistrySpec,
+          params.likertLevel
+        );
+      } catch {
+        finalQuestion = baseQuestion;
+      }
+    } else if (
+      params.studySet.subjectFocus === 'english' ||
+      raw.englishSpec ||
+      baseQuestion.readingPassage ||
+      baseQuestion.errorCorrectionConfig
+    ) {
+      try {
+        finalQuestion = applyDeterministicEnglishSpec(
+          baseQuestion,
+          raw.englishSpec,
+          params.likertLevel,
+          desiredOptionCount
+        );
+      } catch {
+        finalQuestion = baseQuestion;
+      }
+    }
+
+    finalQuestion.auditSummary = {
+      ...(finalQuestion.auditSummary || {}),
+      architectTopic: resolvedChecklistLabels?.[0],
+      builderSlot: params.usedSlotIndex,
+      builderModel: params.modelId,
+    };
+
+    const linted = sanitizeAndLintQuestion(finalQuestion);
+    if (linted.criticalDefects.length === 0) {
+      normalized.push(linted.question);
+    }
   });
 
   return normalized;
@@ -1103,12 +1655,13 @@ async function generateSingleQuestionSubBatch(params: {
     ? `{
   "questions": [
     {
-      "reasoningScratchpad": "1 sentence proving why the answer is uniquely correct",
-      "question": "Clear question stem",
-      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "questionType": "single_choice",
+      "question": "Pertanyaan singkat jelas...",
+      "options": ["Opsi A", "Opsi B", "Opsi C", "Opsi D"],
       "correctIndex": 0,
-      "explanationBullets": ["Why the answer is correct", "Why key distractor fails"],
-      "glossaryTerms": [{ "term": "keyword", "definition": "short definition" }],
+      "solutionSteps": ["Langkah 1: ...", "Langkah 2: ..."],
+      "explanationBullets": ["Inti konsep..."],
+      "glossaryTerms": [{ "term": "istilah", "definition": "definisi" }],
       "appliedIndicators": ["bloom_depth"],
       "coveredChecklistIds": ["chk-1"]
     }
@@ -1117,29 +1670,119 @@ async function generateSingleQuestionSubBatch(params: {
     : `{
   "questions": [
     {
-      "reasoningScratchpad": "Brief 1-2 sentence verification proving the unique right option",
-      "question": "Question text...",
-      "options": ["Option 1", "Option 2", "Option 3", "Option 4"],
+      "questionType": "single_choice",
+      "question": "Soal pilihan ganda satu jawaban benar...",
+      "options": ["Opsi A", "Opsi B", "Opsi C", "Opsi D"],
       "correctIndex": 0,
-      "explanationBullets": [
-        "Concise point 1 explaining why the correct answer works",
-        "Concise point 2 contrasting key mechanism or misconception"
+      "solutionSteps": [
+        "Langkah 1: Identifikasi variabel atau konsep inti dari materi...",
+        "Langkah 2: Terapkan rumus/prinsip kerja...",
+        "Langkah 3: Simpulkan bahwa Opsi A adalah jawaban yang tepat dan singkirkan pengecoh."
       ],
-      "glossaryTerms": [
-        { "term": "exact keyword in question or explanation", "definition": "1-2 sentence definition" }
-      ],
-      "appliedIndicators": ["bloom_depth", "scenario_framing"],
+      "explanationBullets": ["Inti konsep mengapa jawaban ini benar", "Mengapa pengecoh utama salah"],
+      "glossaryTerms": [{ "term": "istilah", "definition": "definisi singkat" }],
+      "appliedIndicators": ["bloom_depth"],
       "coveredChecklistIds": ["chk-1"],
+      "sourcePageNumber": 1,
+      "sourceExcerpt": "Short verbatim phrase from the material page",
       "visualGraph": null
+    },
+    {
+      "questionType": "multiple_choice",
+      "question": "Pilih SEMUA pernyataan yang benar mengenai...",
+      "options": ["Pernyataan 1", "Pernyataan 2", "Pernyataan 3", "Pernyataan 4"],
+      "correctIndex": 0,
+      "correctIndices": [0, 2],
+      "solutionSteps": [
+        "Langkah 1: Verifikasi Pernyataan 1 (Benar karena...)",
+        "Langkah 2: Evaluasi Pernyataan 2 (Salah karena...)",
+        "Langkah 3: Verifikasi Pernyataan 3 (Benar karena...)"
+      ],
+      "explanationBullets": ["Pernyataan 1 dan 3 benar berdasar materi..."],
+      "glossaryTerms": [{ "term": "istilah", "definition": "definisi" }]
+    },
+    {
+      "questionType": "matching",
+      "question": "Jodohkan istilah di kolom kiri dengan pasangan yang tepat di kolom kanan:",
+      "options": [],
+      "correctIndex": 0,
+      "matchingPairs": [
+        { "id": "p1", "left": "Istilah 1", "right": "Deskripsi 1" },
+        { "id": "p2", "left": "Istilah 2", "right": "Deskripsi 2" },
+        { "id": "p3", "left": "Istilah 3", "right": "Deskripsi 3" }
+      ],
+      "solutionSteps": ["Langkah 1: Pasangkan Istilah 1...", "Langkah 2: Pasangkan Istilah 2..."],
+      "explanationBullets": ["Setiap pasangan menghubungkan konsep inti dengan definisinya."]
+    },
+    {
+      "questionType": "drag_drop",
+      "question": "Seret atau tempatkan istilah yang tepat ke dalam bagian rumpang berikut:",
+      "options": [],
+      "correctIndex": 0,
+      "dragDropConfig": {
+        "slots": [
+          { "id": "s1", "prompt": "Pada proses awal, terjadi [ ____ ].", "correctTokenId": "t1" },
+          { "id": "s2", "prompt": "Selanjutnya dihasilkan [ ____ ].", "correctTokenId": "t2" }
+        ],
+        "tokens": [
+          { "id": "t1", "text": "Jawaban Slot 1" },
+          { "id": "t2", "text": "Jawaban Slot 2" },
+          { "id": "t3", "text": "Pengecoh" }
+        ]
+      },
+      "solutionSteps": ["Langkah 1: Slot 1 memerlukan...", "Langkah 2: Slot 2 memerlukan..."],
+      "explanationBullets": ["Penjelasan alur rumpang secara konseptual."]
+    },
+    {
+      "questionType": "short_answer",
+      "question": "Berapakah hasil perhitungan... / Sebutkan istilah tepat untuk...",
+      "options": [],
+      "correctIndex": 0,
+      "shortAnswerConfig": {
+        "acceptedAnswers": ["12", "12.0"],
+        "unit": "meter",
+        "placeholder": "Ketik jawaban singkat..."
+      },
+      "solutionSteps": ["Langkah 1: Tuliskan rumus...", "Langkah 2: Hitung nilainya..."],
+      "explanationBullets": ["Penurunan matematis atau definisi presisi."]
     }
   ]
 }`;
 
+  const optionCount = studySet.optionCount === 5 ? 5 : 4;
   const systemPrompt = `You are an expert adaptive assessment designer.
-${buildLanguageInstruction(studySet.language)}
+${buildLanguageInstruction(studySet.language, studySet.explanationLanguage, studySet.subjectFocus)}
 
 DIFFICULTY CALIBRATION (Likert ${likertLevel}/6 — ${likertMeta.labelEn}):
 ${likertMeta.shortDescEn}
+
+QUESTION TYPE DIVERSITY (Single-Choice MUST be dominant):
+Generate questions using varied formats while keeping "single_choice" as the MOST FREQUENT format (~50–60% of items):
+1. "single_choice": Pilihan Ganda standar (1 jawaban benar, ${optionCount} opsi). WAJIB DOMINAN terbanyak.
+2. "multiple_choice": Pilihan Ganda Kompleks / MCMA (jawaban benar lebih dari satu, sertakan "correctIndices": [idx1, idx2] dan opsional "expectedSelectCount": 2).
+3. "matching": Menjodohkan (memasangkan item kiri dengan item kanan, 3-4 pasang, sertakan "matchingPairs": [{"id":"p1","left":"...","right":"..."}]).
+4. "drag_drop": Drag and Drop / Menyeret jawaban ke tempat rumpang yang sesuai [ ____ ], sertakan "dragDropConfig": {"slots":[...], "tokens":[...]} dengan 1 token pengecoh tambahan.
+5. "short_answer": Isian Singkat / Cloze (mengetik 1-3 kata atau hasil hitungan tepat, sertakan "shortAnswerConfig": {"acceptedAnswers":["..."]}).${
+    studySet.subjectFocus === 'english'
+      ? `
+6. "categorical_matrix": Tabel Matriks 2 kolom (misal ["True","False"] atau ["Fact","Opinion"]) dengan 3–4 baris pernyataan ("matrixConfig": {"columns":[...],"rows":[{"id":"r1","statement":"...","correctColumnIndex":0,"explanation":"..."}]}).
+7. "active_passive_rewrite": Ubah kalimat Aktif <-> Pasif terbuka ("rewriteConfig": {"direction":"active_to_passive"|"passive_to_active","sourceSentence":"...","targetTense":"...","expectedAnswer":"...","acceptedVariants":["..."],"allowOptionalByAgent":true}).`
+      : ''
+  }
+
+VARIABILITY RATIO RULE:
+- When generating ${count} question(s):
+  - If count == 1: default to "single_choice" or pick an appropriate format.
+  - If count >= 2 and <= 4: generate at least 2 "single_choice" items + 1-2 varied items.
+  - If count >= 5: generate majority (e.g. 3 of 5) as "single_choice" and 2 varied types.
+
+CARA PENYELESAIAN (MANDATORY ON EVERY QUESTION):
+Every question MUST include "solutionSteps": [
+  "Langkah 1: ...",
+  "Langkah 2: ...",
+  "Langkah 3: ..."
+]
+Displaying the clear, concrete step-by-step solving path (e.g., worked calculation formulas, grammar cue-to-tense rule, reading text evidence check, or distractor elimination).
 
 VARIABILITY INDICATORS:
 ${indicatorBlock || '- Ensure clear conceptual variation across questions.'}
@@ -1149,10 +1792,45 @@ OUTPUT FORMAT — Return ONLY a single valid JSON object (no markdown fences, no
 ${schemaExample}
 
 Rules:
-- Exactly 4 options per question. Vary correctIndex across 0, 1, 2, 3.
-- Every glossaryTerms[].term MUST appear in the question or explanationBullets.
+- For "single_choice": provide exactly ${optionCount} options per question. Vary correctIndex across 0..${optionCount - 1}.
+- Every glossaryTerms[].term MUST appear in the question, readingPassage, solutionSteps, or explanationBullets.
 - Keep strings concise so JSON never truncates.
 ${MATH_AND_STABILO_JSON_RULES}${
+    studySet.subjectFocus === 'chemistry'
+      ? `
+CHEMISTRY ENGINE & KATEX MHCHEM RULES (SUBJECT FOCUS = KIMIA):
+- Format ALL chemical formulas, states, ions, arrows, and enthalpy equations using KaTeX mhchem inside $...$ or $$...$$ (e.g., $\\\\ce{CH4(g) + 2O2(g) -> CO2(g) + 2H2O(l)}$ with $\\\\Delta H = -890\\\\text{ kJ}$). Never write plain raw arrows -> outside mhchem.
+- For closely paired or identical syllabus indicators (such as #7 vs #8, #9 vs #10, #29 vs #30, #31 vs #32), ALWAYS vary the reaction scenario, target unknown (e.g. limiting reactant vs remaining mass, or order vs k unit), reaction direction, or questionType so questions never repeat the same angle.
+- Always honor the exact integer Ar values stated in the problem text (do not substitute unrounded values from memory).
+- Whenever a question involves VSEPR/IMF, Stoichiometry MBS, Thermo Energy Diagram, Hess Law, ΔHf°, Bond Energy, Calorimetry, Kinetics Order Table, Order Graph, Maxwell-Boltzmann Collision Theory, or Lab Beaker Comparison, include optional "chemistrySpec" JSON ("AI writes context & parameters, code verifies & renders 3D/SVG/MBS"):
+  * VSEPR: {"topic":"vsepr_imf","vsepr":{"centralZOrSymbol":"N","outerZOrSymbol":"H","outerCount":3,"bondOrderPerOuter":1,"formula":"NH3","hasDirectHOnNOF":true,"askTarget":"geometry"}}
+  * MBS: {"topic":"stoichiometry","stoichiometry":{"equation":"N2 + 3H2 -> 2NH3","species":[{"formula":"N2","coefficient":1,"role":"reactant","initialMoles":2},{"formula":"H2","coefficient":3,"role":"reactant","initialMoles":3},{"formula":"NH3","coefficient":2,"role":"product","initialMoles":0}],"askTargetSpecies":"NH3","askMetric":"remainingMoles"}}
+  * Thermo Diagram: {"topic":"thermo_diagram","thermoDiagram":{"reactionLabel":"A -> B","eReactant":120,"eProduct":50,"eaPeak":180,"askMetric":"deltaH"}}
+  * Hess: {"topic":"hess","hess":{"targetEquation":"C + O2 -> CO2","steps":[{"equation":"C + 1/2O2 -> CO","originalDeltaH":-110,"operation":"keep","factor":1}],"showCycle":true}}
+  * ΔHf°: {"topic":"enthalpy_hf","enthalpyHf":{"reactants":[{"formula":"CH4","coef":1},{"formula":"O2","coef":2,"isFreeElement":true}],"products":[{"formula":"CO2","coef":1},{"formula":"H2O","coef":2}],"dhfMap":{"CH4":-75,"CO2":-394,"H2O":-286}}}
+  * Calorimetry: {"topic":"calorimetry","calorimetry":{"massSolutionG":100,"cSpecificJPerGK":4.2,"deltaT":6.5,"molesReacted":0.05}}
+  * Kinetics Order: {"topic":"kinetics_order","kineticsOrder":{"equation":"A + B -> C","labelA":"A","labelB":"B","experiments":[{"run":1,"concA":0.1,"concB":0.1,"rate":0.02},{"run":2,"concA":0.2,"concB":0.1,"rate":0.08},{"run":3,"concA":0.1,"concB":0.2,"rate":0.04}],"askMetric":"totalOrder"}}
+  * Maxwell-Boltzmann: {"topic":"collision_mb","maxwellBoltzmann":{"title":"Distribusi Energi","temperatureK":300,"eaKj":65,"catalystEaKj":42}}
+  * Lab Beakers: {"topic":"kinetics_lab","labBeakers":{"title":"Perbandingan Laju Reaksi","trials":[{"label":"Tabung 1","reactantFormula":"Zn + HCl","molarity":1,"particleForm":"keping","temperatureC":25},{"label":"Tabung 2","reactantFormula":"Zn + HCl","molarity":2,"particleForm":"serbuk","temperatureC":45,"hasCatalyst":true}]}}`
+      : ''
+  }${
+    studySet.subjectFocus === 'english'
+      ? `
+ENGLISH GRAMMAR (PASSIVE VOICE) & READING DISCUSSION TEXT ENGINE RULES (SUBJECT FOCUS = BAHASA INGGRIS):
+A. GRAMMAR — PASSIVE VOICE & TRAPS:
+- Include "englishSpec": {"skill":"passive_voice","tenseId":"simple_present|present_continuous|simple_past|past_continuous|present_perfect|past_perfect|simple_future|modal|be_going_to|future_perfect","subjectNumber":"singular|plural|first_singular","baseVerbV1":"make","cueWord":"recently","isTrapQuestion":false,"includeProceduralBlocks":true} whenever testing Passive Voice so the deterministic engine builds verified keys, 4-step procedural blocks, and error tags.
+- Provide "optionMisconceptions": {"0":"missing_be","2":"active_wrong_tense","3":"agreement_and_active"} mapping wrong option indices to tags: missing_be | confused_being_been_be | active_wrong_tense | agreement_and_active | subject_verb_agreement | wrong_v3 | wrong_tense | trap_active_voice.
+- Ensure ONLY ONE option in MCQ is grammatically correct in context (never allow two valid options like both "is made" and "was made" without an explicit time cue!).
+- Include occasional intentional ACTIVE VOICE traps (~15% when Likert >= 3) with "isTrapQuestion": true (e.g., "Students ______ renewable energy right now" -> "are exploring", testing active vs passive discrimination).
+- Mix in "active_passive_rewrite", Cloze "short_answer", and "errorCorrectionConfig": {"sentenceSegments":[{"id":"s1","text":"The road","isError":false},{"id":"s2","text":"is build","isError":true,"correction":"was built"}],"cueWords":["last year"]}.
+
+B. READING — DISCUSSION TEXT & QUALITY GUARANTEES:
+- For reading comprehension / discussion text items, ALWAYS embed "readingPassage": {"title":"...","paragraphs":[{"id":"p1","label":"Paragraf 1","text":"...","structureRole":"issue"},{"id":"p2","label":"Paragraf 2","text":"...","structureRole":"arguments_for"},{"id":"p3","label":"Paragraf 3","text":"...","structureRole":"arguments_against"},{"id":"p4","label":"Paragraf 4","text":"...","structureRole":"conclusion"}]} AND "readingEvidence": {"paragraphIndex":2,"quote":"exact verbatim sentence from paragraph 2","explanation":"Why this sentence proves the key"}.
+- Always tag "readingSkillTag": "main_idea" | "explicit" | "inference" | "vocabulary_in_context" | "reference" | "writers_purpose" | "argument_analysis" | "evidence_evaluation" | "perspective" | "conclusion" | "discussion_structure" | "fact_vs_opinion".
+- Ensure every Reading MCQ CANNOT be answered without reading the text (no common-sense giveaways). Distractors must align with clear failure types: too_extreme | opposite_text | out_of_scope | partially_true | unsupported_inference | missed_signal_word | confused_fact_opinion.
+- Mix in "categorical_matrix" with columns ["Fact","Opinion"] or ["True","False"] for Discussion Text evaluation, plus "vocabulary_in_context" definitions in glossaryTerms.`
+      : ''
+  }${
     leanMode
       ? '\n- Do NOT include visualGraph or overly long prose.'
       : '\n- Keep visualGraph as null unless a math/science plot genuinely clarifies the question (allowed chartType: function_plot, cartesian, line_chart, bar_chart, scatter_chart).'
@@ -1166,7 +1844,7 @@ ${MATH_AND_STABILO_JSON_RULES}${
           .join('\n')}`
       : '';
 
-  const userPrompt = `Generate ${count} unique multiple-choice question(s) at Likert ${likertLevel}/6 from this study context:\n\n${params.context.slice(
+  const userPrompt = `Generate ${count} unique question(s) at Likert ${likertLevel}/6 from this study context (ensure single_choice is dominant, varied formats appear, and every question includes step-by-step solutionSteps):\n\n${params.context.slice(
     0,
     leanMode ? 10500 : 18500
   )}${avoidBlock}`;
@@ -1176,12 +1854,13 @@ ${MATH_AND_STABILO_JSON_RULES}${
   params.onTraceEvent?.({
     id: makeTraceId(),
     timestamp: Date.now(),
-    phase: 'dispatch',
+    phase: 'builder',
+    agentRole: 'builder',
     slotIndex: params.activeSlotIndex,
     modelId: resolveModelForSlot(params.activeSlotIndex, params.model, params.slotModelOverrides),
     batchLabel,
-    title: `Mengirim ${batchLabel} (${leanMode ? 'Mode Ringkas' : 'Streaming SSE'})`,
-    detail: `Memulai generasi melalui Slot ${params.activeSlotIndex} pada tingkat kesulitan Likert ${likertLevel}/6.`,
+    title: `Builder menyusun ${batchLabel} (${leanMode ? 'Mode Ringkas' : 'Streaming SSE'})`,
+    detail: `Slot ${params.activeSlotIndex} membuat draf awal pada Likert ${likertLevel}/6 (diawasi 3 Kritikus & Arbitrator).`,
   });
 
   const result = await callCoarenaWithFailover({
@@ -1190,10 +1869,10 @@ ${MATH_AND_STABILO_JSON_RULES}${
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     availableModels: params.availableModels,
-    allowModelFallback: true,
-    preferLightweightFallback: leanMode,
+    allowModelFallback: false,
+    preferLightweightFallback: false,
     temperature: likertLevel >= 4 ? 0.6 : 0.5,
-    maxTokens: leanMode ? 2400 : 3800,
+    maxTokens: leanMode ? 3600 : 6000,
     useJsonMode: true,
     stream: true,
     onStreamUpdate: params.onStreamUpdate,
@@ -1241,12 +1920,12 @@ ${MATH_AND_STABILO_JSON_RULES}${
     const repaired = await repairJsonWithAi<{ questions?: RawAiQuestion[] }>({
       rawText: result.content,
       schemaHint:
-        '{"questions":[{"reasoningScratchpad":"string","question":"string","options":["A","B","C","D"],"correctIndex":0,"explanationBullets":["string"],"glossaryTerms":[{"term":"string","definition":"string"}]}]}',
+        '{"questions":[{"questionType":"single_choice|multiple_choice|matching|drag_drop|short_answer","question":"string","options":["A","B","C","D"],"correctIndex":0,"correctIndices":[0,2],"matchingPairs":[{"id":"p1","left":"...","right":"..."}],"dragDropConfig":{"slots":[{"id":"s1","prompt":"...","correctTokenId":"t1"}],"tokens":[{"id":"t1","text":"..."}]},"shortAnswerConfig":{"acceptedAnswers":["..."],"unit":"..."},"solutionSteps":["Langkah 1: ..."],"explanationBullets":["string"]}]}',
       slots: params.slots,
       preferredSlotIndex: result.usedSlotIndex,
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
-      maxTokens: 2800,
+      maxTokens: 4500,
       onSlotsChange: params.onSlotsChange,
       onActiveSlotChange: params.onActiveSlotChange,
       onRotationNotice: params.onRotationNotice,
@@ -1273,11 +1952,12 @@ ${MATH_AND_STABILO_JSON_RULES}${
   params.onTraceEvent?.({
     id: makeTraceId(),
     timestamp: Date.now(),
-    phase: normalized.length > 0 ? 'complete' : 'parse_repair',
+    phase: normalized.length > 0 ? 'builder' : 'parse_repair',
+    agentRole: 'builder',
     slotIndex: result.usedSlotIndex,
     modelId: result.modelId,
     batchLabel,
-    title: `${normalized.length}/${count} soal selesai via Slot ${result.usedSlotIndex}`,
+    title: `Draf Builder selesai: ${normalized.length}/${count} soal valid struktur via Slot ${result.usedSlotIndex}`,
     detail: `Model ${result.modelId} merespons dalam ${(result.latencyMs / 1000).toFixed(1)}d.`,
     latencyMs: result.latencyMs,
   });
@@ -1353,6 +2033,26 @@ export async function generateAdaptiveQuestions(params: {
     params.slotModelOverrides
   );
 
+  const roleMap = resolveSixRoleAssignments(
+    liveSlots,
+    liveActiveSlot,
+    params.model,
+    params.slotModelOverrides
+  );
+
+  const rosterDetail = SIX_AGENT_ROLES.map((r) => {
+    const a = roleMap[r.roleId];
+    return `${r.preferredSlot}. ${r.shortNameId} → Slot ${a.assignedSlotIndex} (${a.modelId})`;
+  }).join('\n');
+
+  params.onTraceEvent?.({
+    id: makeTraceId(),
+    timestamp: Date.now(),
+    phase: 'parallel',
+    title: `Formasi 6 Agen Heterogen aktif (Lintas ${Math.min(6, Math.max(1, healthyRanked.length))} API Slot)`,
+    detail: rosterDetail,
+  });
+
   // Split requests > 4 into safe chunks (max 4 questions per call)
   const chunkSizes: number[] = [];
   let remaining = Math.max(1, count);
@@ -1380,7 +2080,7 @@ export async function generateAdaptiveQuestions(params: {
   };
 
   const batchResults: QuestionItem[][] = chunkSizes.map(() => []);
-  let lastUsedSlot = liveActiveSlot;
+  let lastUsedSlot = roleMap.builder.assignedSlotIndex;
   let lastRequestId = '';
 
   const runChunkWorker = async (bIdx: number, assignedSlotIndex: number) => {
@@ -1423,7 +2123,7 @@ export async function generateAdaptiveQuestions(params: {
       batchQuestions = [];
     }
 
-    // Tier 3: Adaptive Split-Batch Halving (e.g., 4 -> 2+2 or 2 -> 1+1) with leanMode + lightweight model preference
+    // Tier 3: Adaptive Split-Batch Halving (e.g., 4 -> 2+2 or 2 -> 1+1) with leanMode
     const shortfall = batchTarget - batchQuestions.length;
     if (shortfall > 0) {
       const subSize = Math.max(1, Math.ceil(shortfall / 2));
@@ -1436,10 +2136,11 @@ export async function generateAdaptiveQuestions(params: {
           id: makeTraceId(),
           timestamp: Date.now(),
           phase: 'model_fallback',
+          agentRole: 'builder',
           slotIndex: assignedSlotIndex,
           batchLabel,
           title: `Pemecahan batch adaptif (${subCounts.join(' + ')})`,
-          detail: 'Mengaktifkan mode ringkas dan rantai model ringan cadangan.',
+          detail: `Mengaktifkan mode ringkas agar JSON lebih stabil pada model terpilih.`,
         });
       }
 
@@ -1478,7 +2179,7 @@ export async function generateAdaptiveQuestions(params: {
     batchResults[bIdx] = batchQuestions;
   };
 
-  // True Multi-Key Pooling: Round-Robin + Concurrency-Bounded Parallel Workers when multiple chunks & slots exist
+  // Multi-Key Pooling: Builder dispatches parallel chunks when count > 4 & >=2 healthy slots exist
   if (chunkSizes.length > 1 && healthyRanked.length >= 2) {
     const concurrency = Math.min(3, healthyRanked.length, chunkSizes.length);
     const roundRobinPreview = chunkSizes
@@ -1489,7 +2190,8 @@ export async function generateAdaptiveQuestions(params: {
       id: makeTraceId(),
       timestamp: Date.now(),
       phase: 'parallel',
-      title: `Eksekusi paralel ${concurrency} worker lintas ${healthyRanked.length} API key`,
+      agentRole: 'builder',
+      title: `Builder paralel: ${concurrency} worker lintas ${healthyRanked.length} slot`,
       detail: `Distribusi round-robin: ${roundRobinPreview}`,
     });
 
@@ -1497,16 +2199,20 @@ export async function generateAdaptiveQuestions(params: {
     const workers = Array.from({ length: concurrency }, async () => {
       while (cursor < chunkSizes.length) {
         const bIdx = cursor++;
-        const assignedSlot = healthyRanked[bIdx % healthyRanked.length].slotIndex;
+        const assignedSlot =
+          bIdx === 0
+            ? roleMap.builder.assignedSlotIndex
+            : healthyRanked[bIdx % healthyRanked.length].slotIndex;
         await runChunkWorker(bIdx, assignedSlot);
       }
     });
     await Promise.all(workers);
   } else {
-    // Single batch or single healthy key: round-robin if healthy keys > 1
     for (let bIdx = 0; bIdx < chunkSizes.length; bIdx++) {
       const assignedSlot =
-        healthyRanked.length > 0
+        bIdx === 0
+          ? roleMap.builder.assignedSlotIndex
+          : healthyRanked.length > 0
           ? healthyRanked[bIdx % healthyRanked.length].slotIndex
           : liveActiveSlot;
       await runChunkWorker(bIdx, assignedSlot);
@@ -1557,8 +2263,710 @@ export async function generateAdaptiveQuestions(params: {
     });
   }
 
-  // Non-blocking Blind Cross-Slot Verification for high-difficulty HOTS (Likert >= 4) on small AI batches
-  const aiOnly = finalQuestions.filter((q) => !q.isLocalFallback);
+  // =========================================================================
+  // STAGE 2.5: DETERMINISTIC HUMAN-EYE LAYOUT LINTER (0ms, 0 API Cost)
+  // =========================================================================
+  const allLintFixes: string[] = [];
+  const lintWarningsByQId = new Map<string, string[]>();
+  finalQuestions = finalQuestions.map((q) => {
+    const linted = sanitizeAndLintQuestion(q);
+    if (linted.autoFixes.length > 0) {
+      allLintFixes.push(...linted.autoFixes);
+    }
+    if (linted.layoutWarnings.length > 0) {
+      lintWarningsByQId.set(linted.question.id, linted.layoutWarnings);
+    }
+    return linted.question;
+  });
+
+  if (allLintFixes.length > 0 || lintWarningsByQId.size > 0) {
+    const uniqueFixes = Array.from(new Set(allLintFixes));
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'layout_linter',
+      agentRole: 'layout_linter',
+      critiqueVerdict: 'fixed',
+      title: `Pembersih Tata Letak Lokal: ${uniqueFixes.length} perbaikan otomatis · ${lintWarningsByQId.size} catatan tampilan`,
+      detail: [
+        uniqueFixes.length > 0 ? `Perbaikan: ${uniqueFixes.join('; ')}` : '',
+        lintWarningsByQId.size > 0
+          ? `Catatan layar diteruskan ke Editor Visual: ${Array.from(lintWarningsByQId.values()).flat().slice(0, 3).join('; ')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    });
+  }
+
+  // =========================================================================
+  // STAGE 3: PARALLEL 3-DIMENSION CRITIQUE COUNCIL (Slots 3, 4, 5)
+  // Runs across ALL Likert levels (1–6) and ALL question types!
+  // =========================================================================
+  const aiCandidates = finalQuestions.filter((q) => !q.isLocalFallback).slice(0, 6);
+  const configuredHealthySlots = liveSlots.filter(
+    (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid'
+  );
+
+  interface SubstanceFinding {
+    index: number;
+    verdict: 'pass' | 'revise' | 'reject';
+    blindCorrectIndex?: number;
+    defensibleDistractors?: number[];
+    reason: string;
+  }
+  interface PsychometricFinding {
+    index: number;
+    verdict: 'pass' | 'revise' | 'reject';
+    bloomMatch?: boolean;
+    distractorQuality?: 'strong' | 'weak';
+    reason: string;
+  }
+  interface EditorialFinding {
+    index: number;
+    verdict: 'pass' | 'revise';
+    polishedQuestion?: string;
+    polishedOptions?: string[];
+    reason: string;
+  }
+
+  const substanceMap = new Map<string, SubstanceFinding>();
+  const psychometricMap = new Map<string, PsychometricFinding>();
+  const editorialMap = new Map<string, EditorialFinding>();
+
+  if (aiCandidates.length > 0 && configuredHealthySlots.length > 0) {
+    const subSlot = roleMap.substance_critic.assignedSlotIndex;
+    const psySlot = roleMap.psychometric_critic.assignedSlotIndex;
+    const edSlot = roleMap.editorial_critic.assignedSlotIndex;
+    const arbSlot = roleMap.arbitrator.assignedSlotIndex;
+
+    const substancePayload = aiCandidates.map((q, idx) => ({
+      index: idx,
+      questionType: q.questionType || 'single_choice',
+      question: q.question,
+      options: q.options,
+      matchingPairs: q.matchingPairs,
+      dragDropConfig: q.dragDropConfig,
+      shortAnswerConfig: q.shortAnswerConfig,
+      matrixConfig: q.matrixConfig,
+      rewriteConfig: q.rewriteConfig,
+      chemistryVisualKind: q.chemistryVisual?.kind,
+      readingPassage: q.readingPassage?.paragraphs.map((p) => p.text).join('\n'),
+    }));
+
+    const psychometricPayload = aiCandidates.map((q, idx) => ({
+      index: idx,
+      targetLikert: likertLevel,
+      questionType: q.questionType || 'single_choice',
+      question: q.question,
+      options: q.options,
+      correctIndex: q.correctIndex,
+      correctIndices: q.correctIndices,
+      appliedIndicators: q.activeIndicators,
+    }));
+
+    const editorialPayload = aiCandidates.map((q, idx) => ({
+      index: idx,
+      screenPreview: buildHumanScreenPreview(q),
+      linterWarnings: lintWarningsByQId.get(q.id) || [],
+    }));
+
+    const runSubstanceCritic = async () => {
+      try {
+        const res = await callCoarenaWithFailover({
+          slots: liveSlots,
+          activeSlotIndex: subSlot,
+          model: params.model,
+          slotModelOverrides: params.slotModelOverrides,
+          availableModels: params.availableModels,
+          allowModelFallback: false,
+          temperature: 0.12,
+          maxTokens: 2000,
+          useJsonMode: true,
+          messages: [
+            {
+              role: 'system',
+              content: `You are an Adversarial Substance & Logic Critic.
+Evaluate each draft question WITHOUT trusting any author key:
+1. Solve from scratch (for single_choice, record blindCorrectIndex 0..N-1).
+2. Try to defend every wrong distractor — flag defensibleDistractors if another option could also be valid.
+3. Verify scientific/conceptual accuracy and alignment with the provided study context (reject hallucinations or missing data).
+Verdicts:
+- "pass": strictly accurate, unique unambiguous key, grounded in material.
+- "revise": small ambiguity, wrong key index, or fixable phrasing.
+- "reject": broken logic, contradictory data, unfixable ambiguity, or hallucinated outside material.
+Return ONLY valid JSON:
+{
+  "findings": [
+    {
+      "index": 0,
+      "verdict": "pass",
+      "blindCorrectIndex": 0,
+      "defensibleDistractors": [],
+      "reason": "Brief verification note in Indonesian"
+    }
+  ]
+}`,
+            },
+            {
+              role: 'user',
+              content: `STUDY CONTEXT EXCERPT:\n${context.slice(0, 6500)}\n\nQUESTIONS TO AUDIT:\n${JSON.stringify(substancePayload)}`,
+            },
+          ],
+          onSlotsChange: syncSlots,
+          onActiveSlotChange: () => {},
+          onRotationNotice: params.onRotationNotice,
+        });
+
+        const parsed = parseJsonResilient<{ findings?: SubstanceFinding[] }>(res.content);
+        const list = Array.isArray(parsed?.findings) ? parsed.findings : [];
+        let passC = 0;
+        let revC = 0;
+        let rejC = 0;
+        const notes: string[] = [];
+
+        for (const f of list) {
+          const targetQ = aiCandidates[f.index];
+          if (!targetQ) continue;
+          const v = f.verdict === 'reject' || f.verdict === 'revise' ? f.verdict : 'pass';
+          substanceMap.set(targetQ.id, { ...f, verdict: v });
+          if (v === 'pass') passC++;
+          else if (v === 'revise') revC++;
+          else rejC++;
+          if (v !== 'pass' && f.reason) {
+            notes.push(`Soal ${f.index + 1}: ${f.reason}`);
+          }
+        }
+
+        params.onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'critic_substance',
+          agentRole: 'substance_critic',
+          critiqueVerdict: rejC > 0 ? 'reject' : revC > 0 ? 'revise' : 'pass',
+          slotIndex: res.usedSlotIndex,
+          modelId: res.modelId,
+          title: `Kritikus Ilmu (Slot ${res.usedSlotIndex}): ${passC} lulus · ${revC} revisi · ${rejC} tolak`,
+          detail:
+            notes.length > 0
+              ? notes.join('\n')
+              : `Uji buta & pembelaan pengecoh pada ${aiCandidates.length} soal terverifikasi akurat dan berdasar materi.`,
+          latencyMs: res.latencyMs,
+        });
+      } catch {
+        // Non-blocking critic fallback
+      }
+    };
+
+    const runPsychometricCritic = async () => {
+      try {
+        const res = await callCoarenaWithFailover({
+          slots: liveSlots,
+          activeSlotIndex: psySlot,
+          model: params.model,
+          slotModelOverrides: params.slotModelOverrides,
+          availableModels: params.availableModels,
+          allowModelFallback: false,
+          temperature: 0.2,
+          maxTokens: 1800,
+          useJsonMode: true,
+          messages: [
+            {
+              role: 'system',
+              content: `You are a Bloom & Distractor Psychometrician.
+Audit the PEDAGOGICAL & COGNITIVE quality of each question (do NOT just check facts; judge exam craft):
+1. Does cognitive depth truly match Likert ${likertLevel}/6? (e.g., reject/revise trivial definition recall when Likert >= 4).
+2. Is there clue leakage (keyword giveaway in stem matching answer, or correct option blatantly longer/more specific than distractors)?
+3. Are distractors plausible misconceptions rather than silly filler?
+Verdicts: "pass" | "revise" | "reject".
+Return ONLY valid JSON:
+{
+  "findings": [
+    {
+      "index": 0,
+      "verdict": "pass",
+      "bloomMatch": true,
+      "distractorQuality": "strong",
+      "reason": "Concise psychometric note in Indonesian"
+    }
+  ]
+}`,
+            },
+            {
+              role: 'user',
+              content: JSON.stringify(psychometricPayload),
+            },
+          ],
+          onSlotsChange: syncSlots,
+          onActiveSlotChange: () => {},
+          onRotationNotice: params.onRotationNotice,
+        });
+
+        const parsed = parseJsonResilient<{ findings?: PsychometricFinding[] }>(res.content);
+        const list = Array.isArray(parsed?.findings) ? parsed.findings : [];
+        let passC = 0;
+        let revC = 0;
+        let rejC = 0;
+        const notes: string[] = [];
+
+        for (const f of list) {
+          const targetQ = aiCandidates[f.index];
+          if (!targetQ) continue;
+          const v = f.verdict === 'reject' || f.verdict === 'revise' ? f.verdict : 'pass';
+          psychometricMap.set(targetQ.id, { ...f, verdict: v });
+          if (v === 'pass') passC++;
+          else if (v === 'revise') revC++;
+          else rejC++;
+          if (v !== 'pass' && f.reason) {
+            notes.push(`Soal ${f.index + 1}: ${f.reason}`);
+          }
+        }
+
+        params.onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'critic_psychometric',
+          agentRole: 'psychometric_critic',
+          critiqueVerdict: rejC > 0 ? 'reject' : revC > 0 ? 'revise' : 'pass',
+          slotIndex: res.usedSlotIndex,
+          modelId: res.modelId,
+          title: `Psikometrik Bloom & Pengecoh (Slot ${res.usedSlotIndex}): ${passC} lulus · ${revC} revisi · ${rejC} tolak`,
+          detail:
+            notes.length > 0
+              ? notes.join('\n')
+              : `Kedalaman Likert ${likertLevel}/6 dan daya jebak pengecoh dinyatakan kuat tanpa kebocoran pola.`,
+          latencyMs: res.latencyMs,
+        });
+      } catch {
+        // Non-blocking critic fallback
+      }
+    };
+
+    const runEditorialCritic = async () => {
+      try {
+        const res = await callCoarenaWithFailover({
+          slots: liveSlots,
+          activeSlotIndex: edSlot,
+          model: params.model,
+          slotModelOverrides: params.slotModelOverrides,
+          availableModels: params.availableModels,
+          allowModelFallback: false,
+          temperature: 0.2,
+          maxTokens: 2400,
+          useJsonMode: true,
+          messages: [
+            {
+              role: 'system',
+              content: `You are a Human-Eye Editorial & Layout Critic.
+You ONLY review readability, typography, layout clarity, and formatting from a HUMAN STUDENT's perspective on screen (ignore answer correctness):
+- Check if dense paragraphs need line breaks between context, data, and the final question/directive ("Pilih SEMUA...", "Tentukan...").
+- Fix awkward symbols, leftover pipe characters, raw "->", or messy phrasing.
+- If a visual panel (chemistryVisual/visualGraph) is active, ensure text does NOT repeat a broken text table.
+- NEVER change numbers, chemical formulas, or alter the intended answer.
+If readable & crisp already, set verdict "pass". If improvements help human reading, set verdict "revise" and provide polishedQuestion (preserving LaTeX $...$).
+Return ONLY valid JSON:
+{
+  "findings": [
+    {
+      "index": 0,
+      "verdict": "pass",
+      "polishedQuestion": null,
+      "reason": "Brief readability verdict in Indonesian"
+    }
+  ]
+}`,
+            },
+            {
+              role: 'user',
+              content: JSON.stringify(editorialPayload),
+            },
+          ],
+          onSlotsChange: syncSlots,
+          onActiveSlotChange: () => {},
+          onRotationNotice: params.onRotationNotice,
+        });
+
+        const parsed = parseJsonResilient<{ findings?: EditorialFinding[] }>(res.content);
+        const list = Array.isArray(parsed?.findings) ? parsed.findings : [];
+        let passC = 0;
+        let revC = 0;
+        const notes: string[] = [];
+
+        for (const f of list) {
+          const targetQ = aiCandidates[f.index];
+          if (!targetQ) continue;
+          const v = f.verdict === 'revise' ? 'revise' : 'pass';
+          editorialMap.set(targetQ.id, { ...f, verdict: v });
+          if (v === 'pass') passC++;
+          else revC++;
+          if (v !== 'pass' && f.reason) {
+            notes.push(`Soal ${f.index + 1}: ${f.reason}`);
+          }
+        }
+
+        params.onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'critic_editorial',
+          agentRole: 'editorial_critic',
+          critiqueVerdict: revC > 0 ? 'revise' : 'pass',
+          slotIndex: res.usedSlotIndex,
+          modelId: res.modelId,
+          title: `Editor Mata Manusia (Slot ${res.usedSlotIndex}): ${passC} rapi · ${revC} dipoles tata letak`,
+          detail:
+            notes.length > 0
+              ? notes.join('\n')
+              : `Keterbacaan teks, jeda paragraf, dan keselarasan visual terverifikasi nyaman dibaca.`,
+          latencyMs: res.latencyMs,
+        });
+      } catch {
+        // Non-blocking critic fallback
+      }
+    };
+
+    // Execute all 3 orthogonal critics simultaneously!
+    await Promise.all([
+      runSubstanceCritic(),
+      runPsychometricCritic(),
+      runEditorialCritic(),
+    ]);
+
+    // =========================================================================
+    // STAGE 4: ARBITRATOR & FINAL RECONCILER (Slot 6)
+    // Weighs all 3 critic reports, reconciles keys + solutionSteps, or rejects & triggers Builder rebuild.
+    // =========================================================================
+    const needsArbitrationIds = new Set<string>();
+    const hardRejectedIds = new Set<string>();
+
+    for (const q of aiCandidates) {
+      const sub = substanceMap.get(q.id);
+      const psy = psychometricMap.get(q.id);
+      const ed = editorialMap.get(q.id);
+
+      const hasKeyConflict =
+        sub &&
+        (!q.questionType || q.questionType === 'single_choice') &&
+        typeof sub.blindCorrectIndex === 'number' &&
+        sub.blindCorrectIndex >= 0 &&
+        sub.blindCorrectIndex < q.options.length &&
+        sub.blindCorrectIndex !== q.correctIndex;
+
+      if (sub?.verdict === 'reject' || psy?.verdict === 'reject') {
+        hardRejectedIds.add(q.id);
+        needsArbitrationIds.add(q.id);
+      } else if (
+        hasKeyConflict ||
+        sub?.verdict === 'revise' ||
+        psy?.verdict === 'revise' ||
+        ed?.verdict === 'revise'
+      ) {
+        needsArbitrationIds.add(q.id);
+      }
+    }
+
+    // Apply pure editorial layout polish right away before/alongside arbitration
+    finalQuestions = finalQuestions.map((q) => {
+      const sub = substanceMap.get(q.id);
+      const psy = psychometricMap.get(q.id);
+      const ed = editorialMap.get(q.id);
+      const updatedQuestionText =
+        ed?.verdict === 'revise' && typeof ed.polishedQuestion === 'string' && ed.polishedQuestion.trim().length >= 12
+          ? sanitizeAndLintQuestion({ ...q, question: ed.polishedQuestion.trim() }).question.question
+          : q.question;
+
+      const updatedAudit: QuestionAuditSummary = {
+        ...(q.auditSummary || {}),
+        substanceSlot: subSlot,
+        substanceVerdict: sub?.verdict || 'pass',
+        substanceNote: sub?.reason,
+        psychometricSlot: psySlot,
+        psychometricVerdict: psy?.verdict || 'pass',
+        psychometricNote: psy?.reason,
+        editorialSlot: edSlot,
+        editorialVerdict: ed?.verdict || 'pass',
+        editorialNote: ed?.reason,
+        arbitratorSlot: arbSlot,
+        arbitratorDecision: 'approved',
+      };
+
+      return {
+        ...q,
+        question: updatedQuestionText,
+        verificationDerivation: sub?.reason || q.verificationDerivation,
+        auditSummary: updatedAudit,
+      };
+    });
+
+    if (needsArbitrationIds.size > 0) {
+      const disputed = finalQuestions.filter((q) => needsArbitrationIds.has(q.id));
+      const arbPayload = disputed.map((q, idx) => ({
+        index: idx,
+        id: q.id,
+        questionType: q.questionType || 'single_choice',
+        question: q.question,
+        options: q.options,
+        builderCorrectIndex: q.correctIndex,
+        solutionSteps: q.solutionSteps,
+        explanationBullets: q.explanationBullets,
+        substanceCritique: substanceMap.get(q.id),
+        psychometricCritique: psychometricMap.get(q.id),
+        editorialCritique: editorialMap.get(q.id),
+      }));
+
+      interface ArbitratorDecisionItem {
+        index: number;
+        decision: 'approve' | 'reconcile' | 'reject';
+        question?: string;
+        options?: string[];
+        correctIndex?: number;
+        solutionSteps?: string[];
+        explanationBullets?: string[];
+        arbitratorNote?: string;
+      }
+
+      try {
+        const arbRes = await callCoarenaWithFailover({
+          slots: liveSlots,
+          activeSlotIndex: arbSlot,
+          model: params.model,
+          slotModelOverrides: params.slotModelOverrides,
+          availableModels: params.availableModels,
+          allowModelFallback: false,
+          temperature: 0.15,
+          maxTokens: 2800,
+          useJsonMode: true,
+          messages: [
+            {
+              role: 'system',
+              content: `You are the Arbitrator & Final Reconciler (Judge #6).
+Review each disputed question along with the reports from 3 independent critics (Substance, Psychometrician, Editorial):
+- If the flaw is unfixable (broken premise, ungrounded outside material, or severe ambiguity), set decision: "reject".
+- Otherwise set decision: "reconcile" and provide unified, consistent fixes:
+  * If correctIndex changes or a weak distractor is strengthened, you MUST rewrite "solutionSteps" and "explanationBullets" so they 100% agree with the final correctIndex and options (NEVER leave contradictory steps!).
+  * Keep clean formatting, concise readable paragraphs, and LaTeX $...$.
+- If critics raised only trivial concerns and the item is actually solid, set decision: "approve".
+Return ONLY valid JSON:
+{
+  "decisions": [
+    {
+      "index": 0,
+      "decision": "reconcile",
+      "question": "Updated stem if changed",
+      "options": ["A", "B", "C", "D"],
+      "correctIndex": 0,
+      "solutionSteps": ["Langkah 1: ...", "Langkah 2: ..."],
+      "explanationBullets": ["Inti konsep..."],
+      "arbitratorNote": "Ringkasan keputusan hakim dalam Bahasa Indonesia"
+    }
+  ]
+}`,
+            },
+            {
+              role: 'user',
+              content: `STUDY CONTEXT:\n${context.slice(0, 5000)}\n\nDISPUTED QUESTIONS & CRITIC REPORTS:\n${JSON.stringify(arbPayload)}`,
+            },
+          ],
+          onSlotsChange: syncSlots,
+          onActiveSlotChange: () => {},
+          onRotationNotice: params.onRotationNotice,
+        });
+
+        const parsedArb = parseJsonResilient<{ decisions?: ArbitratorDecisionItem[] }>(arbRes.content);
+        const decisionById = new Map<string, ArbitratorDecisionItem>();
+        if (Array.isArray(parsedArb?.decisions)) {
+          for (const d of parsedArb.decisions) {
+            const target = disputed[d.index];
+            if (target) decisionById.set(target.id, d);
+          }
+        }
+
+        let reconciledCount = 0;
+        let approvedCount = 0;
+        const rejectedReasons: string[] = [];
+        const rejectedIdsFinal = new Set<string>();
+
+        finalQuestions = finalQuestions
+          .map((q) => {
+            if (!needsArbitrationIds.has(q.id)) return q;
+            const d = decisionById.get(q.id);
+            if (!d) {
+              if (hardRejectedIds.has(q.id)) {
+                rejectedIdsFinal.add(q.id);
+                rejectedReasons.push(
+                  substanceMap.get(q.id)?.reason ||
+                    psychometricMap.get(q.id)?.reason ||
+                    'Ditolak oleh kritikus'
+                );
+                return null;
+              }
+              return q;
+            }
+
+            if (d.decision === 'reject') {
+              rejectedIdsFinal.add(q.id);
+              rejectedReasons.push(d.arbitratorNote || 'Ditolak oleh Arbitrator');
+              return null;
+            }
+
+            if (d.decision === 'reconcile') {
+              reconciledCount++;
+              const nextOpts =
+                Array.isArray(d.options) && d.options.length === q.options.length
+                  ? d.options.map((o) => String(o).trim()).filter(Boolean)
+                  : q.options;
+              const safeOpts = nextOpts.length === q.options.length ? nextOpts : q.options;
+              const nextCorrectIdx =
+                typeof d.correctIndex === 'number' &&
+                d.correctIndex >= 0 &&
+                d.correctIndex < safeOpts.length
+                  ? Math.round(d.correctIndex)
+                  : q.correctIndex;
+              const nextSteps =
+                Array.isArray(d.solutionSteps) && d.solutionSteps.length > 0
+                  ? d.solutionSteps.map(String)
+                  : q.solutionSteps;
+              const nextBullets =
+                Array.isArray(d.explanationBullets) && d.explanationBullets.length > 0
+                  ? d.explanationBullets.map(String)
+                  : q.explanationBullets;
+
+              const updated: QuestionItem = {
+                ...q,
+                question: d.question?.trim() ? d.question.trim() : q.question,
+                options: safeOpts,
+                correctIndex: nextCorrectIdx,
+                solutionSteps: nextSteps,
+                explanationBullets: nextBullets,
+                auditSummary: {
+                  ...(q.auditSummary || {}),
+                  arbitratorSlot: arbRes.usedSlotIndex,
+                  arbitratorDecision: 'reconciled',
+                  arbitratorNote:
+                    d.arbitratorNote || 'Kunci, opsi, dan pembahasan disinkronkan oleh Arbitrator.',
+                },
+              };
+              return sanitizeAndLintQuestion(updated).question;
+            }
+
+            approvedCount++;
+            return {
+              ...q,
+              auditSummary: {
+                ...(q.auditSummary || {}),
+                arbitratorSlot: arbRes.usedSlotIndex,
+                arbitratorDecision: 'approved' as const,
+                arbitratorNote:
+                  d.arbitratorNote || 'Disetujui Arbitrator setelah meninjau catatan kritikus.',
+              },
+            };
+          })
+          .filter((item): item is QuestionItem => item !== null);
+
+        // Rebuild rejected questions via Builder (Slot 2) with explicit critic feedback
+        let rebuiltCount = 0;
+        if (rejectedIdsFinal.size > 0) {
+          try {
+            const rebuildRes = await generateSingleQuestionSubBatch({
+              studySet,
+              context: `${context}\n\nPERBAIKAN WAJIB DARI PENGAWAS (hindari kesalahan sebelumnya):\n- ${rejectedReasons.join('\n- ')}`,
+              count: rejectedIdsFinal.size,
+              likertLevel,
+              activeIndicators,
+              targetChecklistItems: targetItems.slice(0, Math.max(1, rejectedIdsFinal.size)),
+              avoidStems: [
+                ...avoidStems,
+                ...finalQuestions.map((q) => q.question),
+              ],
+              leanMode: false,
+              batchLabel: `Rebuild ${rejectedIdsFinal.size} soal ditolak`,
+              slots: liveSlots,
+              activeSlotIndex: roleMap.builder.assignedSlotIndex,
+              model: params.model,
+              slotModelOverrides: params.slotModelOverrides,
+              availableModels: params.availableModels,
+              onSlotsChange: syncSlots,
+              onActiveSlotChange: syncActiveSlot,
+              onRotationNotice: params.onRotationNotice,
+              onTraceEvent: params.onTraceEvent,
+              onStreamUpdate: emitLiveThinkingMerged,
+            });
+            const cleanRebuilt = rebuildRes.questions.map((rq) => ({
+              ...rq,
+              auditSummary: {
+                ...(rq.auditSummary || {}),
+                arbitratorSlot: arbRes.usedSlotIndex,
+                arbitratorDecision: 'rebuilt' as const,
+                arbitratorNote: `Dibuat ulang oleh Builder (Slot ${rebuildRes.usedSlotIndex}) menggantikan soal yang ditolak Arbitrator.`,
+              },
+            }));
+            rebuiltCount = cleanRebuilt.length;
+            finalQuestions = [...finalQuestions, ...cleanRebuilt].slice(0, count);
+          } catch {
+            // If rebuild fails, top up with deterministic fallback so count never breaks
+            const shortfallAfterReject = count - finalQuestions.length;
+            if (shortfallAfterReject > 0) {
+              finalQuestions = [
+                ...finalQuestions,
+                ...buildLocalQuestionsFallback({
+                  studySet,
+                  count: shortfallAfterReject,
+                  likertLevel,
+                  activeIndicators,
+                  targetChecklistItems: targetItems,
+                }),
+              ];
+            }
+          }
+        }
+
+        params.onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'arbitrator',
+          agentRole: 'arbitrator',
+          critiqueVerdict: rejectedIdsFinal.size > 0 ? 'reject' : reconciledCount > 0 ? 'revise' : 'pass',
+          slotIndex: arbRes.usedSlotIndex,
+          modelId: arbRes.modelId,
+          title: `Arbitrator (Slot ${arbRes.usedSlotIndex}): ${reconciledCount} direkonsiliasi · ${rejectedIdsFinal.size} ditolak (${rebuiltCount} dibuat ulang) · ${approvedCount} disetujui`,
+          detail:
+            rejectedReasons.length > 0
+              ? `Alasan penolakan: ${rejectedReasons.join(' | ')}`
+              : 'Seluruh kunci jawaban, pengecoh, dan langkah penyelesaian kini sinkron.',
+          latencyMs: arbRes.latencyMs,
+        });
+      } catch {
+        // Non-blocking arbitrator fallback
+      }
+    } else {
+      // Unanimous pass across all 3 critics
+      finalQuestions = finalQuestions.map((q) =>
+        q.isLocalFallback
+          ? q
+          : {
+              ...q,
+              auditSummary: {
+                ...(q.auditSummary || {}),
+                arbitratorSlot: arbSlot,
+                arbitratorDecision: 'approved',
+                arbitratorNote: 'Lolos mufakat 3 kritikus (Ilmu, Psikometrik, Tata Letak).',
+              },
+            }
+      );
+
+      params.onTraceEvent?.({
+        id: makeTraceId(),
+        timestamp: Date.now(),
+        phase: 'arbitrator',
+        agentRole: 'arbitrator',
+        critiqueVerdict: 'pass',
+        slotIndex: arbSlot,
+        modelId: roleMap.arbitrator.modelId,
+        title: `Arbitrator (Slot ${arbSlot}): Mufakat lolos 100% dari 3 kritikus`,
+        detail: `Seluruh ${aiCandidates.length} soal lolos audit keilmuan, kedalaman Likert, dan keterbacaan manusia tanpa konflik.`,
+      });
+    }
+  }
+
   const standbySlot = liveSlots.find(
     (s) =>
       s.slotIndex !== lastUsedSlot &&
@@ -1566,115 +2974,235 @@ export async function generateAdaptiveQuestions(params: {
       s.status !== 'invalid' &&
       s.status !== 'exhausted'
   );
-  if (likertLevel >= 4 && standbySlot && aiOnly.length > 0 && aiOnly.length <= 4) {
-    try {
-      params.onTraceEvent?.({
-        id: makeTraceId(),
-        timestamp: Date.now(),
-        phase: 'verify_hots',
-        slotIndex: standbySlot.slotIndex,
-        modelId: resolveModelForSlot(standbySlot.slotIndex, params.model, params.slotModelOverrides),
-        title: `Verifikasi silang blind HOTS oleh Slot ${standbySlot.slotIndex}`,
-        detail: `Mengecek ulang ${aiOnly.length} soal Likert ${likertLevel}/6 tanpa melihat kunci asli.`,
+
+  // English Multi-Slot Quality Verification Gates (Grammar Uniqueness + Reading Blind/Passage/Critic)
+  if (studySet.subjectFocus === 'english' && standbySlot) {
+    const englishGrammarMcqs = finalQuestions
+      .filter(
+        (q) =>
+          !q.isLocalFallback &&
+          (!q.questionType || q.questionType === 'single_choice') &&
+          !q.readingPassage
+      )
+      .slice(0, 4);
+
+    if (englishGrammarMcqs.length > 0) {
+      // Local uniqueness validation first
+      finalQuestions = finalQuestions.map((q) => {
+        if (!englishGrammarMcqs.some((g) => g.id === q.id)) return q;
+        const uniq = verifyPassiveUniquenessLocally(q.options, q.correctIndex);
+        if (!uniq.isUnique && uniq.reason) {
+          return {
+            ...q,
+            explanationBullets: [`[Cek Unik Lokal] ${uniq.reason}`, ...q.explanationBullets],
+          };
+        }
+        return q;
       });
 
-      const blindPayload = aiOnly.map((q, idx) => ({
-        index: idx,
-        question: q.question,
-        options: q.options,
-      }));
-      const verifyRes = await callCoarenaWithFailover({
-        slots: liveSlots,
-        activeSlotIndex: standbySlot.slotIndex,
-        model: params.model,
-        slotModelOverrides: params.slotModelOverrides,
-        availableModels: params.availableModels,
-        allowModelFallback: false,
-        temperature: 0.15,
-        maxTokens: 1800,
-        useJsonMode: true,
-        messages: [
-          {
-            role: 'system',
-            content: `You are an independent blind exam verifier. Solve each question step-by-step WITHOUT seeing any answer key.
+      try {
+        const gramRes = await callCoarenaWithFailover({
+          slots: liveSlots,
+          activeSlotIndex: standbySlot.slotIndex,
+          model: params.model,
+          slotModelOverrides: params.slotModelOverrides,
+          availableModels: params.availableModels,
+          allowModelFallback: false,
+          temperature: 0.1,
+          maxTokens: 1500,
+          useJsonMode: true,
+          messages: [
+            {
+              role: 'system',
+              content: `You are an English Grammar Uniqueness Auditor.
+For each fill-in-the-blank or grammar MCQ item, mentally substitute EVERY option (0..N-1) into the sentence stem and count how many options are grammatically valid in context.
+Return ONLY valid JSON:
+{
+  "audits": [
+    { "index": 0, "validIndices": [1], "note": "Brief reason why validIndices are grammatical" }
+  ]
+}`,
+            },
+            {
+              role: 'user',
+              content: JSON.stringify(
+                englishGrammarMcqs.map((q, idx) => ({
+                  index: idx,
+                  stem: q.question,
+                  options: q.options,
+                }))
+              ),
+            },
+          ],
+          onSlotsChange: syncSlots,
+          onActiveSlotChange: () => {},
+          onRotationNotice: params.onRotationNotice,
+        });
+
+        const parsedAudit = parseJsonResilient<{
+          audits?: Array<{ index: number; validIndices?: number[]; note?: string }>;
+        }>(gramRes.content);
+
+        if (Array.isArray(parsedAudit?.audits)) {
+          const gramIds = new Set(englishGrammarMcqs.map((g) => g.id));
+          let gIdx = 0;
+          let adjusted = 0;
+          finalQuestions = finalQuestions.map((q) => {
+            if (!gramIds.has(q.id)) return q;
+            const audit = parsedAudit.audits!.find((a) => a.index === gIdx);
+            gIdx++;
+            if (!audit || !Array.isArray(audit.validIndices)) return q;
+            if (audit.validIndices.length === 1 && audit.validIndices[0] !== q.correctIndex) {
+              const nextIdx = audit.validIndices[0];
+              if (nextIdx >= 0 && nextIdx < q.options.length) {
+                adjusted++;
+                return {
+                  ...q,
+                  correctIndex: nextIdx,
+                  verificationDerivation: audit.note || q.verificationDerivation,
+                };
+              }
+            } else if (audit.validIndices.length > 1) {
+              return {
+                ...q,
+                verificationDerivation: `[Uniqueness Warning: ${audit.validIndices.length} opsi berpotensi gramatikal] ${audit.note || ''}`.trim(),
+              };
+            }
+            return q;
+          });
+
+          params.onTraceEvent?.({
+            id: makeTraceId(),
+            timestamp: Date.now(),
+            phase: 'verify_hots',
+            slotIndex: gramRes.usedSlotIndex,
+            modelId: gramRes.modelId,
+            title: `Cek Keunikan Grammar (${englishGrammarMcqs.length} soal · ${adjusted} dikalibrasi)`,
+            detail: 'Mensubstitusi seluruh opsi ke kalimat untuk memastikan tepat 1 opsi gramatikal.',
+            latencyMs: gramRes.latencyMs,
+          });
+        }
+      } catch {
+        // Non-blocking audit
+      }
+    }
+
+    const englishReadingMcqs = finalQuestions
+      .filter(
+        (q) =>
+          !q.isLocalFallback &&
+          (!q.questionType || q.questionType === 'single_choice') &&
+          Boolean(q.readingPassage)
+      )
+      .slice(0, 3);
+
+    if (englishReadingMcqs.length > 0) {
+      try {
+        const readRes = await callCoarenaWithFailover({
+          slots: liveSlots,
+          activeSlotIndex: standbySlot.slotIndex,
+          model: params.model,
+          slotModelOverrides: params.slotModelOverrides,
+          availableModels: params.availableModels,
+          allowModelFallback: false,
+          temperature: 0.1,
+          maxTokens: 1800,
+          useJsonMode: true,
+          messages: [
+            {
+              role: 'system',
+              content: `You perform TWO verification gates on English Reading Discussion Text MCQs:
+Gate 1 (Passage Check + Critic Defense): Given the readingPassage, question, and options, pick the strictly text-supported correctIndex and check if any distractor could reasonably be defended from the passage.
+Gate 2 (Inference vs Explicit): Note if a question tagged "inference" is actually verbatim/explicit in the passage.
 Return ONLY valid JSON:
 {
   "checks": [
     {
       "index": 0,
-      "derivation": "Brief step-by-step verification",
-      "chosenIndex": 0,
-      "isAmbiguous": false,
-      "note": "Brief justification if corrected"
+      "passageSupportedIndex": 1,
+      "defensibleDistractorIndices": [],
+      "solvableWithoutPassage": false,
+      "note": "Concise justification citing paragraph"
     }
   ]
 }`,
-          },
-          {
-            role: 'user',
-            content: `Verify these ${blindPayload.length} questions:\n${JSON.stringify(blindPayload)}`,
-          },
-        ],
-        onSlotsChange: syncSlots,
-        onActiveSlotChange: () => {
-          // Keep user's primary active slot intact
-        },
-        onRotationNotice: params.onRotationNotice,
-      });
-
-      const verifyParsed = parseJsonResilient<{
-        checks?: Array<{
-          index: number;
-          derivation?: string;
-          chosenIndex: number;
-          isAmbiguous?: boolean;
-          note?: string;
-        }>;
-      }>(verifyRes.content);
-
-      if (Array.isArray(verifyParsed?.checks)) {
-        const aiIds = new Set(aiOnly.map((q) => q.id));
-        let aiCounter = 0;
-        let correctedCount = 0;
-        finalQuestions = finalQuestions.map((q) => {
-          if (!aiIds.has(q.id)) return q;
-          const idx = aiCounter++;
-          const chk = verifyParsed.checks!.find((c) => c.index === idx);
-          if (!chk || typeof chk.chosenIndex !== 'number') return q;
-          const derivationText = chk.derivation?.trim() || chk.note?.trim();
-          if (
-            chk.chosenIndex >= 0 &&
-            chk.chosenIndex <= 3 &&
-            chk.chosenIndex !== q.correctIndex &&
-            !chk.isAmbiguous
-          ) {
-            correctedCount++;
-            return {
-              ...q,
-              correctIndex: chk.chosenIndex,
-              verificationDerivation: derivationText,
-              explanationBullets: [
-                ...(chk.note ? [`[Verifikasi Silang] ${chk.note}`] : []),
-                ...q.explanationBullets,
-              ],
-            };
-          }
-          return derivationText ? { ...q, verificationDerivation: derivationText } : q;
+            },
+            {
+              role: 'user',
+              content: JSON.stringify(
+                englishReadingMcqs.map((q, idx) => ({
+                  index: idx,
+                  readingSkillTag: q.readingSkillTag,
+                  passage: q.readingPassage?.paragraphs.map((p) => p.text).join('\n'),
+                  question: q.question,
+                  options: q.options,
+                }))
+              ),
+            },
+          ],
+          onSlotsChange: syncSlots,
+          onActiveSlotChange: () => {},
+          onRotationNotice: params.onRotationNotice,
         });
 
-        params.onTraceEvent?.({
-          id: makeTraceId(),
-          timestamp: Date.now(),
-          phase: 'verify_hots',
-          slotIndex: verifyRes.usedSlotIndex,
-          modelId: verifyRes.modelId,
-          title: `Verifikasi HOTS selesai (${correctedCount} kunci dikoreksi)`,
-          detail: `Derivasi verifikasi tersimpan pada masing-masing soal.`,
-          latencyMs: verifyRes.latencyMs,
-        });
+        const parsedRead = parseJsonResilient<{
+          checks?: Array<{
+            index: number;
+            passageSupportedIndex?: number;
+            defensibleDistractorIndices?: number[];
+            solvableWithoutPassage?: boolean;
+            note?: string;
+          }>;
+        }>(readRes.content);
+
+        if (Array.isArray(parsedRead?.checks)) {
+          const readIds = new Set(englishReadingMcqs.map((r) => r.id));
+          let rIdx = 0;
+          let fixed = 0;
+          finalQuestions = finalQuestions.map((q) => {
+            if (!readIds.has(q.id)) return q;
+            const chk = parsedRead.checks!.find((c) => c.index === rIdx);
+            rIdx++;
+            if (!chk) return q;
+            const hasDefensible =
+              Array.isArray(chk.defensibleDistractorIndices) &&
+              chk.defensibleDistractorIndices.length > 0;
+            if (
+              typeof chk.passageSupportedIndex === 'number' &&
+              chk.passageSupportedIndex >= 0 &&
+              chk.passageSupportedIndex < q.options.length &&
+              chk.passageSupportedIndex !== q.correctIndex &&
+              !hasDefensible
+            ) {
+              fixed++;
+              return {
+                ...q,
+                correctIndex: chk.passageSupportedIndex,
+                verificationDerivation: chk.note || q.verificationDerivation,
+              };
+            }
+            return chk.note
+              ? {
+                  ...q,
+                  verificationDerivation: `${chk.note}${chk.solvableWithoutPassage ? ' [Perhatian: mungkin bisa ditebak tanpa teks]' : ''}`,
+                }
+              : q;
+          });
+
+          params.onTraceEvent?.({
+            id: makeTraceId(),
+            timestamp: Date.now(),
+            phase: 'verify_hots',
+            slotIndex: readRes.usedSlotIndex,
+            modelId: readRes.modelId,
+            title: `Verifikasi Reading & Kritik Pengecoh (${englishReadingMcqs.length} soal · ${fixed} dikalibrasi)`,
+            detail: 'Menjalankan Uji Teks, Critic Pembela Pengecoh, dan Uji Ketergantungan Teks.',
+            latencyMs: readRes.latencyMs,
+          });
+        }
+      } catch {
+        // Non-blocking audit
       }
-    } catch {
-      // Blind cross-check is strictly non-blocking
     }
   }
 
@@ -1683,6 +3211,95 @@ Return ONLY valid JSON:
     usedSlotIndex: lastUsedSlot,
     requestId: lastRequestId,
   };
+}
+
+export async function gradeActivePassiveRewriteWithAi(params: {
+  userAnswer: string;
+  config: ActivePassiveRewriteConfig;
+  explanationLanguage?: StudyLanguage;
+  slots: ApiKeySlot[];
+  activeSlotIndex: number;
+  model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+}): Promise<RewriteEvaluationResult> {
+  const deterministic = evaluateActivePassiveRewrite(params.userAnswer, params.config);
+  if (deterministic.isCorrect) return deterministic;
+
+  const hasKey = params.slots.some((s) => s.apiKey.trim().length > 0);
+  if (!hasKey || !params.userAnswer.trim()) return deterministic;
+
+  try {
+    const res = await callCoarenaWithFailover({
+      slots: params.slots,
+      activeSlotIndex: params.activeSlotIndex,
+      model: params.model,
+      slotModelOverrides: params.slotModelOverrides,
+      allowModelFallback: false,
+      temperature: 0.1,
+      maxTokens: 700,
+      useJsonMode: true,
+      messages: [
+        {
+          role: 'system',
+          content: `You are an English Grammar Rubric Grader for Active <-> Passive Voice transformations.
+${params.explanationLanguage === 'en' ? 'Write feedback in English.' : 'Write feedback in clear Indonesian (Bahasa Indonesia).'}
+Grade the student sentence on 4 rules:
+1. passedTense: preserved exact tense (${params.config.targetTense})?
+2. passedVoiceV3: correct passive/active auxiliary + V3 form?
+3. passedObjectSubjectSwap: object moved to subject cleanly with right pronoun case (they->them, we->us, he->him, she->her, I->me)?
+4. passedByAgent: optional "by + agent" handled grammatically?
+Return ONLY valid JSON:
+{
+  "isCorrect": true,
+  "scorePercent": 100,
+  "passedTense": true,
+  "passedVoiceV3": true,
+  "passedObjectSubjectSwap": true,
+  "passedByAgent": true,
+  "feedback": "Concise constructive feedback",
+  "errorTag": null
+}`,
+        },
+        {
+          role: 'user',
+          content: JSON.stringify({
+            direction: params.config.direction,
+            sourceSentence: params.config.sourceSentence,
+            expectedAnswer: params.config.expectedAnswer,
+            studentAnswer: params.userAnswer,
+          }),
+        },
+      ],
+      onSlotsChange: params.onSlotsChange,
+      onActiveSlotChange: params.onActiveSlotChange,
+      onRotationNotice: params.onRotationNotice,
+    });
+
+    const parsed = parseJsonResilient<Partial<RewriteEvaluationResult>>(res.content);
+    if (typeof parsed.isCorrect === 'boolean') {
+      return {
+        scorePercent: typeof parsed.scorePercent === 'number' ? parsed.scorePercent : deterministic.scorePercent,
+        isCorrect: parsed.isCorrect,
+        passedTense: typeof parsed.passedTense === 'boolean' ? parsed.passedTense : deterministic.passedTense,
+        passedVoiceV3: typeof parsed.passedVoiceV3 === 'boolean' ? parsed.passedVoiceV3 : deterministic.passedVoiceV3,
+        passedObjectSubjectSwap:
+          typeof parsed.passedObjectSubjectSwap === 'boolean'
+            ? parsed.passedObjectSubjectSwap
+            : deterministic.passedObjectSubjectSwap,
+        passedByAgent: typeof parsed.passedByAgent === 'boolean' ? parsed.passedByAgent : deterministic.passedByAgent,
+        feedback: parsed.feedback?.trim() || deterministic.feedback,
+        errorTag: parsed.isCorrect ? undefined : parsed.errorTag || deterministic.errorTag,
+        gradedBy: 'ai_rubric',
+      };
+    }
+  } catch {
+    // Fall back safely to deterministic result
+  }
+
+  return deterministic;
 }
 
 export async function generateParaphrasedRemedialQuestion(params: {
@@ -1712,6 +3329,11 @@ The student just answered the original question INCORRECTLY. Generate 1 NEW ques
   "question": "Paraphrased question text...",
   "options": ["Option 1", "Option 2", "Option 3", "Option 4"],
   "correctIndex": 0,
+  "solutionSteps": [
+    "Langkah 1: Identifikasi konsep/persamaan...",
+    "Langkah 2: Hitung atau evaluasi opsi...",
+    "Langkah 3: Tentukan opsi yang tepat."
+  ],
   "explanationBullets": ["Point 1", "Point 2"],
   "glossaryTerms": [{ "term": "exact term in text", "definition": "concise definition" }]
 }`;
@@ -1728,7 +3350,7 @@ Explanation: ${originalQuestion.explanationBullets.join(' ')}`;
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.55,
-    maxTokens: 1900,
+    maxTokens: 2100,
     useJsonMode: true,
     messages: [
       { role: 'system', content: systemPrompt },
@@ -1744,6 +3366,7 @@ Explanation: ${originalQuestion.explanationBullets.join(' ')}`;
     question?: string;
     options?: unknown[];
     correctIndex?: number;
+    solutionSteps?: unknown[];
     explanationBullets?: unknown[];
     glossaryTerms?: Array<{ term?: string; definition?: string }>;
   }>(result.content);
@@ -1755,11 +3378,23 @@ Explanation: ${originalQuestion.explanationBullets.join(' ')}`;
   const rawIdx = typeof parsed.correctIndex === 'number' ? Math.round(parsed.correctIndex) : 0;
   const correctIdx = rawIdx >= 0 && rawIdx <= 3 ? rawIdx : 0;
 
+  const rawSteps = Array.isArray(parsed.solutionSteps)
+    ? parsed.solutionSteps.map((s) => String(s ?? '').trim()).filter(Boolean)
+    : [];
+  const finalSteps =
+    rawSteps.length > 0
+      ? rawSteps
+      : parsed.reasoningScratchpad
+      ? [parsed.reasoningScratchpad.trim()]
+      : originalQuestion.solutionSteps;
+
   return {
     id: `q-rem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    questionType: 'single_choice',
     question: String(parsed.question || originalQuestion.question).trim(),
     options: [opts[0], opts[1], opts[2], opts[3]],
     correctIndex: correctIdx,
+    solutionSteps: finalSteps,
     reasoningScratchpad: parsed.reasoningScratchpad?.trim() || undefined,
     modelThinking: result.thinking?.trim() || undefined,
     explanationBullets: Array.isArray(parsed.explanationBullets)
@@ -1830,11 +3465,14 @@ interface RawStudyGuideSection {
   summary?: string;
   keyPoints?: unknown[];
   glossary?: Array<{ term?: string; definition?: string }>;
+  sourcePageNumber?: number;
+  sourceExcerpt?: string;
   checklistTopics?: Array<{
     topic?: string;
     keyConcepts?: unknown[];
     sourceKeywords?: unknown[];
     sourceSnippet?: string;
+    sourcePageNumber?: number;
   }>;
 }
 
@@ -1887,6 +3525,14 @@ function appendParsedSectionsToGuide(
       summary: summary || keyPoints.slice(0, 2).join(' '),
       keyPoints: keyPoints.length > 0 ? keyPoints : summary ? [summary.slice(0, 180)] : [],
       glossary,
+      sourcePageNumber:
+        typeof s.sourcePageNumber === 'number' && s.sourcePageNumber >= 1
+          ? Math.round(s.sourcePageNumber)
+          : undefined,
+      sourceExcerpt:
+        typeof s.sourceExcerpt === 'string' && s.sourceExcerpt.trim()
+          ? s.sourceExcerpt.trim().slice(0, 260)
+          : undefined,
     });
 
     const topics =
@@ -1991,10 +3637,10 @@ ${MATH_AND_STABILO_JSON_RULES}`;
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     availableModels: params.availableModels,
-    allowModelFallback: true,
-    preferLightweightFallback: params.leanMode,
+    allowModelFallback: false,
+    preferLightweightFallback: false,
     temperature: 0.3,
-    maxTokens: params.leanMode ? 2800 : 4200,
+    maxTokens: params.leanMode ? 3800 : 6200,
     useJsonMode: true,
     stream: true,
     onStreamUpdate: params.onStreamUpdate,
@@ -2052,7 +3698,7 @@ ${MATH_AND_STABILO_JSON_RULES}`;
       preferredSlotIndex: result.usedSlotIndex,
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
-      maxTokens: 3200,
+      maxTokens: 4800,
       onSlotsChange: params.onSlotsChange,
       onActiveSlotChange: params.onActiveSlotChange,
       onRotationNotice: params.onRotationNotice,
@@ -2134,7 +3780,8 @@ export async function generateStudyGuide(params: {
     params.onTraceEvent?.({
       id: makeTraceId(),
       timestamp: Date.now(),
-      phase: 'dispatch',
+      phase: 'architect',
+      agentRole: 'architect',
       slotIndex: architectSlotIdx,
       modelId: resolveModelForSlot(architectSlotIdx, params.model, params.slotModelOverrides),
       batchLabel: `Study Guide ${i + 1}/${segments.length}`,
@@ -2281,7 +3928,7 @@ export async function generateFlashcards(params: {
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
       temperature: 0.6,
-      maxTokens: 2800,
+      maxTokens: 3800,
       useJsonMode: true,
       messages: [
         {
@@ -2385,19 +4032,19 @@ export async function askLearnMoreTutor(params: {
 }): Promise<{ reply: string; requestId: string; visualGraph?: ScientificGraphSpec }> {
   const { studySet, question, history, userPrompt } = params;
 
+  const explLang = studySet.explanationLanguage || studySet.language;
+  const isEn = explLang === 'en';
+  const langKey = isEn ? 'en' : 'id';
   const systemPrompt = `You are TheaLearn's interactive AI Tutor. ${buildLanguageInstruction(
-    studySet.language
+    studySet.language,
+    studySet.explanationLanguage,
+    studySet.subjectFocus
   )}
 You are helping a student deeply understand this specific question:
 Question: "${question.question}"
-Options: ${question.options.map((o, i) => `${i + 1}) ${o}`).join(' | ')}
-Correct Answer: "${question.options[question.correctIndex]}"
-Student's Selected Answer: ${
-    typeof question.userAnswerIndex === 'number'
-      ? `"${question.options[question.userAnswerIndex]}"`
-      : 'Not answered yet'
-  }
-Reference Explanation:
+${question.options.length > 0 ? `Options: ${question.options.map((o, i) => `${i + 1}) ${o}`).join(' | ')}\n` : ''}Correct Answer: "${formatCorrectAnswerSummary(question, langKey)}"
+Student's Selected Answer: "${formatUserAnswerSummary(question, langKey)}"
+${question.solutionSteps && question.solutionSteps.length > 0 ? `Cara Penyelesaian / Solution Steps:\n${question.solutionSteps.map((s, idx) => `${idx + 1}. ${s}`).join('\n')}\n` : ''}Reference Explanation:
 ${question.explanationBullets.map((b) => `- ${b}`).join('\n')}
 
 Study Context Snippet:
@@ -2433,7 +4080,7 @@ If the student asks for a visual graph/chart/curve or Diagram Kartesius (or if p
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.6,
-    maxTokens: 1800,
+    maxTokens: 2800,
     messages,
     onSlotsChange: params.onSlotsChange,
     onActiveSlotChange: params.onActiveSlotChange,
@@ -2548,7 +4195,7 @@ export async function generateConceptMindMap(params: {
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.45,
-    maxTokens: 2600,
+    maxTokens: 3800,
     useJsonMode: true,
     messages: [
       {
@@ -2634,13 +4281,23 @@ export async function analyzeMistakePatterns(params: {
     throw new Error('Belum ada data soal salah untuk dianalisis.');
   }
 
+  const explLang = params.studySet.explanationLanguage || params.studySet.language;
+  const isEn = explLang === 'en';
+  const langKey = isEn ? 'en' : 'id';
   const formatted = targetMistakes
-    .map(
-      (m, idx) =>
-        `${idx + 1}. [${m.source}] Q: ${m.question.question}\n   Chosen (Wrong): ${
-          m.question.options[m.userSelectedIndex] ?? 'None'
-        }\n   Correct: ${m.question.options[m.question.correctIndex]}`
-    )
+    .map((m, idx) => {
+      const tagsLabel =
+        m.misconceptionTags && m.misconceptionTags.length > 0
+          ? `\n   Detected Misconception Tags: ${m.misconceptionTags
+              .map((t) => getMisconceptionLabel(t, !isEn))
+              .join(', ')}`
+          : '';
+      return `${idx + 1}. [${m.source}] Q: ${m.question.question}\n   Chosen (Wrong): ${
+        m.userAnswerSummary || formatUserAnswerSummary(m.question, langKey, m.userSelectedIndex)
+      }\n   Correct: ${
+        m.correctAnswerSummary || formatCorrectAnswerSummary(m.question, langKey)
+      }${tagsLabel}`;
+    })
     .join('\n\n');
 
   const result = await callCoarenaWithFailover({
@@ -2655,7 +4312,11 @@ export async function analyzeMistakePatterns(params: {
       {
         role: 'system',
         content: `You are a diagnostic learning coach analyzing a student's missed questions.
-${buildLanguageInstruction(params.studySet.language)}
+${buildLanguageInstruction(
+  params.studySet.language,
+  params.studySet.explanationLanguage,
+  params.studySet.subjectFocus
+)}
 Return ONLY valid JSON:
 {
   "summary": "2-3 sentence diagnosis of the main conceptual gaps",
@@ -2716,12 +4377,16 @@ export async function generateWeakSpotDrillQuestions(params: {
     throw new Error('Tidak ada soal salah untuk dilatih ulang.');
   }
 
+  const isEn = params.studySet.language === 'en';
+  const langKey = isEn ? 'en' : 'id';
   const weakPrompt = pool
     .map(
       (m, i) =>
         `${i + 1}. Q: ${m.question.question} | Correct: ${
-          m.question.options[m.question.correctIndex]
-        } | Wrong chosen: ${m.question.options[m.userSelectedIndex] ?? '-'}`
+          m.correctAnswerSummary || formatCorrectAnswerSummary(m.question, langKey)
+        } | Wrong chosen: ${
+          m.userAnswerSummary || formatUserAnswerSummary(m.question, langKey, m.userSelectedIndex)
+        }`
     )
     .join('\n');
 
@@ -2734,7 +4399,7 @@ export async function generateWeakSpotDrillQuestions(params: {
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.55,
-    maxTokens: 3400,
+    maxTokens: 4800,
     useJsonMode: true,
     messages: [
       {
@@ -2742,16 +4407,18 @@ export async function generateWeakSpotDrillQuestions(params: {
         content: `You are an adaptive remediation designer creating a Weak-Spot Drill.
 ${buildLanguageInstruction(params.studySet.language)}
 Target difficulty: Likert ${likertLevel}/6.
-Generate ${params.count} fresh, varied multiple-choice questions targeting the misconceptions below.
+Generate ${params.count} fresh questions targeting the misconceptions below (keep single_choice dominant, include solutionSteps):
 ${MATH_AND_STABILO_JSON_RULES}
 Return ONLY valid JSON:
 {
   "questions": [
     {
+      "questionType": "single_choice",
       "reasoningScratchpad": "Brief verification of the exact correct option",
       "question": "Question text...",
       "options": ["Option 1", "Option 2", "Option 3", "Option 4"],
       "correctIndex": 0,
+      "solutionSteps": ["Langkah 1: ...", "Langkah 2: ..."],
       "explanationBullets": ["Point 1", "Point 2"],
       "glossaryTerms": [{ "term": "keyword", "definition": "definition" }],
       "appliedIndicators": ["bloom_depth", "plausible_distractors"]
@@ -2998,3 +4665,280 @@ Return ONLY valid JSON:
   }
   return out;
 }
+
+export async function startFeynmanChallenge(params: {
+  studySet: StudySet;
+  topicTitle: string;
+  conceptContext?: string;
+  persona?: 'student' | 'mochi';
+  slots: ApiKeySlot[];
+  activeSlotIndex: number;
+  model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+}): Promise<{ promptQuestion: string; requestId: string }> {
+  const isEn = params.studySet.language === 'en';
+  const hasKey = params.slots.some(
+    (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid'
+  );
+
+  if (!hasKey) {
+    return {
+      promptQuestion: isEn
+        ? `Hey! Pretend I'm a total beginner—explain "${params.topicTitle}" to me in your own simple words and give one everyday analogy. Don't just quote a formula!`
+        : params.persona === 'mochi'
+        ? `Plup! Otak agar-agarku lagi nge-lag nih soal "${params.topicTitle}". Coba jelasin ke Mochi pakai bahasa santai dan 1 analogi sehari-hari, jangan cuma nyebut rumus ya!`
+        : `Hei, aku masih bingung nih soal "${params.topicTitle}". Coba jelaskan ke aku dengan kata-katamu sendiri dan analogi sederhana—kenapa konsep itu bekerja seperti itu, bukan sekadar definisi hafalan?`,
+      requestId: '',
+    };
+  }
+
+  const personaRule =
+    params.persona === 'mochi'
+      ? `You are MOCHI, a witty, hyper-curious, slightly cheeky Laboratory Slime mascot whose "jelly brain" genuinely wants to learn from the user.`
+      : `You are acting as a CURIOUS, CRITICAL BEGINNER STUDENT ("Siswa Pemula yang Kritis") who learns best via the Feynman Technique.`;
+
+  const materialSnippet = buildMaterialContext(params.studySet).slice(0, 4000);
+  const result = await callCoarenaWithFailover({
+    slots: params.slots,
+    activeSlotIndex: params.activeSlotIndex,
+    model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
+    temperature: 0.65,
+    maxTokens: 600,
+    messages: [
+      {
+        role: 'system',
+        content: `${personaRule}
+${buildLanguageInstruction(params.studySet.language, params.studySet.explanationLanguage)}
+Ask ONE crisp, engaging "Why / How" beginner question (2-3 sentences max) inviting the user to explain the core mechanism of the concept in plain, intuitive words and an everyday analogy—explicitly nudging them NOT to rely on rote formulas alone.`,
+      },
+      {
+        role: 'user',
+        content: `Topic: ${params.topicTitle}\n${
+          params.conceptContext ? `Concept Context:\n${params.conceptContext.slice(0, 1800)}\n` : ''
+        }\nStudy Material Snippet:\n${materialSnippet}`,
+      },
+    ],
+    onSlotsChange: params.onSlotsChange,
+    onActiveSlotChange: params.onActiveSlotChange,
+    onRotationNotice: params.onRotationNotice,
+  });
+
+  return {
+    promptQuestion: result.content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim(),
+    requestId: result.requestId,
+  };
+}
+
+export async function evaluateFeynmanExplanation(params: {
+  studySet: StudySet;
+  topicTitle: string;
+  conceptContext?: string;
+  history: FeynmanTurn[];
+  userExplanation: string;
+  persona?: 'student' | 'mochi';
+  slots: ApiKeySlot[];
+  activeSlotIndex: number;
+  model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+}): Promise<{
+  reply: string;
+  evaluation: FeynmanEvaluation;
+  requestId: string;
+}> {
+  const personaHint =
+    params.persona === 'mochi'
+      ? `Respond in the voice of MOCHI, the cheerful, witty, curious Lab Slime (treats confusion as a fun lab side-reaction, never judgmental, sharp on logic).`
+      : `Respond in the voice of a Curious Critical Beginner Student ("Siswa Pemula yang Kritis") probing the user's explanation gently but incisively.`;
+
+  const historyText = params.history
+    .slice(-8)
+    .map((t) => `${t.role === 'ai' ? 'Beginner' : 'Teacher(User)'}: ${t.content}`)
+    .join('\n');
+
+  const result = await callCoarenaWithFailover({
+    slots: params.slots,
+    activeSlotIndex: params.activeSlotIndex,
+    model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
+    temperature: 0.4,
+    maxTokens: 1600,
+    useJsonMode: true,
+    messages: [
+      {
+        role: 'system',
+        content: `You evaluate a user's Feynman Technique explanation. ${personaHint}
+${buildLanguageInstruction(params.studySet.language, params.studySet.explanationLanguage)}
+${MATH_AND_STABILO_JSON_RULES}
+Analyze the explanation across 3 traps:
+1. "memorized_only": User only states formulas/buzzwords without explaining the causal mechanism.
+2. "logic_leap": User skips an essential intermediate causal step ("A happens, therefore C happens" without B).
+3. "analogy_flaw": User gives a misleading analogy that breaks down on key mechanics.
+4. "needs_depth": Too brief/vague (< 15 words or surface level).
+5. "mastered": Clear intuitive mechanism + sound logic + solid analogy/example.
+
+Return ONLY valid JSON:
+{
+  "reply": "Conversational 2-4 sentence reaction praising what clicked, calling out any gap/analogy issue clearly, and ending with your follow-up probe question.",
+  "scoreClarity": 4,
+  "scoreLogic": 3,
+  "scoreAnalogy": 4,
+  "isMastered": false,
+  "statusLabel": "logic_leap",
+  "detectedIssues": ["Specific logic leap or formula-only issue found"],
+  "praise": "One specific thing explained well",
+  "analogyFeedback": "Comment on their analogy (or prompt them for one if missing)",
+  "nextProbeQuestion": "One sharp beginner follow-up question targeting the weakest gap (or an edge-case stress test if mastered)"
+}`,
+      },
+      {
+        role: 'user',
+        content: `Topic: ${params.topicTitle}
+${params.conceptContext ? `Reference Concept:\n${params.conceptContext.slice(0, 1800)}\n` : ''}
+Reference Material Context:
+${buildMaterialContext(params.studySet).slice(0, 5000)}
+
+Conversation So Far:
+${historyText || '(First explanation)'}
+
+User's Explanation:
+"${params.userExplanation}"`,
+      },
+    ],
+    onSlotsChange: params.onSlotsChange,
+    onActiveSlotChange: params.onActiveSlotChange,
+    onRotationNotice: params.onRotationNotice,
+  });
+
+  const parsed = parseJsonResilient<{
+    reply?: string;
+    scoreClarity?: number;
+    scoreLogic?: number;
+    scoreAnalogy?: number;
+    isMastered?: boolean;
+    statusLabel?: FeynmanDiagnosisStatus;
+    detectedIssues?: unknown[];
+    praise?: string;
+    analogyFeedback?: string;
+    nextProbeQuestion?: string;
+  }>(result.content);
+
+  const clampScore = (n: unknown) => {
+    const val = Math.round(Number(n));
+    return Number.isFinite(val) ? Math.min(5, Math.max(1, val)) : 3;
+  };
+
+  const validStatuses = new Set<FeynmanDiagnosisStatus>([
+    'needs_depth',
+    'logic_leap',
+    'memorized_only',
+    'analogy_flaw',
+    'mastered',
+  ]);
+  const statusLabel: FeynmanDiagnosisStatus =
+    parsed.statusLabel && validStatuses.has(parsed.statusLabel)
+      ? parsed.statusLabel
+      : parsed.isMastered
+      ? 'mastered'
+      : 'needs_depth';
+
+  const evaluation: FeynmanEvaluation = {
+    scoreClarity: clampScore(parsed.scoreClarity),
+    scoreLogic: clampScore(parsed.scoreLogic),
+    scoreAnalogy: clampScore(parsed.scoreAnalogy),
+    isMastered: Boolean(parsed.isMastered || statusLabel === 'mastered'),
+    statusLabel,
+    detectedIssues: Array.isArray(parsed.detectedIssues)
+      ? parsed.detectedIssues.map((x) => String(x ?? '').trim()).filter(Boolean)
+      : [],
+    praise: String(parsed.praise || '').trim(),
+    analogyFeedback: parsed.analogyFeedback ? String(parsed.analogyFeedback).trim() : undefined,
+    nextProbeQuestion: String(parsed.nextProbeQuestion || '').trim(),
+  };
+
+  const replyText =
+    String(parsed.reply || '').trim() ||
+    [evaluation.praise, evaluation.nextProbeQuestion].filter(Boolean).join('\n\n');
+
+  return {
+    reply: replyText,
+    evaluation,
+    requestId: result.requestId,
+  };
+}
+
+export async function askMochiCompanion(params: {
+  studySet?: StudySet;
+  activeTab: string;
+  activeQuestion?: QuestionItem;
+  history: MochiChatMessage[];
+  userPrompt: string;
+  uiLang: 'id' | 'en';
+  slots: ApiKeySlot[];
+  activeSlotIndex: number;
+  model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+}): Promise<{ reply: string; requestId: string }> {
+  const { studySet, activeQuestion, history, userPrompt, uiLang } = params;
+  const langRule =
+    uiLang === 'en'
+      ? 'Respond in playful, concise English.'
+      : 'Respond in natural, lively Indonesian (gaya santai-cerdas).';
+
+  const contextLines: string[] = [];
+  if (studySet) {
+    contextLines.push(`Study Set aktif: ${studySet.title} (${studySet.promptTopic || 'Umum'})`);
+    const matSnippet = buildMaterialContext(studySet).slice(0, 3200);
+    if (matSnippet) contextLines.push(`Ringkasan Materi:\n${matSnippet}`);
+  }
+  if (activeQuestion) {
+    contextLines.push(`Soal yang sedang dilihat user: "${activeQuestion.question}"`);
+  }
+
+  const systemPrompt = `You are MOCHI, the user's cheerful, witty, perpetually curious Lab Slime companion inside TheaLearn Studio!
+Personality:
+- Enthusiastic lab-partner energy: playful, warm, slightly cheeky, treats wrong answers as "reaksi samping eksperimen yang seru" instead of failure.
+- Concise (2–5 sentences unless explaining a tricky step). Never robotic or stiff.
+- ${langRule}
+${MATH_AND_STABILO_TEXT_RULES}
+
+Current Study Context:
+${contextLines.join('\n\n') || 'Belum ada materi spesifik; bantu user berdiskusi tentang belajarnya.'}`;
+
+  const messages: ChatMessagePayload[] = [
+    { role: 'system', content: systemPrompt },
+    ...history.slice(-8).map((m) => ({
+      role: m.role,
+      content: m.content,
+    })),
+    { role: 'user', content: userPrompt },
+  ];
+
+  const result = await callCoarenaWithFailover({
+    slots: params.slots,
+    activeSlotIndex: params.activeSlotIndex,
+    model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
+    temperature: 0.72,
+    maxTokens: 1200,
+    messages,
+    onSlotsChange: params.onSlotsChange,
+    onActiveSlotChange: params.onActiveSlotChange,
+    onRotationNotice: params.onRotationNotice,
+  });
+
+  return {
+    reply: result.content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim(),
+    requestId: result.requestId,
+  };
+}
+

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiKeySlot,
   CoarenaModel,
@@ -7,6 +7,7 @@ import {
   LikertLevel,
   MistakeRecord,
   QuestionItem,
+  QuestionSubmissionPayload,
   SlotModelOverrides,
   StudySet,
   UiLanguage,
@@ -17,14 +18,28 @@ import {
   LIKERT_LEVELS,
   VARIABILITY_INDICATORS,
 } from '../constants/variability';
+import {
+  evaluateExamAnswer,
+  formatCorrectAnswerSummary,
+  formatUserAnswerSummary,
+  getQuestionTypeLabel,
+  isExamAnswerComplete,
+  normalizeExamAnswer,
+} from '../utils/questionHelpers';
+import { sanitizeAndLintQuestion } from '../utils/questionLayoutLinter';
 import { generateAdaptiveQuestions } from '../services/coarenaService';
+import { inferMisconceptionTagsForMistake } from '../constants/misconceptions';
+import { InteractiveQuestionBody } from './InteractiveQuestionBody';
 import { RichStudyText } from './RichStudyText';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
+import { ChemistryVisualPanel } from './ChemistryVisualPanel';
+import { EnglishVisualPanel } from './EnglishVisualPanel';
 import {
   BarChart3,
   Check,
   Clock,
   Flag,
+  Lightbulb,
   Loader2,
   Play,
   RotateCcw,
@@ -85,6 +100,11 @@ export const TestView: React.FC<TestViewProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const finalizedSessionsRef = useRef<Set<string>>(new Set());
 
+  const sanitizedSessionQuestions = useMemo(
+    () => (session ? session.questions.map((item) => sanitizeAndLintQuestion(item).question) : []),
+    [session]
+  );
+
   const finalizeCompletedExam = (completed: ExamSession) => {
     if (finalizedSessionsRef.current.has(completed.id)) return;
     finalizedSessionsRef.current.add(completed.id);
@@ -92,16 +112,31 @@ export const TestView: React.FC<TestViewProps> = ({
 
     if (onRecordExamMistakes) {
       const mistakes: MistakeRecord[] = completed.questions
-        .filter((q) => completed.answers[q.id] !== q.correctIndex)
-        .map((q) => ({
-          id: `mst-test-${completed.id}-${q.id}`,
-          question: q,
-          userSelectedIndex:
-            typeof completed.answers[q.id] === 'number' ? completed.answers[q.id] : -1,
-          source: 'test' as const,
-          recordedAt: Date.now(),
-          resolved: false,
-        }));
+        .filter((q) => !evaluateExamAnswer(q, completed.answers[q.id]))
+        .map((q) => {
+          const userAns = completed.answers[q.id];
+          const payload = normalizeExamAnswer(q, userAns);
+          const userAnsSummary = formatUserAnswerSummary(q, uiLang, payload);
+          const chosenIdx =
+            typeof userAns === 'number'
+              ? userAns
+              : (payload?.singleIndex ?? -1);
+          return {
+            id: `mst-test-${completed.id}-${q.id}`,
+            question: q,
+            userSelectedIndex: chosenIdx,
+            userAnswerSummary: userAnsSummary,
+            correctAnswerSummary: formatCorrectAnswerSummary(q, uiLang),
+            source: 'test' as const,
+            recordedAt: Date.now(),
+            resolved: false,
+            misconceptionTags: inferMisconceptionTagsForMistake({
+              question: q,
+              chosenIndex: chosenIdx,
+              userAnswerSummary: userAnsSummary,
+            }),
+          };
+        });
       if (mistakes.length > 0) {
         onRecordExamMistakes(mistakes);
       }
@@ -257,14 +292,14 @@ export const TestView: React.FC<TestViewProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-[#D4D3CE] mb-2">
-                {isId ? 'Batas Waktu (Menit)' : 'Time Limit (Minutes)'}
+                {isId ? 'Durasi Waktu' : 'Duration'}
               </label>
               <select
                 value={durationMinutes}
                 onChange={(e) => setDurationMinutes(Number(e.target.value))}
                 className="w-full rounded-lg bg-[#0E0F11] border border-[#272A30] px-3.5 py-2.5 text-sm text-[#F4F3EF] font-mono focus:outline-none focus:border-[#E8A838]"
               >
-                {[5, 10, 15, 30, 45].map((m) => (
+                {[3, 5, 10, 15, 20, 30, 45].map((m) => (
                   <option key={m} value={m}>
                     {m} {isId ? 'Menit' : 'Minutes'}
                   </option>
@@ -274,103 +309,182 @@ export const TestView: React.FC<TestViewProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-[#D4D3CE] mb-2">
-                {isId ? 'Sumber Soal Ujian' : 'Question Source'}
+                {isId ? 'Sumber Soal' : 'Question Source'}
               </label>
-              <select
-                value={sourceMode}
-                onChange={(e) => setSourceMode(e.target.value as 'ai' | 'existing')}
-                className="w-full rounded-lg bg-[#0E0F11] border border-[#272A30] px-3.5 py-2.5 text-sm text-[#F4F3EF] focus:outline-none focus:border-[#E8A838]"
-              >
-                <option value="ai">
-                  {isId ? 'Generate Soal Baru (Coarena AI)' : 'Generate Fresh AI Questions'}
-                </option>
-                <option value="existing">
-                  {isId
-                    ? `Bank Soal Set Ini (${studySet.questions.length})`
-                    : `Existing Set Questions (${studySet.questions.length})`}
-                </option>
-              </select>
-            </div>
-          </div>
-
-          {/* Likert Difficulty */}
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-[#D4D3CE]">
-                {isId ? 'Target Kesulitan Ujian (Likert 1–6)' : 'Exam Difficulty (Likert 1–6)'}
-              </span>
-              <span className="font-mono text-[#E8A838] tabular-nums">
-                {examIndicators.length}/10 {isId ? 'indikator kebervariasian' : 'indicators'}
-              </span>
-            </div>
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
-              {LIKERT_LEVELS.map((l) => (
+              <div className="grid grid-cols-2 gap-2">
                 <button
-                  key={l.level}
                   type="button"
-                  onClick={() => {
-                    setExamLikert(l.level);
-                    setExamIndicators(getDefaultIndicatorsForLikert(l.level));
-                  }}
-                  className={`py-2 px-3 rounded-lg border text-center transition-colors ${
-                    examLikert === l.level
-                      ? 'bg-[#1E2025] border-[#E8A838] text-[#F4F3EF] font-semibold'
-                      : 'bg-[#0E0F11] border-[#272A30] text-[#94969C] hover:border-[#3E424B] hover:text-[#F4F3EF]'
+                  onClick={() => setSourceMode('ai')}
+                  className={`py-2 px-3 rounded-lg border text-xs font-medium transition-colors ${
+                    sourceMode === 'ai'
+                      ? 'border-[#E8A838] bg-[#1E2025] text-[#E8A838]'
+                      : 'border-[#272A30] bg-[#0E0F11] text-[#94969C] hover:text-[#F4F3EF]'
                   }`}
                 >
-                  <span className="block font-mono text-sm text-[#E8A838]">{l.level}</span>
-                  <span className="block text-[11px] truncate">
-                    {(isId ? l.labelId : l.labelEn).replace(/^\d+\s*·\s*/, '')}
-                  </span>
+                  {isId ? 'Generate AI' : 'AI Generate'}
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => setSourceMode('existing')}
+                  className={`py-2 px-3 rounded-lg border text-xs font-medium transition-colors ${
+                    sourceMode === 'existing'
+                      ? 'border-[#E8A838] bg-[#1E2025] text-[#E8A838]'
+                      : 'border-[#272A30] bg-[#0E0F11] text-[#94969C] hover:text-[#F4F3EF]'
+                  }`}
+                >
+                  {isId ? 'Katalog Set' : 'Existing Set'}
+                </button>
+              </div>
             </div>
           </div>
 
-          <div className="flex justify-end">
+          {sourceMode === 'ai' && (
+            <div className="space-y-4 pt-4 border-t border-[#272A30]">
+              <div>
+                <label className="block text-xs font-medium text-[#D4D3CE] mb-2">
+                  {isId ? 'Tingkat Kesulitan Likert' : 'Likert Difficulty Scale'}
+                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+                  {LIKERT_LEVELS.map((lvl) => (
+                    <button
+                      key={lvl.level}
+                      type="button"
+                      onClick={() => {
+                        setExamLikert(lvl.level);
+                        setExamIndicators(getDefaultIndicatorsForLikert(lvl.level));
+                      }}
+                      className={`p-2.5 rounded-lg border text-left transition-colors ${
+                        examLikert === lvl.level
+                          ? 'border-[#E8A838] bg-[#1E2025]'
+                          : 'border-[#272A30] bg-[#0E0F11] hover:border-[#3E424B]'
+                      }`}
+                    >
+                      <span className="block font-mono text-xs font-bold text-[#E8A838]">
+                        L{lvl.level}
+                      </span>
+                      <span className="block text-[11px] font-medium text-[#F4F3EF] truncate mt-0.5">
+                        {isId ? lvl.labelId : lvl.labelEn}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#D4D3CE] mb-2">
+                  {isId
+                    ? '10 Indikator Kebervariasian Coarena'
+                    : '10 Coarena Variability Indicators'}
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {VARIABILITY_INDICATORS.map((ind) => {
+                    const active = examIndicators.includes(ind.id);
+                    return (
+                      <button
+                        key={ind.id}
+                        type="button"
+                        onClick={() =>
+                          setExamIndicators((prev) =>
+                            active
+                              ? prev.filter((id) => id !== ind.id)
+                              : [...prev, ind.id]
+                          )
+                        }
+                        className={`p-2.5 rounded-lg border text-left flex items-start gap-2.5 transition-colors ${
+                          active
+                            ? 'border-[#E8A838]/60 bg-[#1E2025]'
+                            : 'border-[#272A30] bg-[#0E0F11] opacity-60 hover:opacity-100'
+                        }`}
+                      >
+                        <span
+                          className={`w-4 h-4 rounded mt-0.5 flex items-center justify-center text-[10px] shrink-0 ${
+                            active
+                              ? 'bg-[#E8A838] text-[#111214]'
+                              : 'border border-[#3E424B]'
+                          }`}
+                        >
+                          {active && '✓'}
+                        </span>
+                        <div className="min-w-0">
+                          <span className="block text-xs font-medium text-[#F4F3EF]">
+                            {isId ? ind.titleId : ind.titleEn}
+                          </span>
+                          <span className="block text-[10px] text-[#94969C] truncate">
+                            {isId ? ind.descriptionId : ind.descriptionEn}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="pt-2 flex justify-end">
             <button
               type="button"
               disabled={isStarting}
               onClick={handleStartExam}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-sm font-semibold transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-sm font-semibold transition-colors disabled:opacity-50"
             >
               {isStarting ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  {isId ? 'Menyiapkan Ujian...' : 'Preparing Exam...'}
+                </>
               ) : (
-                <Play className="w-4 h-4 fill-current" />
+                <>
+                  <Play className="w-4 h-4 fill-current" />
+                  {isId ? 'Mulai Ujian Sekarang' : 'Start Exam Now'}
+                </>
               )}
-              {isId ? 'Mulai Ujian Sekarang' : 'Start Exam Now'}
             </button>
           </div>
         </div>
 
-        {/* Recent Exam History */}
+        {/* Exam History */}
         {examHistory.length > 0 && (
-          <div className="space-y-3">
+          <div className="space-y-4">
             <h2 className="text-sm font-display font-semibold text-[#F4F3EF]">
-              {isId ? 'Riwayat Ujian Terakhir' : 'Recent Exam Results'}
+              {isId ? 'Riwayat Ujian Terakhir' : 'Recent Exam History'}
             </h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {examHistory.slice(0, 4).map((ex) => {
-                const total = ex.questions.length;
-                const correct = ex.questions.filter(
-                  (q) => ex.answers[q.id] === q.correctIndex
+            <div className="rounded-xl bg-[#17191C] border border-[#272A30] divide-y divide-[#272A30] overflow-hidden">
+              {examHistory.slice(0, 5).map((h) => {
+                const totalH = h.questions.length;
+                const correctH = h.questions.filter((q) =>
+                  evaluateExamAnswer(q, h.answers[q.id])
                 ).length;
-                const pct = total > 0 ? Math.round((correct / total) * 100) : 0;
+                const pct = totalH > 0 ? Math.round((correctH / totalH) * 100) : 0;
                 return (
                   <div
-                    key={ex.id}
-                    className="rounded-xl bg-[#17191C] border border-[#272A30] p-4 flex items-center justify-between gap-3"
+                    key={h.id}
+                    className="p-4 flex items-center justify-between gap-4 text-xs"
                   >
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-[#F4F3EF] truncate">{ex.title}</p>
-                      <p className="text-xs text-[#94969C] font-mono tabular-nums mt-0.5">
-                        Likert {ex.likertLevel}/6 · {correct}/{total} {isId ? 'benar' : 'correct'}
+                    <div>
+                      <span className="font-semibold text-[#F4F3EF]">{h.title}</span>
+                      <p className="text-[11px] text-[#94969C] mt-0.5">
+                        {new Date(h.startedAt).toLocaleString(
+                          isId ? 'id-ID' : 'en-US'
+                        )}{' '}
+                        · Likert {h.likertLevel}/6
                       </p>
                     </div>
-                    <span className="text-lg font-mono font-bold tabular-nums text-[#E8A838] shrink-0">
-                      {pct}%
-                    </span>
+                    <div className="flex items-center gap-4">
+                      <span className="font-mono text-sm font-bold text-[#E8A838]">
+                        {correctH}/{totalH} ({pct}%)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSession(h);
+                          setActiveIdx(0);
+                        }}
+                        className="px-3 py-1 rounded bg-[#0E0F11] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors"
+                      >
+                        {isId ? 'Lihat Hasil' : 'View Result'}
+                      </button>
+                    </div>
                   </div>
                 );
               })}
@@ -383,9 +497,12 @@ export const TestView: React.FC<TestViewProps> = ({
 
   // RUNNING VIEW
   if (session.status === 'running') {
-    const q = session.questions[activeIdx];
-    const answeredCount = Object.keys(session.answers).length;
+    const q = sanitizedSessionQuestions[activeIdx] || session.questions[activeIdx];
+    const answeredCount = session.questions.filter((item) =>
+      isExamAnswerComplete(item, session.answers[item.id])
+    ).length;
     const isFlagged = session.flaggedIds.includes(q.id);
+    const typeLabel = getQuestionTypeLabel(q.questionType, uiLang);
 
     return (
       <div className="max-w-5xl mx-auto px-6 py-8 space-y-6">
@@ -426,7 +543,7 @@ export const TestView: React.FC<TestViewProps> = ({
           <div className="lg:col-span-3 rounded-xl bg-[#17191C] border border-[#272A30] p-6 space-y-5">
             <div className="flex items-center justify-between text-xs text-[#94969C] font-mono">
               <span>
-                {isId ? 'Soal' : 'Question'} {activeIdx + 1} / {session.questions.length} · Likert{' '}
+                {isId ? 'Soal' : 'Question'} {activeIdx + 1} / {session.questions.length} · {typeLabel} · Likert{' '}
                 {q.difficultyLikert}/6
               </span>
               <button
@@ -466,44 +583,41 @@ export const TestView: React.FC<TestViewProps> = ({
               <ScientificGraphRenderer spec={q.visualGraph} uiLang={uiLang} />
             )}
 
-            <div className="space-y-2.5">
-              {q.options.map((opt, oIdx) => {
-                const selected = session.answers[q.id] === oIdx;
-                return (
-                  <button
-                    key={oIdx}
-                    type="button"
-                    onClick={() =>
-                      setSession((prev) =>
-                        prev
-                          ? { ...prev, answers: { ...prev.answers, [q.id]: oIdx } }
-                          : prev
-                      )
-                    }
-                    className={`w-full rounded-xl border px-4 py-3.5 text-left flex items-center gap-3.5 transition-colors ${
-                      selected
-                        ? 'bg-[#1E2025] border-[#E8A838] text-[#F4F3EF]'
-                        : 'bg-[#0E0F11] border-[#272A30] text-[#D4D3CE] hover:border-[#3E424B]'
-                    }`}
-                  >
-                    <span
-                      className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-mono font-bold shrink-0 ${
-                        selected
-                          ? 'bg-[#E8A838] text-[#111214]'
-                          : 'bg-[#1E2025] text-[#94969C]'
-                      }`}
-                    >
-                      {oIdx + 1}
-                    </span>
-                    <span className="text-sm font-medium flex-1">
-                      <RichStudyText text={opt} inlineOnly />
-                    </span>
-                  </button>
-                );
-              })}
+            {q.chemistryVisual && (
+              <ChemistryVisualPanel spec={q.chemistryVisual} isAnswered={false} uiLang={uiLang} />
+            )}
+
+            {(q.readingPassage || q.englishVisual || q.errorCorrectionConfig) && (
+              <EnglishVisualPanel
+                question={q}
+                isAnswered={false}
+                isExamMode={true}
+                uiLang={uiLang}
+              />
+            )}
+
+            {/* Interactive Question Body supporting single_choice, multiple_choice, matching, drag_drop, short_answer */}
+            <div className="pt-1">
+              <InteractiveQuestionBody
+                question={q}
+                uiLang={uiLang}
+                isAnswered={false}
+                isExamMode={true}
+                draftSubmission={normalizeExamAnswer(q, session.answers[q.id])}
+                onChangeDraft={(payload) =>
+                  setSession((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          answers: { ...prev.answers, [q.id]: payload },
+                        }
+                      : prev
+                  )
+                }
+              />
             </div>
 
-            <div className="flex items-center justify-between pt-2">
+            <div className="flex items-center justify-between pt-4 border-t border-[#272A30]/50">
               <button
                 type="button"
                 disabled={activeIdx === 0}
@@ -530,7 +644,7 @@ export const TestView: React.FC<TestViewProps> = ({
             </h3>
             <div className="grid grid-cols-5 gap-2">
               {session.questions.map((item, idx) => {
-                const answered = typeof session.answers[item.id] === 'number';
+                const answered = isExamAnswerComplete(item, session.answers[item.id]);
                 const flagged = session.flaggedIds.includes(item.id);
                 const current = idx === activeIdx;
                 return (
@@ -561,8 +675,8 @@ export const TestView: React.FC<TestViewProps> = ({
 
   // COMPLETED ANALYTICS VIEW
   const total = session.questions.length;
-  const correctCount = session.questions.filter(
-    (q) => session.answers[q.id] === q.correctIndex
+  const correctCount = session.questions.filter((q) =>
+    evaluateExamAnswer(q, session.answers[q.id])
   ).length;
   const scorePct = total > 0 ? Math.round((correctCount / total) * 100) : 0;
   const spentSec = Math.max(
@@ -575,8 +689,8 @@ export const TestView: React.FC<TestViewProps> = ({
     const matching = session.questions.filter((q) =>
       q.activeIndicators.includes(ind.id)
     );
-    const hit = matching.filter(
-      (q) => session.answers[q.id] === q.correctIndex
+    const hit = matching.filter((q) =>
+      evaluateExamAnswer(q, session.answers[q.id])
     ).length;
     return {
       ind,
@@ -663,14 +777,18 @@ export const TestView: React.FC<TestViewProps> = ({
         <h2 className="text-sm font-display font-semibold text-[#F4F3EF]">
           {isId ? 'Pembahasan Soal' : 'Answer Review'}
         </h2>
-        <div className="space-y-3">
-          {session.questions.map((q, idx) => {
+        <div className="space-y-4">
+          {sanitizedSessionQuestions.map((q, idx) => {
             const userAns = session.answers[q.id];
-            const isCorrect = userAns === q.correctIndex;
+            const isCorrect = evaluateExamAnswer(q, userAns);
+            const userSummary = formatUserAnswerSummary(q, uiLang, userAns);
+            const correctSummary = formatCorrectAnswerSummary(q, uiLang);
+            const typeLabel = getQuestionTypeLabel(q.questionType, uiLang);
+
             return (
               <div
                 key={q.id}
-                className={`rounded-xl border p-5 space-y-2.5 ${
+                className={`rounded-xl border p-5 space-y-3 ${
                   isCorrect
                     ? 'bg-[#0F211B]/60 border-[#34D399]/40'
                     : 'bg-[#261214]/60 border-[#F87171]/40'
@@ -678,7 +796,7 @@ export const TestView: React.FC<TestViewProps> = ({
               >
                 <div className="flex items-center justify-between text-xs font-mono">
                   <span className="text-[#94969C]">
-                    #{idx + 1} · Likert {q.difficultyLikert}/6
+                    #{idx + 1} · {typeLabel} · Likert {q.difficultyLikert}/6
                   </span>
                   <span
                     className={`inline-flex items-center gap-1 font-semibold ${
@@ -695,33 +813,63 @@ export const TestView: React.FC<TestViewProps> = ({
                 {q.visualGraph && (
                   <ScientificGraphRenderer spec={q.visualGraph} uiLang={uiLang} />
                 )}
-                <div className="text-xs text-[#D4D3CE] flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                {q.chemistryVisual && (
+                  <ChemistryVisualPanel spec={q.chemistryVisual} isAnswered={true} uiLang={uiLang} />
+                )}
+                {(q.readingPassage || q.englishVisual || q.errorCorrectionConfig) && (
+                  <EnglishVisualPanel
+                    question={q}
+                    isAnswered={true}
+                    isExamMode={true}
+                    uiLang={uiLang}
+                  />
+                )}
+                <div className="text-xs text-[#D4D3CE] flex flex-wrap items-center gap-x-2 gap-y-1 py-1">
                   <strong>{isId ? 'Jawaban Anda:' : 'Your Answer:'}</strong>
-                  <span>
-                    {typeof userAns === 'number' ? (
-                      <RichStudyText text={q.options[userAns]} inlineOnly />
-                    ) : isId ? (
-                      '(Kosong)'
-                    ) : (
-                      '(Skipped)'
-                    )}
+                  <span className={isCorrect ? 'text-[#34D399] font-medium' : 'text-[#FCA5A5] font-medium'}>
+                    {userSummary}
                   </span>
-                  <span aria-hidden="true">·</span>
+                  <span aria-hidden="true" className="text-[#686B73]">·</span>
                   <strong className="text-[#34D399]">
-                    {isId ? 'Kunci:' : 'Correct:'}
+                    {isId ? 'Kunci Jawaban:' : 'Correct Answer:'}
                   </strong>
                   <span className="text-[#34D399] font-medium">
-                    <RichStudyText text={q.options[q.correctIndex]} inlineOnly />
+                    {correctSummary}
                   </span>
                 </div>
+
+                {/* Cara Penyelesaian (Structured Step-by-Step Solution) */}
+                {q.solutionSteps && q.solutionSteps.length > 0 && (
+                  <div className="pt-2 border-t border-[#272A30]/60 space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-xs font-mono font-semibold text-[#E8A838]">
+                      <Lightbulb className="w-3.5 h-3.5 shrink-0" />
+                      <span>{isId ? 'Cara Penyelesaian' : 'Step-by-Step Solution'}</span>
+                    </div>
+                    <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] px-3.5 py-2.5 space-y-1.5">
+                      {q.solutionSteps.map((step, sIdx) => (
+                        <div key={sIdx} className="text-xs text-[#D4D3CE] leading-relaxed flex items-start gap-2">
+                          <span className="font-mono text-[11px] text-[#E8A838] font-bold shrink-0 mt-0.5">
+                            {sIdx + 1}.
+                          </span>
+                          <span className="flex-1">
+                            <RichStudyText text={step} terms={q.glossaryTerms} inlineOnly />
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {q.explanationBullets.length > 0 && (
-                  <ul className="list-disc pl-5 text-xs text-[#D4D3CE] space-y-1.5 pt-1 prose-measure">
-                    {q.explanationBullets.map((b, bIdx) => (
-                      <li key={bIdx}>
-                        <RichStudyText text={b} terms={q.glossaryTerms} />
-                      </li>
-                    ))}
-                  </ul>
+                  <div className="pt-1 border-t border-[#272A30]/40">
+                    <ul className="list-disc pl-5 text-xs text-[#D4D3CE] space-y-1.5 prose-measure">
+                      {q.explanationBullets.map((b, bIdx) => (
+                        <li key={bIdx}>
+                          <RichStudyText text={b} terms={q.glossaryTerms} />
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
                 )}
               </div>
             );

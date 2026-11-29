@@ -1,4 +1,9 @@
 import { QuestionItem, UiLanguage } from '../types';
+import {
+  getQuestionType,
+  resetQuestionAnswer,
+  shuffleStringArrayDeterministic,
+} from './questionHelpers';
 
 /**
  * Non-linear accelerating progress bar calculation:
@@ -40,24 +45,58 @@ export function buildOfflineRemedialFallback(
       ? '[Penguatan] Tinjau kembali konsep berikut: '
       : '[Reinforcement] Revisit this concept: ';
 
-  // Permute options deterministically so visual position changes
-  const indexed = original.options.map((opt, idx) => ({
-    opt,
-    isCorrect: idx === original.correctIndex,
-  }));
-  const rotated = [indexed[2], indexed[0], indexed[3], indexed[1]];
-  const newCorrectIndex = rotated.findIndex((item) => item.isCorrect);
-
-  return {
+  const qType = getQuestionType(original);
+  const nextId = `q-rem-local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const resetBase = resetQuestionAnswer({
     ...original,
-    id: `q-rem-local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: nextId,
     question: original.question.startsWith('[') ? original.question : `${prefix}${original.question}`,
-    options: [rotated[0].opt, rotated[1].opt, rotated[2].opt, rotated[3].opt],
-    correctIndex: newCorrectIndex >= 0 ? newCorrectIndex : 0,
-    userAnswerIndex: null,
     userRating: null,
-    answeredAt: undefined,
     isRemedial: true,
     remedialOfId: original.id,
-  };
+  });
+
+  if (qType === 'single_choice' && original.options.length >= 4) {
+    const indexed = original.options.slice(0, 4).map((opt, idx) => ({
+      opt,
+      isCorrect: idx === original.correctIndex,
+    }));
+    const rotated = [indexed[2], indexed[0], indexed[3], indexed[1]];
+    const newCorrectIndex = rotated.findIndex((item) => item.isCorrect);
+    return {
+      ...resetBase,
+      options: [rotated[0].opt, rotated[1].opt, rotated[2].opt, rotated[3].opt],
+      correctIndex: newCorrectIndex >= 0 ? newCorrectIndex : 0,
+    };
+  }
+
+  if (qType === 'multiple_choice' && original.options.length >= 2) {
+    const expectedSet = new Set(original.correctIndices || [original.correctIndex]);
+    const indexed = original.options.map((opt, idx) => ({
+      opt,
+      isCorrect: expectedSet.has(idx),
+    }));
+    const rotated = [...indexed.slice(1), indexed[0]];
+    const newCorrectIndices = rotated
+      .map((item, idx) => (item.isCorrect ? idx : -1))
+      .filter((idx) => idx >= 0);
+    return {
+      ...resetBase,
+      options: rotated.map((r) => r.opt),
+      correctIndices: newCorrectIndices,
+      correctIndex: newCorrectIndices[0] ?? 0,
+    };
+  }
+
+  if (qType === 'matching' && original.matchingPairs?.length) {
+    return {
+      ...resetBase,
+      matchingRightOptions: shuffleStringArrayDeterministic(
+        original.matchingPairs.map((p) => p.right),
+        nextId
+      ),
+    };
+  }
+
+  return resetBase;
 }

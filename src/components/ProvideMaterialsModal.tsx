@@ -15,6 +15,7 @@ import {
   scanPdfWithTransparency,
 } from '../utils/pdfVisionScanner';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
+import { cloneMaterialBinary, saveMaterialBinary } from '../utils/nativeBinaryStore';
 import {
   BookOpen,
   CheckCircle2,
@@ -79,7 +80,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Transparent PDF Scanning state
-  const [pdfScanMode, setPdfScanMode] = useState<PdfScanMode>('auto_hybrid');
+  const [pdfScanMode, setPdfScanMode] = useState<PdfScanMode>('native_fast');
   const [scanSession, setScanSession] = useState<PdfScanSession | null>(null);
   const [isProcessExpanded, setIsProcessExpanded] = useState(false);
   const [pendingMaterials, setPendingMaterials] = useState<MaterialItem[] | null>(null);
@@ -181,25 +182,46 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
             onRotationNotice,
           });
 
+          const imgMatId = `mat-img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          let savedImgBinary = false;
+          try {
+            await saveMaterialBinary(imgMatId, file);
+            savedImgBinary = true;
+          } catch {
+            savedImgBinary = false;
+          }
+
           added.push({
-            id: `mat-img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            id: imgMatId,
             sourceType: 'image',
             title: file.name,
             content: extracted,
             charCount: extracted.length,
+            hasNativeBinary: savedImgBinary,
+            nativeMimeType: file.type || 'image/png',
+            nativeFileSize: file.size,
             createdAt: Date.now(),
           });
           continue;
         }
 
-        // PDF files -> Transparent hybrid scanner (Text + Vision OCR for scribbles/scans + AI page notes)
+        // PDF files -> Preserve native PDF in IndexedDB + transparent page indexing
         if (file.type === 'application/pdf' || lower.endsWith('.pdf')) {
           hadPdf = true;
           setStatusMsg(
             isId
-              ? `Processing... Memindai PDF "${file.name}" halaman demi halaman...`
-              : `Processing... Scanning PDF "${file.name}" page by page...`
+              ? `Processing... Menyimpan PDF asli & memindai "${file.name}" halaman demi halaman...`
+              : `Processing... Saving native PDF & indexing "${file.name}" page by page...`
           );
+
+          const pdfMatId = `mat-pdf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          let savedPdfBinary = false;
+          try {
+            await saveMaterialBinary(pdfMatId, file);
+            savedPdfBinary = true;
+          } catch {
+            savedPdfBinary = false;
+          }
 
           const pdfResult = await scanPdfWithTransparency({
             file,
@@ -219,12 +241,16 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
           });
 
           added.push({
-            id: `mat-pdf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            id: pdfMatId,
             sourceType: 'upload',
             title: pdfResult.filename,
             content: pdfResult.content,
             charCount: pdfResult.charCount,
             pageNotes: pdfResult.pageNotes,
+            hasNativeBinary: savedPdfBinary,
+            nativeMimeType: 'application/pdf',
+            nativeFileSize: file.size,
+            nativePageCount: pdfResult.totalPages,
             createdAt: Date.now(),
           });
           continue;
@@ -366,18 +392,24 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
     onClose();
   };
 
-  const handleCombineSets = () => {
+  const handleCombineSets = async () => {
     const setsToMerge = allStudySets.filter((s) => selectedCombineIds.includes(s.id));
     if (setsToMerge.length === 0) return;
 
     const mergedItems: MaterialItem[] = [];
     for (const s of setsToMerge) {
       for (const m of s.materials) {
+        const nextId = `mat-comb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        let copiedNative = false;
+        if (m.hasNativeBinary) {
+          copiedNative = await cloneMaterialBinary(m.id, nextId);
+        }
         mergedItems.push({
           ...m,
-          id: `mat-comb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          id: nextId,
           sourceType: 'combined',
           title: `${s.title} · ${m.title}`,
+          hasNativeBinary: copiedNative,
           createdAt: Date.now(),
         });
       }
@@ -625,7 +657,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
 
                           <div className="flex-1 min-w-0 space-y-2">
                             {p.aiSummaryNote && (
-                              <div className="border-l-2 border-[#E8A838] pl-3 py-0.5">
+                              <div className="rounded-lg bg-[#17191C] border border-[#272A30] px-3 py-2">
                                 <p className="text-[11px] font-mono text-[#E8A838] mb-0.5 flex items-center gap-1">
                                   <BookOpen className="w-3 h-3" />
                                   {isId
@@ -639,7 +671,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                             )}
 
                             {p.scribbleTranscript && (
-                              <div className="border-l-2 border-[#FBBF24] pl-3 py-0.5">
+                              <div className="rounded-lg bg-[#17191C] border border-[#FBBF24]/30 px-3 py-2">
                                 <p className="text-[11px] font-mono text-[#FBBF24] mb-0.5 flex items-center gap-1">
                                   <PenTool className="w-3 h-3" />
                                   {isId
@@ -741,29 +773,38 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {(
                     [
                       {
-                        id: 'auto_hybrid' as PdfScanMode,
-                        title: isId ? 'Auto Hybrid (Disarankan)' : 'Auto Hybrid',
+                        id: 'native_fast' as PdfScanMode,
+                        title: isId
+                          ? 'Simpan PDF Asli + Indeks Cepat (Disarankan)'
+                          : 'Native PDF + Fast Index (Recommended)',
                         desc: isId
-                          ? 'Teks cepat + Vision OCR otomatis untuk scan, gambar & coretan'
-                          : 'Fast text + auto Vision OCR for scans/handwriting',
+                          ? 'File PDF asli utuh disimpan di IndexedDB + indeks halaman instan tanpa OCR paksa'
+                          : 'Original PDF saved natively in IndexedDB + instant page index without forced OCR',
+                      },
+                      {
+                        id: 'auto_hybrid' as PdfScanMode,
+                        title: isId ? 'Auto Hybrid + Catatan AI' : 'Auto Hybrid + AI Notes',
+                        desc: isId
+                          ? 'Simpan PDF asli + Vision OCR untuk scan/coretan & ringkasan tiap halaman'
+                          : 'Native PDF + auto Vision OCR for scans/handwriting & AI page summaries',
                       },
                       {
                         id: 'force_vision_all' as PdfScanMode,
                         title: isId ? 'Vision Semua Halaman' : 'Vision All Pages',
                         desc: isId
-                          ? 'Semua halaman dibaca visual AI (ideal untuk catatan coretan penuh)'
-                          : 'AI Vision reads every page visually',
+                          ? 'Simpan PDF asli + semua halaman dibaca visual AI (ideal untuk coretan penuh)'
+                          : 'Native PDF + AI Vision reads every page visually',
                       },
                       {
                         id: 'text_only' as PdfScanMode,
-                        title: isId ? 'Teks Saja (Offline)' : 'Text Only',
+                        title: isId ? 'Teks Saja (Offline)' : 'Text Only (Offline)',
                         desc: isId
-                          ? 'Ekstraksi lapisan teks PDF langsung tanpa Vision'
-                          : 'PDF text layer only without Vision',
+                          ? 'Simpan PDF asli + ekstraksi teks langsung tanpa memanggil AI'
+                          : 'Native PDF + direct text layer extraction without AI',
                       },
                     ] as const
                   ).map((mode) => {

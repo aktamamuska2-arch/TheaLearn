@@ -1,5 +1,5 @@
 import React from 'react';
-import { LikertLevel, UiLanguage, VariabilityIndicatorId } from '../types';
+import { LikertLevel, StudyLanguage, UiLanguage, VariabilityIndicatorId } from '../types';
 import {
   getDefaultIndicatorsForLikert,
   LIKERT_LEVELS,
@@ -12,9 +12,13 @@ interface DifficultySettingsModalProps {
   onClose: () => void;
   likertLevel: LikertLevel;
   enabledIndicators: VariabilityIndicatorId[];
+  optionCount?: 4 | 5;
+  explanationLanguage?: StudyLanguage;
   uiLang: UiLanguage;
   onChangeLikert: (level: LikertLevel, syncRecommendedIndicators: boolean) => void;
   onToggleIndicator: (id: VariabilityIndicatorId) => void;
+  onChangeOptionCount?: (count: 4 | 5) => void;
+  onChangeExplanationLanguage?: (lang: StudyLanguage) => void;
 }
 
 export const DifficultySettingsModal: React.FC<DifficultySettingsModalProps> = ({
@@ -22,9 +26,13 @@ export const DifficultySettingsModal: React.FC<DifficultySettingsModalProps> = (
   onClose,
   likertLevel,
   enabledIndicators,
+  optionCount = 4,
+  explanationLanguage = 'auto',
   uiLang,
   onChangeLikert,
   onToggleIndicator,
+  onChangeOptionCount,
+  onChangeExplanationLanguage,
 }) => {
   if (!isOpen) return null;
 
@@ -186,6 +194,72 @@ export const DifficultySettingsModal: React.FC<DifficultySettingsModalProps> = (
               })}
             </div>
           </div>
+
+          {(onChangeOptionCount || onChangeExplanationLanguage) && (
+            <div className="pt-5 border-t border-[#272A30] space-y-3">
+              <h3 className="text-sm font-display font-semibold text-[#F4F3EF]">
+                {isId
+                  ? 'Preferensi Format Opsi & Bahasa Pembahasan'
+                  : 'Option Format & Explanation Language'}
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {onChangeOptionCount && (
+                  <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3.5 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-semibold text-[#F4F3EF]">
+                        {isId ? 'Jumlah Opsi Pilihan Ganda' : 'MCQ Option Count'}
+                      </p>
+                      <p className="text-[11px] text-[#94969C] mt-0.5">
+                        {isId ? '4 pilihan (A–D) atau 5 pilihan (A–E)' : '4 choices (A–D) or 5 choices (A–E)'}
+                      </p>
+                    </div>
+                    <div className="inline-flex items-center p-0.5 rounded-lg bg-[#17191C] border border-[#272A30]">
+                      {([4, 5] as const).map((cnt) => (
+                        <button
+                          key={cnt}
+                          type="button"
+                          onClick={() => onChangeOptionCount(cnt)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-mono tabular-nums transition-colors ${
+                            optionCount === cnt
+                              ? 'bg-[#E8A838] text-[#111214] font-semibold'
+                              : 'text-[#94969C] hover:text-[#F4F3EF]'
+                          }`}
+                        >
+                          {cnt}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {onChangeExplanationLanguage && (
+                  <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3.5 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-semibold text-[#F4F3EF]">
+                        {isId ? 'Bahasa Penjelasan & Tutor' : 'Explanation Language'}
+                      </p>
+                      <p className="text-[11px] text-[#94969C] mt-0.5">
+                        {isId
+                          ? 'Soal English bisa dijelaskan dalam Bahasa Indonesia'
+                          : 'Keep explanations in Indonesian or English'}
+                      </p>
+                    </div>
+                    <select
+                      value={explanationLanguage}
+                      onChange={(e) =>
+                        onChangeExplanationLanguage(e.target.value as StudyLanguage)
+                      }
+                      className="rounded-lg bg-[#17191C] border border-[#272A30] px-2.5 py-1.5 text-xs text-[#F4F3EF] focus:outline-none focus:border-[#E8A838]"
+                    >
+                      <option value="auto">{isId ? 'Ikuti Soal' : 'Match Question'}</option>
+                      <option value="id">Indonesia</option>
+                      <option value="en">English</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Footer */}

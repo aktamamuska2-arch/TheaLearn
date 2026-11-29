@@ -447,7 +447,7 @@ export const ResearchProseRenderer: React.FC<ResearchProseRendererProps> = ({
           return (
             <blockquote
               key={idx}
-              className="border-l-2 border-[#E8A838] bg-[#0E0F11] pl-4 pr-3 py-2.5 text-xs text-[#D4D3CE] italic"
+              className="rounded-lg border border-[#272A30] bg-[#0E0F11] px-4 py-2.5 text-xs text-[#D4D3CE] italic"
             >
               <InlineTextWithGroupedCitations
                 text={block.text}

@@ -1,4 +1,5 @@
 import { QuestionItem } from '../types';
+import { formatCorrectAnswerSummary } from './questionHelpers';
 
 const STOP_WORDS = new Set([
   'yang', 'dan', 'atau', 'untuk', 'dengan', 'pada', 'dari', 'dalam', 'adalah',
@@ -45,12 +46,13 @@ export function filterSemanticDuplicates(
   const kept: QuestionItem[] = [];
   let droppedCount = 0;
 
-  const anchorSignatures: string[] = existingQuestions.map(
-    (q) => `${q.question || ''} ${q.options?.[q.correctIndex] || ''}`
-  );
+  const buildSig = (q: QuestionItem) =>
+    `${q.question || ''} ${formatCorrectAnswerSummary(q, 'id')}`;
+
+  const anchorSignatures: string[] = existingQuestions.map(buildSig);
 
   for (const cand of candidates) {
-    const sig = `${cand.question || ''} ${cand.options?.[cand.correctIndex] || ''}`;
+    const sig = buildSig(cand);
     const isDuplicate = anchorSignatures.some(
       (anchor) => computeQuestionSimilarity(sig, anchor) >= similarityThreshold
     );

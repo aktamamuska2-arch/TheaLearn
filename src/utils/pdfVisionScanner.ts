@@ -1,10 +1,11 @@
 import { ApiKeySlot, ScannedPageNote, StudyLanguage } from '../types';
+import { cleanAcademicImportText } from './importCleanup';
 import {
   analyzePdfPageWithVision,
   summarizeDigitalPdfPagesBatch,
 } from '../services/coarenaService';
 
-export type PdfScanMode = 'auto_hybrid' | 'force_vision_all' | 'text_only';
+export type PdfScanMode = 'native_fast' | 'auto_hybrid' | 'force_vision_all' | 'text_only';
 
 export type PdfPageStatus =
   | 'queued'
@@ -47,6 +48,7 @@ export interface PdfScanResult {
   pageNotes: ScannedPageNote[];
   visionPagesCount: number;
   textPagesCount: number;
+  totalPages: number;
 }
 
 function buildFallbackPageNote(rawText: string, pageNumber: number): string {
@@ -172,11 +174,13 @@ export async function scanPdfWithTransparency(params: {
     pageObjects.push(page);
 
     const textContent = await page.getTextContent();
-    const rawText = textContent.items
-      .map((item: any) => ('str' in item ? item.str : ''))
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const rawText = cleanAcademicImportText(
+      textContent.items
+        .map((item: any) => ('str' in item ? item.str : ''))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    );
 
     let annotationCount = 0;
     try {
@@ -226,7 +230,9 @@ export async function scanPdfWithTransparency(params: {
     }
 
     const looksVisualOrMessy =
-      rawText.length < 140 || imageDrawCount > 0 || annotationCount > 0 || vectorPathCount > 35;
+      scanMode === 'native_fast'
+        ? rawText.length < 40 && imageDrawCount > 0
+        : rawText.length < 140 || imageDrawCount > 0 || annotationCount > 0 || vectorPathCount > 35;
 
     const useVision =
       scanMode !== 'text_only' &&
@@ -300,25 +306,36 @@ export async function scanPdfWithTransparency(params: {
     }
   }
 
-  // Phase 3: Batch digital text pages into clean AI per-page notes (4 pages per call)
+  // Phase 3: For digital text pages, either instant local indexing (native_fast / text_only) or AI batch notes (auto_hybrid)
   if (digitalPagesForBatch.length > 0) {
-    const batchSize = 4;
-    for (let start = 0; start < digitalPagesForBatch.length; start += batchSize) {
-      if (abortSignal?.aborted) {
-        emit('Pemindaian dibatalkan oleh pengguna.', false, true);
-        throw new Error('Pemindaian PDF dibatalkan.');
-      }
-
-      const batch = digitalPagesForBatch.slice(start, start + batchSize);
-      for (const b of batch) {
-        pages[b.pageNumber - 1].status = 'ai_notes';
+    if (scanMode === 'native_fast' || scanMode === 'text_only' || !hasHealthyKey) {
+      for (const b of digitalPagesForBatch) {
+        const st = pages[b.pageNumber - 1];
+        st.aiSummaryNote = buildFallbackPageNote(st.transcribedText, b.pageNumber);
+        st.status = 'done';
       }
       emit(
-        `Menyusun Catatan AI Halaman ${batch[0].pageNumber}–${batch[batch.length - 1].pageNumber}...`
+        scanMode === 'native_fast'
+          ? `PDF asli siap — ${digitalPagesForBatch.length} halaman terindeks instan.`
+          : `${digitalPagesForBatch.length} halaman teks digital terindeks.`
       );
+    } else {
+      const batchSize = 4;
+      for (let start = 0; start < digitalPagesForBatch.length; start += batchSize) {
+        if (abortSignal?.aborted) {
+          emit('Pemindaian dibatalkan oleh pengguna.', false, true);
+          throw new Error('Pemindaian PDF dibatalkan.');
+        }
 
-      let notesMap: Record<number, string> = {};
-      if (hasHealthyKey) {
+        const batch = digitalPagesForBatch.slice(start, start + batchSize);
+        for (const b of batch) {
+          pages[b.pageNumber - 1].status = 'ai_notes';
+        }
+        emit(
+          `Menyusun Catatan AI Halaman ${batch[0].pageNumber}–${batch[batch.length - 1].pageNumber}...`
+        );
+
+        let notesMap: Record<number, string> = {};
         try {
           notesMap = await summarizeDigitalPdfPagesBatch({
             filename: file.name,
@@ -334,17 +351,17 @@ export async function scanPdfWithTransparency(params: {
         } catch {
           notesMap = {};
         }
-      }
 
-      for (const b of batch) {
-        const st = pages[b.pageNumber - 1];
-        st.aiSummaryNote =
-          notesMap[b.pageNumber] || buildFallbackPageNote(st.transcribedText, b.pageNumber);
-        st.status = 'done';
+        for (const b of batch) {
+          const st = pages[b.pageNumber - 1];
+          st.aiSummaryNote =
+            notesMap[b.pageNumber] || buildFallbackPageNote(st.transcribedText, b.pageNumber);
+          st.status = 'done';
+        }
+        emit(
+          `Catatan AI Halaman ${batch[0].pageNumber}–${batch[batch.length - 1].pageNumber} selesai.`
+        );
       }
-      emit(
-        `Catatan AI Halaman ${batch[0].pageNumber}–${batch[batch.length - 1].pageNumber} selesai.`
-      );
     }
   }
 
@@ -358,42 +375,44 @@ export async function scanPdfWithTransparency(params: {
     scribbleTranscript: p.scribbleTranscript,
   }));
 
-  const consolidatedContent = pages
-    .map((p) => {
-      const parts = [
-        `=== HALAMAN ${p.pageNumber} (${p.route.toUpperCase()}) ===`,
-        p.aiSummaryNote ? `[Catatan AI Halaman ${p.pageNumber}]\n${p.aiSummaryNote}` : '',
-        p.scribbleTranscript
-          ? `[Transkrip Coretan/Anotasi]\n${p.scribbleTranscript}`
-          : '',
-        p.transcribedText ? `[Isi Lengkap Halaman]\n${p.transcribedText}` : '',
-      ].filter(Boolean);
-      return parts.join('\n\n');
-    })
-    .join('\n\n────────────────────────\n\n')
-    .trim();
+  const consolidatedContent = cleanAcademicImportText(
+    pages
+      .map((p) => {
+        const parts = [
+          `=== HALAMAN ${p.pageNumber} (${p.route.toUpperCase()}) ===`,
+          p.aiSummaryNote ? `[Catatan AI Halaman ${p.pageNumber}]\n${p.aiSummaryNote}` : '',
+          p.scribbleTranscript
+            ? `[Transkrip Coretan/Anotasi]\n${p.scribbleTranscript}`
+            : '',
+          p.transcribedText ? `[Isi Lengkap Halaman]\n${p.transcribedText}` : '',
+        ].filter(Boolean);
+        return parts.join('\n\n');
+      })
+      .join('\n\n────────────────────────\n\n')
+      .trim()
+  );
 
-  if (!consolidatedContent) {
-    throw new Error(
-      `PDF "${file.name}" tidak menghasilkan teks. Jika ini PDF scan/tulisan tangan, pastikan minimal 1 Coarena API key aktif agar Vision OCR dapat membacanya.`
-    );
-  }
+  // Allow purely scanned PDFs even without API key when original PDF binary is preserved in IndexedDB
+  const finalContent =
+    consolidatedContent ||
+    `=== HALAMAN 1 (NATIVE PDF) ===\nDokumen PDF asli "${file.name}" (${totalPages} halaman) tersimpan utuh secara lokal di IndexedDB.`;
 
   const visionPagesCount = pages.filter((p) => p.route === 'vision' || p.route === 'hybrid').length;
   const textPagesCount = pages.length - visionPagesCount;
 
   emit(
-    `Pemindaian selesai: ${totalPages} halaman (${visionPagesCount} Vision OCR, ${textPagesCount} Teks Digital).`,
+    `Selesai: ${totalPages} halaman tersimpan utuh (${visionPagesCount} Vision, ${textPagesCount} Indeks Teks).`,
     true,
     false
   );
 
   return {
     filename: file.name,
-    content: consolidatedContent,
-    charCount: consolidatedContent.length,
+    content: finalContent,
+    charCount: finalContent.length,
     pageNotes,
     visionPagesCount,
     textPagesCount,
+    totalPages,
   };
 }

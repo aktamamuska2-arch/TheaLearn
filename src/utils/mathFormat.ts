@@ -18,6 +18,12 @@ export type RichBlock =
   | { type: 'heading'; level: number; tokens: InlineToken[] }
   | { type: 'paragraph'; tokens: InlineToken[] }
   | { type: 'math-group'; equations: string[] }
+  | {
+      type: 'table';
+      headers: InlineToken[][];
+      alignments: Array<'left' | 'center' | 'right'>;
+      rows: InlineToken[][][];
+    }
   | { type: 'quote'; blocks: RichBlock[] }
   | { type: 'ul'; items: RichBlock[][] }
   | { type: 'ol'; items: RichBlock[][] };
@@ -175,12 +181,62 @@ function convertSubRun(run: string): string {
   return [...run].map((ch) => SUBSCRIPT_MAP[ch] ?? ch).join('');
 }
 
+function extractBalancedChemMacros(input: string): {
+  masked: string;
+  macros: string[];
+} {
+  const macros: string[] = [];
+  let out = '';
+  let i = 0;
+
+  while (i < input.length) {
+    if (
+      input[i] === '\\' &&
+      (input.startsWith('\\ce{', i) ||
+        input.startsWith('\\pu{', i) ||
+        /^\\(?:ce|pu)\s+\{/.test(input.slice(i, i + 10)))
+    ) {
+      const braceStart = input.indexOf('{', i);
+      if (braceStart !== -1) {
+        let depth = 0;
+        let endIdx = -1;
+        for (let j = braceStart; j < input.length; j++) {
+          if (input[j] === '{') depth++;
+          else if (input[j] === '}') {
+            depth--;
+            if (depth === 0) {
+              endIdx = j;
+              break;
+            }
+          }
+        }
+        if (endIdx !== -1) {
+          const macroBody = input.slice(i, endIdx + 1);
+          const token = `__MHCHEM_${macros.length}__`;
+          macros.push(macroBody);
+          out += token;
+          i = endIdx + 1;
+          continue;
+        }
+      }
+    }
+    out += input[i];
+    i++;
+  }
+
+  return { masked: out, macros };
+}
+
 /**
  * Normalizes mixed Unicode/ASCII math notation into crisp KaTeX LaTeX.
  */
 export function unicodeMathToLatex(rawExpr: string): string {
   let s = repairMangledLatexControlChars(rawExpr).trim();
   if (!s) return s;
+
+  // Protect \ce{...} and \pu{...} mhchem expressions from algebraic transforms (->, /, etc.)
+  const { masked, macros } = extractBalancedChemMacros(s);
+  s = masked;
 
   // Handle nth roots with Unicode superscript index before general superscripts: ⁿ√(aᵐ) or ⁿ√aᵐ or ³√8
   const supRunRe = new RegExp(`([${SUP_CHAR_CLASS}]+)√\\s*\\(([^)]+)\\)`, 'g');
@@ -284,10 +340,20 @@ export function unicodeMathToLatex(rawExpr: string): string {
   );
 
   // Simple single-token algebraic/numeric fractions inside math: n/2, 1/a^{m}, a^{b}/a^{c}, 1/x
-  // Avoid touching fractional exponents inside ^{m/n}
+  // Avoid touching fractional exponents inside ^{m/n} or standard measurement units like M/s, g/mol, kJ/mol
   s = s.replace(
     /(?<!\^\{)(?<![\\{a-zA-Z0-9])([a-zA-Z0-9']+(?:\^\{[^}]+\}|_\{[^}]+\}|\^[a-zA-Z0-9])?)\s*\/\s*([a-zA-Z0-9']+(?:\^\{[^}]+\}|_\{[^}]+\}|\^[a-zA-Z0-9])?)(?![a-zA-Z0-9_}\]])/g,
-    '\\frac{$1}{$2}'
+    (full, num: string, den: string) => {
+      const unitPair = `${num}/${den}`;
+      if (
+        /^(?:M\/s|m\/s|km\/h|km\/jam|cm\/s|g\/mol|kg\/mol|kJ\/mol|J\/mol|mol\/L|mol\/kg|g\/mL|g\/cm|kg\/m|L\/mol|N\/m|J\/K|W\/m)$/i.test(
+          unitPair
+        )
+      ) {
+        return `\\text{${unitPair}}`;
+      }
+      return `\\frac{${num}}{${den}}`;
+    }
   );
 
   // Upright standard trig/log function names (not preceded by \), including log_{a} / sin^2
@@ -297,6 +363,11 @@ export function unicodeMathToLatex(rawExpr: string): string {
   );
 
   s = s.replace(/\s{2,}/g, ' ').trim();
+
+  // Restore protected mhchem macros verbatim
+  if (macros.length > 0) {
+    s = s.replace(/__MHCHEM_(\d+)__/g, (_m, idxStr) => macros[Number(idxStr)] ?? '');
+  }
   return s;
 }
 
@@ -561,6 +632,36 @@ function scanPlainTextForMath(
   const overlapsCaptured = (start: number, end: number) =>
     capturedRanges.some((r) => start < r.end && end > r.start);
 
+  // PASS 0: Capture explicit naked \ce{...} or \pu{...} chemical macros in plain prose
+  for (let i = 0; i < plain.length; i++) {
+    if (
+      plain[i] === '\\' &&
+      (plain.startsWith('\\ce{', i) ||
+        plain.startsWith('\\pu{', i) ||
+        /^\\(?:ce|pu)\s+\{/.test(plain.slice(i, i + 10)))
+    ) {
+      const braceStart = plain.indexOf('{', i);
+      if (braceStart !== -1) {
+        let depth = 0;
+        let endIdx = -1;
+        for (let j = braceStart; j < plain.length; j++) {
+          if (plain[j] === '{') depth++;
+          else if (plain[j] === '}') {
+            depth--;
+            if (depth === 0) {
+              endIdx = j;
+              break;
+            }
+          }
+        }
+        if (endIdx !== -1 && !overlapsProtected(i, endIdx + 1)) {
+          capturedRanges.push({ start: i, end: endIdx + 1, isEquation: false });
+          i = endIdx;
+        }
+      }
+    }
+  }
+
   // PASS 1: Bidirectional expansion from equation/relation anchors (=, ≠, ≤, ≥)
   for (let idx = 0; idx < tokens.length; idx++) {
     const tok = tokens[idx];
@@ -692,7 +793,7 @@ function scanPlainTextForMath(
       // Derivatives without '=' e.g. d(sin x)/dx, dy/dx
       String.raw`(?:d\([^)\n]+(?:\([^)\n]*\)[^)\n]*)?\)\s*\/\s*d[a-zA-Z]|\bdy\s*\/\s*dx\b)`,
       // Binary/chained math expressions with +, -, ·, ×, / between valid math operands (e.g. a - b, aⁿ - bⁿ, a + b, n/2, (aᵇ)ᶜ, 1/aᵐ)
-      String.raw`(?:(?:\([a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}+\-*/^· ]+\)(?:[${SUP_CHAR_CLASS}^']+[a-zA-Z0-9${SUP_CHAR_CLASS}{}]*)|\((?=[^()\n]*(?:\s[+\-*/·]\s|[${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}^_]))[a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}+\-*/^· ]+\)|\blog(?:_[a-zA-Z0-9]+|[${SUB_CHAR_CLASS}]+)\s+[a-zA-Z0-9]+|(?:[${SUP_CHAR_CLASS}]+)?√(?:\([^)\n]+\)|[a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}]+)|[a-zA-Z][${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}]+(?:\s*\/\s*[a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}]+)?|[a-zA-Z]\^(?:\{[^}]+\}|\([^)]+\)|[0-9a-zA-Z]+)|\b[a-zA-Z0-9]+\/[a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}]+|\b[a-zA-Z]\b(?=\s+[+\-·×÷]\s+[a-zA-Z]))(?:\s+[+\-·×÷]\s+(?:[a-zA-Z0-9][${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}^_{}()]*|\([^)\n]+\)))*)`,
+      String.raw`(?:(?:\([a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}+\-*/^· ]+\)(?:[${SUP_CHAR_CLASS}^']+[a-zA-Z0-9${SUP_CHAR_CLASS}{}]*)|\((?=[^()\n]*(?:\s[+\-*/·]\s|[${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}^_]))[a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}+\-*/^· ]+\)|\blog(?:_[a-zA-Z0-9]+|[${SUB_CHAR_CLASS}]+)\s+[a-zA-Z0-9]+|(?:[${SUP_CHAR_CLASS}]+)?√(?:\([^)\n]+\)|[a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}]+)|[a-zA-Z][${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}]+(?:\s*\/\s*[a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}]+)?|[a-zA-Z]\^(?:\{[^}]+\}|\([^)]+\)|[0-9a-zA-Z]+)|\b[a-zA-Z0-9]+\/[a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}]+|\b[a-zA-Z]\b(?=\s+[+\-·×÷]\s+[a-zA-Z](?![a-zA-Z])))(?:\s+[+\-·×÷]\s+(?:(?:\d+(?:\.\d+)?(?![a-zA-Z])|\d*[a-zA-Z](?![a-zA-Z]))[${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}^_{}()]*|\([^)\n]+\)))*)`,
       // Standalone function calls f(x), g(x), f'(x)
       String.raw`(?:\b[fghpquvy](?:['′])?\([a-zA-Z0-9+\-*/^'()\s]{1,18}\))`,
       // Standalone math variables surrounded by spaces/punctuation in clear math prose
@@ -707,8 +808,12 @@ function scanPlainTextForMath(
     const end = start + raw.length;
     if (!raw || overlapsProtected(start, end) || overlapsCaptured(start, end)) continue;
 
-    // Guard against dates/ratios/text slashes like ID/EN, 1/6, Smart/Test, jonjot/vili
-    if (/^[a-zA-Z]+\/[a-zA-Z]+$/.test(raw) && raw.split('/').some((p) => p.length > 2)) {
+    // Guard against dates/ratios/text slashes and common science units (M/s, g/mol, mol/L, kJ/mol, m/s)
+    if (
+      /^[a-zA-Z]+\/[a-zA-Z]+$/.test(raw) &&
+      (raw.split('/').some((p) => p.length > 2) ||
+        /^(?:M\/s|m\/s|g\/L|L\/s|A\/m|V\/m|N\/m|J\/K|J\/g|C\/s|Pa\/s)$/i.test(raw))
+    ) {
       continue;
     }
     // Guard against prose hyphenation or plain multi-letter words inside parens
@@ -716,8 +821,22 @@ function scanPlainTextForMath(
       continue;
     }
     if (/^\d+\/\d+$/.test(raw)) {
-      const before = plain.slice(Math.max(0, start - 20), start);
-      if (/\b(?:Likert|Bab|Hal|Page|Skor|Slot)\s+$/i.test(before)) continue;
+      const before = plain.slice(Math.max(0, start - 28), start);
+      const [numStr, denStr] = raw.split('/');
+      const numVal = Number(numStr);
+      const denVal = Number(denStr);
+      if (
+        numStr.length === 4 &&
+        denStr.length === 4 &&
+        numVal >= 1900 &&
+        numVal <= 2100 &&
+        denVal === numVal + 1
+      ) {
+        continue;
+      }
+      if (/\b(?:Likert|Bab|Hal|Page|Skor|Slot|Semester|Ganjil|Genap|Tahun|TA|Ajaran|Kelas|Soal)\s+$/i.test(before)) {
+        continue;
+      }
     }
 
     // Guard for bare single-letter variable match
@@ -1066,6 +1185,70 @@ function buildBlocksFromProseUnit(rawText: string, inlineOnly = false): RichBloc
 }
 
 /**
+ * Expands squished single-line Markdown tables such as:
+ *   "| Col A | Col B | |---|---:| | 1 | 2 |" or "...: | Col A | ... ||---|"
+ * into clean line-separated Markdown table blocks so both renderer & linter handle them reliably.
+ */
+export function expandCollapsedMarkdownTables(rawText: string): string {
+  if (!rawText || !rawText.includes('|')) return rawText;
+
+  return rawText
+    .split('\n')
+    .map((line) => {
+      if (!/\|(?:\s*:?-{2,}:?\s*\|){2,}/.test(line)) {
+        return line;
+      }
+      let out = line;
+      // Break intro prose before the first pipe if preceded by text (e.g. "berikut: | Col 1 | ...")
+      out = out.replace(/^([^\n|]+?)\s+(\|[^|]+\|)/, '$1\n\n$2');
+      // Break double-pipe row boundaries ("| |---", "||---", "| | 1 |", "---| | 1")
+      out = out.replace(/\|\s*\|/g, '|\n|');
+      // Break trailing prose after the final closing pipe
+      out = out.replace(/(\|[^\n]*\|)\s+([^|\n]+)$/, '$1\n\n$2');
+      return out;
+    })
+    .join('\n');
+}
+
+function isMarkdownTableSeparatorLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
+  const cells = trimmed
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function splitMarkdownTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
+}
+
+function parseTableAlignments(sepLine: string): Array<'left' | 'center' | 'right'> {
+  return splitMarkdownTableRow(sepLine).map((cell) => {
+    const left = cell.startsWith(':');
+    const right = cell.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    return 'left';
+  });
+}
+
+function inlineTokensForCell(cellText: string): InlineToken[] {
+  const blocks = buildBlocksFromProseUnit(cellText, true);
+  if (blocks[0]?.type === 'paragraph') {
+    return blocks[0].tokens;
+  }
+  return cellText ? [{ type: 'text', value: cellText }] : [];
+}
+
+/**
  * Full block-level parser for Study Guides, Materials, Explanations, Flashcards, and Tutor replies.
  */
 export function parseRichStudyContent(
@@ -1073,10 +1256,10 @@ export function parseRichStudyContent(
   options?: { inlineOnly?: boolean }
 ): RichBlock[] {
   const inlineOnly = Boolean(options?.inlineOnly);
-  const normalized = repairMangledLatexControlChars(String(rawText || '')).replace(
-    /\r\n/g,
-    '\n'
+  const preExpanded = expandCollapsedMarkdownTables(
+    repairMangledLatexControlChars(String(rawText || '')).replace(/\r\n/g, '\n')
   );
+  const normalized = preExpanded;
 
   if (!normalized.trim()) return [];
 
@@ -1175,6 +1358,35 @@ export function parseRichStudyContent(
       continue;
     }
 
+    // Markdown table: header line with pipes followed by |---|---| separator line
+    if (
+      trimmed.includes('|') &&
+      i + 1 < lines.length &&
+      isMarkdownTableSeparatorLine(lines[i + 1])
+    ) {
+      const headerCells = splitMarkdownTableRow(trimmed);
+      const alignments = parseTableAlignments(lines[i + 1]);
+      i += 2;
+      const bodyRows: InlineToken[][][] = [];
+      while (i < lines.length) {
+        const rowLine = lines[i].trim();
+        if (!rowLine || !rowLine.includes('|')) break;
+        const rowCells = splitMarkdownTableRow(rowLine);
+        const padded = headerCells.map((_, cIdx) =>
+          inlineTokensForCell(rowCells[cIdx] ?? '')
+        );
+        bodyRows.push(padded);
+        i++;
+      }
+      blocks.push({
+        type: 'table',
+        headers: headerCells.map((h) => inlineTokensForCell(h)),
+        alignments,
+        rows: bodyRows,
+      });
+      continue;
+    }
+
     // Standard paragraph
     const paraLines: string[] = [];
     while (i < lines.length) {
@@ -1185,7 +1397,10 @@ export function parseRichStudyContent(
         /^#{1,4}\s+/.test(cur) ||
         /^[-*•]\s+/.test(cur) ||
         /^\d+[.)]\s+/.test(cur) ||
-        cur.startsWith('>')
+        cur.startsWith('>') ||
+        (cur.includes('|') &&
+          i + 1 < lines.length &&
+          isMarkdownTableSeparatorLine(lines[i + 1]))
       ) {
         break;
       }

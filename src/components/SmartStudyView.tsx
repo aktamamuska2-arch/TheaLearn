@@ -1,9 +1,12 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ApiKeySlot,
   ChecklistItemStatus,
+  FeynmanSession,
+  GroundingRequest,
   QuestionItem,
+  QuestionSubmissionPayload,
   SlotModelOverrides,
   StudyGuideChecklistItem,
   StudySet,
@@ -12,9 +15,22 @@ import {
 } from '../types';
 import { VARIABILITY_INDICATORS } from '../constants/variability';
 import { computeMaterialFingerprint } from '../utils/storage';
+import { sanitizeAndLintQuestion } from '../utils/questionLayoutLinter';
+import {
+  getQuestionType,
+  getQuestionTypeLabel,
+  isQuestionAnswered,
+  isQuestionCorrect,
+} from '../utils/questionHelpers';
 import { GlossaryText } from './GlossaryText';
 import { RichStudyText } from './RichStudyText';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
+import { ChemistryVisualPanel } from './ChemistryVisualPanel';
+import { ChemistryMiniLabModal } from './ChemistryMiniLabModal';
+import { EnglishVisualPanel } from './EnglishVisualPanel';
+import { EnglishMiniLabModal } from './EnglishMiniLabModal';
+import { InteractiveQuestionBody } from './InteractiveQuestionBody';
+import { FeynmanCoachPanel } from './FeynmanCoachPanel';
 import { askLearnMoreTutor } from '../services/coarenaService';
 import {
   Award,
@@ -23,7 +39,12 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardList,
+  FileSearch,
+  FlaskConical,
+  GraduationCap,
   History,
+  Languages,
+  Lightbulb,
   Loader2,
   Play,
   Plus,
@@ -35,6 +56,7 @@ import {
   Star,
   ThumbsDown,
   ThumbsUp,
+  Trash2,
   X,
 } from 'lucide-react';
 
@@ -58,16 +80,20 @@ interface SmartStudyViewProps {
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice: (msg: string) => void;
   onSelectIndex: (idx: number) => void;
-  onAnswerQuestion: (questionId: string, optionIndex: number) => void;
+  onAnswerQuestion: (questionId: string, answer: number | QuestionSubmissionPayload) => void;
   onRateQuestion: (questionId: string, rating: 'up' | 'down') => Promise<void>;
   onGenerateMoreQuestions: (count?: number) => Promise<void>;
   onGenerateStudyGuide: () => Promise<void>;
   onDrillChecklistItem: (item: StudyGuideChecklistItem) => Promise<void>;
   onShuffleQuestions: () => void;
   onRestartSmartStudy: () => void;
+  onClearAllQuestions: () => void;
+  onClearAndRegenerateQuestions: () => Promise<void>;
   onOpenDifficultySettings: () => void;
   onFeedbackTutorReply: (requestId: string, rating: 'up' | 'down') => Promise<void>;
   onDismissCelebration: () => void;
+  onOpenGrounding?: (req: GroundingRequest) => void;
+  onSaveFeynmanSession?: (sessionKey: string, session: FeynmanSession) => void;
 }
 
 export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
@@ -93,9 +119,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   onDrillChecklistItem,
   onShuffleQuestions,
   onRestartSmartStudy,
+  onClearAllQuestions,
+  onClearAndRegenerateQuestions,
   onOpenDifficultySettings,
   onFeedbackTutorReply,
   onDismissCelebration,
+  onOpenGrounding,
+  onSaveFeynmanSession,
 }) => {
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [showTutorDrawer, setShowTutorDrawer] = useState(false);
@@ -104,13 +134,23 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   const [isTutorLoading, setIsTutorLoading] = useState(false);
   const [ratingBusyId, setRatingBusyId] = useState<string | null>(null);
   const [confirmRestart, setConfirmRestart] = useState(false);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [confirmHistoryClear, setConfirmHistoryClear] = useState(false);
   const [shuffleSpinCount, setShuffleSpinCount] = useState(0);
   const [showChecklistPanel, setShowChecklistPanel] = useState(false);
   const [selectedChecklistTab, setSelectedChecklistTab] = useState<string>('active');
+  const [showChemistryLab, setShowChemistryLab] = useState(false);
+  const [showEnglishLab, setShowEnglishLab] = useState(false);
+  const [evidenceUnlockedByQId, setEvidenceUnlockedByQId] = useState<Record<string, boolean>>({});
+  const [showFeynmanByQId, setShowFeynmanByQId] = useState<Record<string, boolean>>({});
 
   const isId = uiLang === 'id';
   const questions = studySet.questions;
-  const activeQuestion: QuestionItem | undefined = questions[currentIndex];
+  const rawActiveQuestion: QuestionItem | undefined = questions[currentIndex];
+  const activeQuestion: QuestionItem | undefined = useMemo(
+    () => (rawActiveQuestion ? sanitizeAndLintQuestion(rawActiveQuestion).question : undefined),
+    [rawActiveQuestion]
+  );
 
   const barBase = studySet.barBaseTarget || 20;
   const barRemedial = studySet.barRemedialAdded || 0;
@@ -657,15 +697,23 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
             ) : (
               <Play className="w-4 h-4 fill-current" />
             )}
-            {isId ? 'Generate Soal AI Sekarang' : 'Generate AI Questions Now'}
+            {isGenerating
+              ? isId
+                ? 'AI Sedang Membuat Soal Baru...'
+                : 'AI Is Generating Questions...'
+              : isId
+              ? 'Generate Soal AI Sekarang'
+              : 'Generate AI Questions Now'}
           </button>
         </motion.div>
       </div>
     );
   }
 
-  const isAnswered = typeof activeQuestion.userAnswerIndex === 'number';
-  const wasWrong = isAnswered && activeQuestion.userAnswerIndex !== activeQuestion.correctIndex;
+  const qType = getQuestionType(activeQuestion);
+  const isAnswered = isQuestionAnswered(activeQuestion);
+  const isCorrect = isAnswered && isQuestionCorrect(activeQuestion);
+  const wasWrong = isAnswered && !isCorrect;
 
   const appliedIndicatorNames = activeQuestion.activeIndicators
     .map((id) => {
@@ -734,65 +782,158 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
             exit={{ opacity: 0, y: -6 }}
             transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
           >
-            {/* Quiet Inline Question Metadata */}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#94969C] mb-3">
-              <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
-                <span className="text-[#D4D3CE]">
-                  {isId ? 'Soal' : 'Question'} {currentIndex + 1}/{questions.length}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span className="text-[#E8A838]">
-                  Likert {activeQuestion.difficultyLikert}/6
-                </span>
-                {activeQuestion.isRemedial && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-[#FBBF24]">
-                      {isId ? 'Penguatan Terparafrase' : 'Paraphrased Remedial'}
-                    </span>
-                  </>
-                )}
-                {appliedIndicatorNames.length > 0 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-sans text-[#94969C] truncate max-w-md">
-                      {appliedIndicatorNames.join(' · ')}
-                    </span>
-                  </>
-                )}
-                {activeQuestion.coveredChecklistLabels &&
-                  activeQuestion.coveredChecklistLabels.length > 0 && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-sans text-[#34D399] truncate max-w-xs">
-                        {isId ? 'Acuan: ' : 'Syllabus: '}
-                        {activeQuestion.coveredChecklistLabels[0]}
-                      </span>
-                    </>
-                  )}
-              </div>
-              {activeQuestion.isLocalFallback ? (
-                <span className="font-mono text-[11px] text-[#FBBF24]">
-                  {isId ? 'Cadangan Lokal' : 'Local Fallback'}
-                </span>
-              ) : (
-                activeQuestion.generatedBySlot && (
-                  <span className="font-mono text-[11px] text-[#94969C]">
-                    Slot {activeQuestion.generatedBySlot}
-                    {activeQuestion.modelId ? ` · ${activeQuestion.modelId}` : ''}
-                  </span>
+            {/* Clean Two-Row Editorial Question Metadata */}
+            {(() => {
+              const rawAcuan = activeQuestion.coveredChecklistLabels?.[0] || '';
+              const cleanAcuan = rawAcuan
+                .replace(/\*\*/g, '')
+                .replace(/__/g, '')
+                .replace(/`+/g, '')
+                .replace(
+                  /^(?:soal|pertanyaan|latihan|nomor|no\.?)\s*\d*\s*(?:\([^)]*\))?\s*[:.)-]?\s*/i,
+                  ''
                 )
-              )}
-            </div>
+                .trim();
 
-            {/* Question Stem Constrained to 68ch */}
-            <div
-              role="heading"
-              aria-level={2}
-              className="text-xl sm:text-[22px] font-display font-semibold text-[#F4F3EF] leading-snug mb-6 prose-measure"
-            >
-              <GlossaryText text={activeQuestion.question} terms={activeQuestion.glossaryTerms} />
-            </div>
+              const cleanQuestionText = activeQuestion.question
+                .replace(/^\[(?:Cadangan Lokal|Local Fallback)\]\s*/i, '')
+                .replace(/\*\*/g, '')
+                .trim();
+
+              const visibleIndicators = appliedIndicatorNames.slice(0, 2);
+              const extraIndicatorCount = Math.max(
+                0,
+                appliedIndicatorNames.length - visibleIndicators.length
+              );
+
+              return (
+                <>
+                  <div className="space-y-1.5 mb-4">
+                    {/* Row 1: Primary Question Identity & Execution Source */}
+                    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono tabular-nums">
+                        <span className="text-[#D4D3CE] font-medium">
+                          {isId ? 'Soal' : 'Question'} {currentIndex + 1}/{questions.length}
+                        </span>
+                        <span aria-hidden="true" className="text-[#686B73]">
+                          ·
+                        </span>
+                        <span className="text-[#E8A838] font-semibold">
+                          {getQuestionTypeLabel(qType, uiLang)}
+                        </span>
+                        <span aria-hidden="true" className="text-[#686B73]">
+                          ·
+                        </span>
+                        <span className="text-[#94969C]">
+                          Likert {activeQuestion.difficultyLikert}/6
+                        </span>
+                        {activeQuestion.isRemedial && (
+                          <>
+                            <span aria-hidden="true" className="text-[#686B73]">
+                              ·
+                            </span>
+                            <span className="text-[#FBBF24]">
+                              {isId ? 'Penguatan Terparafrase' : 'Paraphrased Remedial'}
+                            </span>
+                          </>
+                        )}
+                        {activeQuestion.readingSkillTag && (
+                          <>
+                            <span aria-hidden="true" className="text-[#686B73]">
+                              ·
+                            </span>
+                            <span className="text-[#94969C]">{activeQuestion.readingSkillTag}</span>
+                          </>
+                        )}
+                        {isAnswered && activeQuestion.isTrapQuestion && (
+                          <>
+                            <span aria-hidden="true" className="text-[#686B73]">
+                              ·
+                            </span>
+                            <span className="text-[#F87171]">
+                              {isId ? 'Soal Jebakan (Active Voice)' : 'Trap Question (Active)'}
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 font-mono text-[11px] shrink-0">
+                        {activeQuestion.isLocalFallback ? (
+                          <span className="text-[#FBBF24]">
+                            {isId ? 'Mode Lokal' : 'Local Mode'}
+                          </span>
+                        ) : activeQuestion.generatedBySlot ? (
+                          <span className="text-[#94969C]">
+                            Slot {activeQuestion.generatedBySlot}
+                            {activeQuestion.modelId ? ` · ${activeQuestion.modelId}` : ''}
+                          </span>
+                        ) : null}
+
+                        {studySet.materials.length > 0 && onOpenGrounding && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenGrounding({
+                                title: activeQuestion.question.slice(0, 80),
+                                queryText: activeQuestion.question,
+                                sourceMaterialId: activeQuestion.sourceMaterialId,
+                                sourcePageNumber: activeQuestion.sourcePageNumber,
+                                sourceExcerpt: activeQuestion.sourceExcerpt,
+                                keywords: [
+                                  activeQuestion.question,
+                                  ...(activeQuestion.coveredChecklistLabels || []),
+                                ],
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[11px] font-sans font-medium text-[#E8A838] transition-colors"
+                            title={
+                              isId
+                                ? 'Lompat ke halaman PDF / paragraf materi asli'
+                                : 'Jump to original PDF page or source excerpt'
+                            }
+                          >
+                            <FileSearch className="w-3 h-3" />
+                            <span>{isId ? 'Cek Materi' : 'Source'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Row 2: Secondary Syllabus Anchor & Variability Indicators */}
+                    {(cleanAcuan || visibleIndicators.length > 0) && (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[#94969C]">
+                        {cleanAcuan && (
+                          <span className="text-[#34D399]/90 truncate max-w-md">
+                            {isId ? 'Acuan: ' : 'Syllabus: '}
+                            {cleanAcuan}
+                          </span>
+                        )}
+                        {cleanAcuan && visibleIndicators.length > 0 && (
+                          <span aria-hidden="true" className="text-[#686B73]">
+                            ·
+                          </span>
+                        )}
+                        {visibleIndicators.length > 0 && (
+                          <span className="truncate max-w-lg">
+                            {visibleIndicators.join(' · ')}
+                            {extraIndicatorCount > 0 ? ` (+${extraIndicatorCount})` : ''}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Question Stem Constrained to 68ch */}
+                  <div
+                    role="heading"
+                    aria-level={2}
+                    className="text-xl sm:text-[22px] font-display font-semibold text-[#F4F3EF] leading-snug mb-6 prose-measure"
+                  >
+                    <GlossaryText text={cleanQuestionText} terms={activeQuestion.glossaryTerms} />
+                  </div>
+                </>
+              );
+            })()}
 
             {activeQuestion.visualGraph && (
               <div className="mb-6">
@@ -800,65 +941,50 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
               </div>
             )}
 
-            {/* 2x2 Interactive Options Grid */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 mb-6">
-              {activeQuestion.options.map((opt, idx) => {
-                const isCorrect = idx === activeQuestion.correctIndex;
-                const isSelected = activeQuestion.userAnswerIndex === idx;
+            {activeQuestion.chemistryVisual && (
+              <div className="mb-6">
+                <ChemistryVisualPanel
+                  spec={activeQuestion.chemistryVisual}
+                  isAnswered={isAnswered}
+                  uiLang={uiLang}
+                />
+              </div>
+            )}
 
-                let cardClasses =
-                  'bg-[#17191C] border-[#272A30] hover:border-[#E8A838]/70 hover:bg-[#1E2025] text-[#F4F3EF]';
-                let badgeClasses = 'bg-[#23262C] text-[#F4F3EF]';
-
-                if (isAnswered) {
-                  if (isCorrect) {
-                    cardClasses =
-                      'bg-[#0F211B] border-[#34D399] correct-card-glow text-[#F4F3EF]';
-                    badgeClasses = 'bg-[#34D399] text-[#071A10]';
-                  } else if (isSelected && !isCorrect) {
-                    cardClasses = 'bg-[#261214] border-[#F87171] text-[#F4F3EF]';
-                    badgeClasses = 'bg-[#F87171] text-[#1F0911]';
-                  } else {
-                    cardClasses = 'bg-[#141619] border-[#22252A] text-[#686B73] opacity-75';
-                    badgeClasses = 'bg-[#1E2025] text-[#686B73]';
+            {(activeQuestion.readingPassage ||
+              activeQuestion.englishVisual ||
+              activeQuestion.errorCorrectionConfig ||
+              (activeQuestion.cueWords && activeQuestion.cueWords.length > 0)) && (
+              <div className="mb-6">
+                <EnglishVisualPanel
+                  question={activeQuestion}
+                  isAnswered={isAnswered}
+                  uiLang={uiLang}
+                  evidenceVerified={Boolean(evidenceUnlockedByQId[activeQuestion.id])}
+                  onEvidenceVerified={() =>
+                    setEvidenceUnlockedByQId((prev) => ({
+                      ...prev,
+                      [activeQuestion.id]: true,
+                    }))
                   }
-                }
+                />
+              </div>
+            )}
 
-                return (
-                  <motion.button
-                    key={idx}
-                    type="button"
-                    disabled={isAnswered}
-                    whileHover={!isAnswered ? { y: -1 } : undefined}
-                    whileTap={!isAnswered ? { scale: 0.99 } : undefined}
-                    animate={
-                      isAnswered && isSelected && !isCorrect
-                        ? { x: [0, -5, 5, -3, 3, 0] }
-                        : isAnswered && isCorrect
-                        ? { scale: [1, 1.01, 1] }
-                        : undefined
-                    }
-                    transition={{ duration: 0.18 }}
-                    onClick={() => onAnswerQuestion(activeQuestion.id, idx)}
-                    className={`w-full rounded-xl border px-4 py-4 text-left transition-colors duration-150 flex items-center gap-3.5 min-h-[64px] ${cardClasses}`}
-                  >
-                    <span
-                      className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold font-mono tabular-nums shrink-0 ${badgeClasses}`}
-                    >
-                      {isAnswered && isCorrect ? (
-                        <Check className="w-4 h-4 stroke-[3]" />
-                      ) : isAnswered && isSelected && !isCorrect ? (
-                        <X className="w-4 h-4 stroke-[3]" />
-                      ) : (
-                        idx + 1
-                      )}
-                    </span>
-                    <span className="text-[15px] font-medium leading-snug flex-1">
-                      <RichStudyText text={opt} inlineOnly />
-                    </span>
-                  </motion.button>
-                );
-              })}
+            {/* Dynamic Interactive Question Body */}
+            <div className="mb-6">
+              <InteractiveQuestionBody
+                question={activeQuestion}
+                uiLang={uiLang}
+                isAnswered={isAnswered}
+                studySetLevel={studySet.level}
+                evidenceLocked={
+                  !isAnswered &&
+                  Boolean(activeQuestion.readingPassage && activeQuestion.readingEvidence?.quote) &&
+                  !evidenceUnlockedByQId[activeQuestion.id]
+                }
+                onSubmit={(payload) => onAnswerQuestion(activeQuestion.id, payload)}
+              />
             </div>
 
             {/* Action Row: Quiet Ghost Controls + Semantic Rating */}
@@ -872,6 +998,29 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                   <History className="w-3.5 h-3.5 text-[#E8A838]" />
                   Question History
                 </button>
+
+                {(studySet.subjectFocus === 'chemistry' || Boolean(activeQuestion.chemistryVisual)) && (
+                  <button
+                    type="button"
+                    onClick={() => setShowChemistryLab(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#E8A838]/45 text-[#E8A838] hover:text-[#F0B954] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <FlaskConical className="w-3.5 h-3.5" />
+                    {isId ? 'Lab Simulasi Kimia' : 'Chemistry Mini-Lab'}
+                  </button>
+                )}
+
+                {(studySet.subjectFocus === 'english' ||
+                  Boolean(activeQuestion.readingPassage || activeQuestion.englishVisual)) && (
+                  <button
+                    type="button"
+                    onClick={() => setShowEnglishLab(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#E8A838]/45 text-[#E8A838] hover:text-[#F0B954] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Languages className="w-3.5 h-3.5" />
+                    {isId ? 'Studio Bahasa Inggris' : 'English Lab'}
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -904,7 +1053,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                 {!confirmRestart ? (
                   <button
                     type="button"
-                    onClick={() => setConfirmRestart(true)}
+                    onClick={() => {
+                      setConfirmClearAll(false);
+                      setConfirmRestart(true);
+                    }}
                     title={
                       isId
                         ? 'Batalkan sesi Smart Study dan mulai quiz dari awal'
@@ -937,6 +1089,65 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                       className="px-2 py-0.5 rounded bg-[#1E2025] hover:bg-[#272A30] text-[#D4D3CE] transition-colors"
                     >
                       {isId ? 'Batal' : 'No'}
+                    </button>
+                  </div>
+                )}
+
+                {!confirmClearAll ? (
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => {
+                      setConfirmRestart(false);
+                      setConfirmClearAll(true);
+                    }}
+                    title={
+                      isId
+                        ? 'Hapus seluruh soal yang sudah dibuat dan buat ulang dengan AI'
+                        : 'Delete all generated questions and regenerate with AI'
+                    }
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#261214] border border-[#272A30] hover:border-[#F87171]/50 text-[#94969C] hover:text-[#FCA5A5] text-xs font-medium transition-colors disabled:opacity-45 whitespace-nowrap shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {isId ? 'Hapus & Buat Ulang' : 'Clear & Regenerate'}
+                  </button>
+                ) : (
+                  <div className="inline-flex flex-wrap items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1E1415] border border-[#F87171]/60 text-xs">
+                    <span className="text-[#F4F3EF] font-medium">
+                      {isId
+                        ? `Hapus ${questions.length} soal?`
+                        : `Delete all ${questions.length}?`}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() => {
+                        setConfirmClearAll(false);
+                        setShowTutorDrawer(false);
+                        void onClearAndRegenerateQuestions();
+                      }}
+                      className="px-2.5 py-0.5 rounded bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] font-semibold transition-colors disabled:opacity-50"
+                    >
+                      {isId ? 'Hapus & Buat Ulang AI' : 'Clear & Regenerate AI'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() => {
+                        setConfirmClearAll(false);
+                        setShowTutorDrawer(false);
+                        onClearAllQuestions();
+                      }}
+                      className="px-2 py-0.5 rounded bg-[#F87171] hover:bg-[#fb8a8a] text-[#1F0911] font-semibold transition-colors disabled:opacity-50"
+                    >
+                      {isId ? 'Hapus Saja' : 'Delete Only'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearAll(false)}
+                      className="px-2 py-0.5 rounded bg-[#1E2025] hover:bg-[#272A30] text-[#D4D3CE] transition-colors"
+                    >
+                      {isId ? 'Batal' : 'Cancel'}
                     </button>
                   </div>
                 )}
@@ -1027,15 +1238,47 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                     </div>
                   )}
 
-                  <ul className="space-y-3 text-[15px] text-[#D4D3CE] leading-relaxed list-disc pl-5">
-                    {activeQuestion.explanationBullets.map((bullet, bIdx) => (
-                      <li key={bIdx}>
-                        <GlossaryText text={bullet} terms={activeQuestion.glossaryTerms} />
-                      </li>
-                    ))}
-                  </ul>
+                  {/* Step-by-Step Solution (Cara Penyelesaian) */}
+                  {activeQuestion.solutionSteps && activeQuestion.solutionSteps.length > 0 && (
+                    <div className="space-y-3">
+                      <div className="flex items-center gap-2 text-xs font-mono font-semibold uppercase tracking-wider text-[#E8A838]">
+                        <Lightbulb className="w-3.5 h-3.5" />
+                        <span>{isId ? 'Cara Penyelesaian' : 'Step-by-Step Solution'}</span>
+                      </div>
+                      <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] px-4 py-3 space-y-2.5">
+                        {activeQuestion.solutionSteps.map((step, sIdx) => {
+                          const hasPrefix =
+                            /^(langkah|step|pasangan|pair|slot)/i.test(step.trim());
+                          return (
+                            <div key={sIdx} className="text-[14px] text-[#F4F3EF] leading-relaxed">
+                              {!hasPrefix && (
+                                <span className="font-mono text-xs font-semibold text-[#E8A838] mr-2">
+                                  {isId ? 'Langkah' : 'Step'} {sIdx + 1}:
+                                </span>
+                              )}
+                              <GlossaryText text={step} terms={activeQuestion.glossaryTerms} />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
-                  <div className="flex justify-center pt-1">
+                  {/* Conceptual Takeaways */}
+                  <div className="space-y-2">
+                    <div className="text-xs font-mono font-semibold uppercase tracking-wider text-[#94969C]">
+                      {isId ? 'Penjelasan Konsep' : 'Conceptual Takeaway'}
+                    </div>
+                    <ul className="space-y-2.5 text-[15px] text-[#D4D3CE] leading-relaxed list-disc pl-5">
+                      {activeQuestion.explanationBullets.map((bullet, bIdx) => (
+                        <li key={bIdx}>
+                          <GlossaryText text={bullet} terms={activeQuestion.glossaryTerms} />
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
                     <button
                       type="button"
                       onClick={handleOpenLearnMore}
@@ -1044,7 +1287,91 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                       <span>Learn more</span>
                       <Plus className="w-3.5 h-3.5 text-[#E8A838]" />
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setShowFeynmanByQId((prev) => ({
+                          ...prev,
+                          [activeQuestion.id]: !prev[activeQuestion.id],
+                        }))
+                      }
+                      className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg border text-xs font-semibold transition-colors ${
+                        showFeynmanByQId[activeQuestion.id]
+                          ? 'bg-[#34D399]/15 border-[#34D399]/60 text-[#34D399]'
+                          : 'bg-[#17191C] hover:bg-[#1E2025] border-[#272A30] hover:border-[#34D399]/60 text-[#F4F3EF]'
+                      }`}
+                    >
+                      <GraduationCap className="w-3.5 h-3.5 text-[#34D399]" />
+                      <span>{isId ? 'Ajari AI (Mode Feynman)' : 'Teach AI (Feynman Mode)'}</span>
+                    </button>
+
+                    {studySet.materials.length > 0 && onOpenGrounding && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenGrounding({
+                            title: activeQuestion.question.slice(0, 80),
+                            queryText: activeQuestion.question,
+                            sourceMaterialId: activeQuestion.sourceMaterialId,
+                            sourcePageNumber: activeQuestion.sourcePageNumber,
+                            sourceExcerpt: activeQuestion.sourceExcerpt,
+                            keywords: [
+                              activeQuestion.question,
+                              ...(activeQuestion.coveredChecklistLabels || []),
+                              ...activeQuestion.explanationBullets.slice(0, 1),
+                            ],
+                          })
+                        }
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[#E8A838] text-xs font-semibold transition-colors"
+                      >
+                        <FileSearch className="w-3.5 h-3.5" />
+                        <span>{isId ? 'Cek di Halaman Materi' : 'Check Source Page'}</span>
+                      </button>
+                    )}
                   </div>
+
+                  {showFeynmanByQId[activeQuestion.id] && onSaveFeynmanSession && (
+                    <div className="pt-2">
+                      <FeynmanCoachPanel
+                        studySet={studySet}
+                        sessionKey={`smart-q-${activeQuestion.id}`}
+                        topicTitle={
+                          activeQuestion.coveredChecklistLabels?.[0] ||
+                          activeQuestion.question.replace(/\*\*/g, '').slice(0, 90)
+                        }
+                        conceptContext={`${activeQuestion.question}\n${activeQuestion.explanationBullets.join('\n')}`}
+                        sourceMaterialId={activeQuestion.sourceMaterialId}
+                        sourcePageNumber={activeQuestion.sourcePageNumber}
+                        sourceExcerpt={activeQuestion.sourceExcerpt}
+                        uiLang={uiLang}
+                        slots={slots}
+                        activeSlotIndex={activeSlotIndex}
+                        selectedModel={selectedModel}
+                        slotModelOverrides={slotModelOverrides}
+                        onSlotsChange={onSlotsChange}
+                        onActiveSlotChange={onActiveSlotChange}
+                        onRotationNotice={onRotationNotice}
+                        onSaveSession={onSaveFeynmanSession}
+                        onOpenGrounding={
+                          onOpenGrounding
+                            ? () =>
+                                onOpenGrounding({
+                                  title: activeQuestion.question.slice(0, 80),
+                                  queryText: activeQuestion.question,
+                                  sourceMaterialId: activeQuestion.sourceMaterialId,
+                                  sourcePageNumber: activeQuestion.sourcePageNumber,
+                                  sourceExcerpt: activeQuestion.sourceExcerpt,
+                                  keywords: [
+                                    activeQuestion.question,
+                                    ...(activeQuestion.coveredChecklistLabels || []),
+                                  ],
+                                })
+                            : undefined
+                        }
+                      />
+                    </div>
+                  )}
                 </motion.div>
               )}
             </AnimatePresence>
@@ -1056,23 +1383,77 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
       {showHistoryModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
           <div className="w-full max-w-2xl max-h-[85vh] overflow-hidden rounded-xl bg-[#17191C] border border-[#272A30] shadow-2xl flex flex-col">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-[#272A30]">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-[#272A30]">
               <h3 className="text-base font-display font-semibold text-[#F4F3EF]">
                 Question History ({questions.length})
               </h3>
-              <button
-                type="button"
-                onClick={() => setShowHistoryModal(false)}
-                className="p-1.5 rounded-lg text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#1E2025]"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                {questions.length > 0 && !confirmHistoryClear && (
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => setConfirmHistoryClear(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#111214] hover:bg-[#261214] border border-[#272A30] hover:border-[#F87171]/50 text-[#D4D3CE] hover:text-[#FCA5A5] text-xs font-medium transition-colors disabled:opacity-45"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {isId ? 'Hapus Semua Soal' : 'Delete All'}
+                  </button>
+                )}
+                {questions.length > 0 && confirmHistoryClear && (
+                  <div className="inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#1E1415] border border-[#F87171]/60 text-xs">
+                    <button
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() => {
+                        setConfirmHistoryClear(false);
+                        setShowHistoryModal(false);
+                        setShowTutorDrawer(false);
+                        void onClearAndRegenerateQuestions();
+                      }}
+                      className="px-2.5 py-0.5 rounded bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] font-semibold transition-colors"
+                    >
+                      {isId ? 'Hapus & Buat Ulang AI' : 'Clear & Regenerate AI'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() => {
+                        setConfirmHistoryClear(false);
+                        setShowHistoryModal(false);
+                        setShowTutorDrawer(false);
+                        onClearAllQuestions();
+                      }}
+                      className="px-2 py-0.5 rounded bg-[#F87171] hover:bg-[#fb8a8a] text-[#1F0911] font-semibold transition-colors"
+                    >
+                      {isId ? 'Hapus Saja' : 'Delete Only'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmHistoryClear(false)}
+                      className="px-2 py-0.5 rounded bg-[#1E2025] hover:bg-[#272A30] text-[#D4D3CE] transition-colors"
+                    >
+                      {isId ? 'Batal' : 'Cancel'}
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmHistoryClear(false);
+                    setShowHistoryModal(false);
+                  }}
+                  className="p-1.5 rounded-lg text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#1E2025]"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
             <div className="overflow-y-auto p-4">
               <div className="divide-y divide-[#272A30] border border-[#272A30] rounded-lg bg-[#0E0F11]">
                 {questions.map((q, idx) => {
-                  const answered = typeof q.userAnswerIndex === 'number';
-                  const correct = answered && q.userAnswerIndex === q.correctIndex;
+                  const answered = isQuestionAnswered(q);
+                  const correct = answered && isQuestionCorrect(q);
+                  const qItemType = getQuestionType(q);
                   return (
                     <button
                       key={q.id}
@@ -1089,7 +1470,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                     >
                       <div className="flex items-center justify-between gap-2 text-xs font-mono mb-1">
                         <span className={idx === currentIndex ? 'text-[#E8A838]' : 'text-[#94969C]'}>
-                          #{idx + 1} · Likert {q.difficultyLikert}/6
+                          #{idx + 1} · {getQuestionTypeLabel(qItemType, uiLang)} · L{q.difficultyLikert}/6
                           {q.isRemedial ? ' · Remedial' : ''}
                         </span>
                         <span
@@ -1274,6 +1655,18 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
           </motion.div>
         </div>
       )}
+
+      <ChemistryMiniLabModal
+        isOpen={showChemistryLab}
+        uiLang={uiLang}
+        onClose={() => setShowChemistryLab(false)}
+      />
+
+      <EnglishMiniLabModal
+        isOpen={showEnglishLab}
+        uiLang={uiLang}
+        onClose={() => setShowEnglishLab(false)}
+      />
     </div>
   );
 };

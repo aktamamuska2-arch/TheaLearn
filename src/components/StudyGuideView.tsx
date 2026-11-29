@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import {
   ApiKeySlot,
+  FeynmanSession,
+  GroundingRequest,
   MindMapNode,
   ScientificGraphSpec,
   SlotModelOverrides,
@@ -11,12 +13,15 @@ import { GlossaryText } from './GlossaryText';
 import { RichStudyText } from './RichStudyText';
 import { MindMapView } from './MindMapView';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
+import { FeynmanCoachPanel } from './FeynmanCoachPanel';
 import { generateGraphFromPrompt } from '../services/coarenaService';
 import {
   BookOpen,
   BookOpenCheck,
   Check,
   Copy,
+  FileSearch,
+  GraduationCap,
   LineChart,
   Loader2,
   Network,
@@ -37,6 +42,8 @@ interface StudyGuideViewProps {
   onGenerateStudyGuide: () => Promise<void>;
   onGenerateMindMap: () => Promise<void>;
   onDrillMindMapNode: (node: MindMapNode) => void;
+  onSaveFeynmanSession?: (sessionKey: string, session: FeynmanSession) => void;
+  onOpenGrounding?: (req: GroundingRequest) => void;
 }
 
 const PRESET_GRAPHS: Array<{ labelId: string; labelEn: string; spec: ScientificGraphSpec }> = [
@@ -171,9 +178,12 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
   onGenerateStudyGuide,
   onGenerateMindMap,
   onDrillMindMapNode,
+  onSaveFeynmanSession,
+  onOpenGrounding,
 }) => {
   const [subTab, setSubTab] = useState<'guide' | 'mindmap' | 'graph_lab'>('guide');
   const [copied, setCopied] = useState(false);
+  const [openFeynmanBySection, setOpenFeynmanBySection] = useState<Record<number, boolean>>({});
 
   // AI Graph Lab state
   const [graphPrompt, setGraphPrompt] = useState('');
@@ -380,31 +390,113 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
 
               {/* Hairline-divided Guide Sections */}
               <div className="rounded-xl bg-[#17191C] border border-[#272A30] divide-y divide-[#272A30]">
-                {guide.sections.map((section, sIdx) => (
-                  <section key={sIdx} className="p-6 space-y-3.5">
-                    <h3 className="text-lg font-display font-semibold text-[#F4F3EF]">
-                      <span className="font-mono text-[#E8A838] mr-2">
-                        {String(sIdx + 1).padStart(2, '0')}.
-                      </span>
-                      <RichStudyText text={section.title} inlineOnly />
-                    </h3>
-                    <div className="text-sm text-[#D4D3CE] prose-measure">
-                      <GlossaryText text={section.summary} terms={section.glossary} />
-                    </div>
-                    <ul className="space-y-2.5 pt-1 list-disc pl-5 text-sm text-[#D4D3CE] leading-relaxed prose-measure">
-                      {section.keyPoints.map((pt, pIdx) => (
-                        <li key={pIdx}>
-                          <GlossaryText text={pt} terms={section.glossary} />
-                        </li>
-                      ))}
-                    </ul>
-                    {section.visualGraph && (
-                      <div className="pt-2">
-                        <ScientificGraphRenderer spec={section.visualGraph} uiLang={uiLang} />
+                {guide.sections.map((section, sIdx) => {
+                  const feynmanOpen = Boolean(openFeynmanBySection[sIdx]);
+                  const sectionKey = `guide-sec-${sIdx}-${section.title.slice(0, 32)}`;
+                  return (
+                    <section key={sIdx} className="p-6 space-y-3.5">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <h3 className="text-lg font-display font-semibold text-[#F4F3EF]">
+                          <span className="font-mono text-[#E8A838] mr-2">
+                            {String(sIdx + 1).padStart(2, '0')}.
+                          </span>
+                          <RichStudyText text={section.title} inlineOnly />
+                        </h3>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {studySet.materials.length > 0 && onOpenGrounding && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenGrounding({
+                                  title: section.title,
+                                  queryText: `${section.title} ${section.summary}`,
+                                  sourceMaterialId: section.sourceMaterialId,
+                                  sourcePageNumber: section.sourcePageNumber,
+                                  sourceExcerpt: section.sourceExcerpt,
+                                  keywords: [section.title, ...section.keyPoints.slice(0, 2)],
+                                })
+                              }
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[11px] font-medium text-[#E8A838] transition-colors"
+                            >
+                              <FileSearch className="w-3.5 h-3.5" />
+                              {isId ? 'Cek Halaman Materi' : 'Check Source Page'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOpenFeynmanBySection((prev) => ({
+                                ...prev,
+                                [sIdx]: !prev[sIdx],
+                              }))
+                            }
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                              feynmanOpen
+                                ? 'bg-[#34D399]/15 border-[#34D399]/60 text-[#34D399]'
+                                : 'bg-[#0E0F11] hover:bg-[#1E2025] border-[#272A30] text-[#D4D3CE] hover:text-[#34D399]'
+                            }`}
+                          >
+                            <GraduationCap className="w-3.5 h-3.5" />
+                            {isId ? 'Ajari AI (Feynman)' : 'Teach AI (Feynman)'}
+                          </button>
+                        </div>
                       </div>
-                    )}
-                  </section>
-                ))}
+
+                      <div className="text-sm text-[#D4D3CE] prose-measure">
+                        <GlossaryText text={section.summary} terms={section.glossary} />
+                      </div>
+                      <ul className="space-y-2.5 pt-1 list-disc pl-5 text-sm text-[#D4D3CE] leading-relaxed prose-measure">
+                        {section.keyPoints.map((pt, pIdx) => (
+                          <li key={pIdx}>
+                            <GlossaryText text={pt} terms={section.glossary} />
+                          </li>
+                        ))}
+                      </ul>
+                      {section.visualGraph && (
+                        <div className="pt-2">
+                          <ScientificGraphRenderer spec={section.visualGraph} uiLang={uiLang} />
+                        </div>
+                      )}
+
+                      {feynmanOpen && onSaveFeynmanSession && (
+                        <div className="pt-3">
+                          <FeynmanCoachPanel
+                            studySet={studySet}
+                            sessionKey={sectionKey}
+                            topicTitle={section.title}
+                            conceptContext={`${section.summary}\n${section.keyPoints.join('\n')}`}
+                            sourceMaterialId={section.sourceMaterialId}
+                            sourcePageNumber={section.sourcePageNumber}
+                            sourceExcerpt={section.sourceExcerpt}
+                            uiLang={uiLang}
+                            slots={slots}
+                            activeSlotIndex={activeSlotIndex}
+                            selectedModel={selectedModel}
+                            slotModelOverrides={slotModelOverrides}
+                            onSlotsChange={onSlotsChange}
+                            onActiveSlotChange={onActiveSlotChange}
+                            onRotationNotice={onRotationNotice}
+                            onSaveSession={onSaveFeynmanSession}
+                            onOpenGrounding={
+                              onOpenGrounding
+                                ? () =>
+                                    onOpenGrounding({
+                                      title: section.title,
+                                      queryText: `${section.title} ${section.summary}`,
+                                      sourceMaterialId: section.sourceMaterialId,
+                                      sourcePageNumber: section.sourcePageNumber,
+                                      sourceExcerpt: section.sourceExcerpt,
+                                      keywords: [section.title, ...section.keyPoints.slice(0, 2)],
+                                    })
+                                : undefined
+                            }
+                          />
+                        </div>
+                      )}
+                    </section>
+                  );
+                })}
               </div>
             </div>
           )}

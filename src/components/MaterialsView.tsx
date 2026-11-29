@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
 import {
+  GroundingRequest,
   MaterialItem,
   StudyLanguage,
   StudySet,
   UiLanguage,
 } from '../types';
 import { RichStudyText } from './RichStudyText';
+import { SubjectFocusSelector } from './SubjectFocusSelector';
+import { deleteMaterialBinary } from '../utils/nativeBinaryStore';
 import {
   autoHighlightMaterialText,
   stripStabiloHighlights,
@@ -15,6 +18,7 @@ import {
   ChevronDown,
   ChevronUp,
   Eraser,
+  ExternalLink,
   FileText,
   Globe2,
   Highlighter,
@@ -38,6 +42,7 @@ interface MaterialsViewProps {
   onGenerateQuestions: () => void;
   onGenerateStudyGuide: () => void;
   onGenerateFlashcards: () => void;
+  onOpenGrounding?: (req: GroundingRequest) => void;
 }
 
 export const MaterialsView: React.FC<MaterialsViewProps> = ({
@@ -50,6 +55,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   onGenerateQuestions,
   onGenerateStudyGuide,
   onGenerateFlashcards,
+  onOpenGrounding,
 }) => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [pageViewById, setPageViewById] = useState<Record<string, 'notes' | 'raw'>>({});
@@ -167,20 +173,65 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex items-center gap-2 text-xs text-[#94969C]">
-            <Globe2 className="w-4 h-4 text-[#E8A838]" />
-            <span>{isId ? 'Bahasa Materi:' : 'Language:'}</span>
-            <select
-              value={studySet.language}
-              onChange={(e) =>
-                onUpdateStudySet({ language: e.target.value as StudyLanguage })
-              }
-              className="rounded-lg bg-[#17191C] border border-[#272A30] px-2.5 py-1.5 text-xs text-[#F4F3EF] focus:outline-none focus:border-[#E8A838]"
-            >
-              <option value="auto">Default (Auto ID / EN)</option>
-              <option value="id">Bahasa Indonesia</option>
-              <option value="en">English</option>
-            </select>
+          <div className="flex flex-wrap items-center gap-3 text-xs text-[#94969C]">
+            <div className="inline-flex items-center gap-2">
+              <span>{isId ? 'Fokus Mapel:' : 'Subject:'}</span>
+              <SubjectFocusSelector
+                value={studySet.subjectFocus || 'general'}
+                uiLang={uiLang}
+                compact
+                onChange={(mode) => onUpdateStudySet({ subjectFocus: mode })}
+              />
+            </div>
+
+            <div className="inline-flex items-center gap-1.5">
+              <Globe2 className="w-3.5 h-3.5 text-[#E8A838]" />
+              <span>{isId ? 'Soal:' : 'Questions:'}</span>
+              <select
+                value={studySet.language}
+                onChange={(e) =>
+                  onUpdateStudySet({ language: e.target.value as StudyLanguage })
+                }
+                className="rounded-lg bg-[#17191C] border border-[#272A30] px-2 py-1.5 text-xs text-[#F4F3EF] focus:outline-none focus:border-[#E8A838]"
+              >
+                <option value="auto">Auto (ID / EN)</option>
+                <option value="id">Indonesia</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+
+            <div className="inline-flex items-center gap-1.5">
+              <span>{isId ? 'Pembahasan:' : 'Explanations:'}</span>
+              <select
+                value={studySet.explanationLanguage || 'auto'}
+                onChange={(e) =>
+                  onUpdateStudySet({
+                    explanationLanguage: e.target.value as StudyLanguage,
+                  })
+                }
+                className="rounded-lg bg-[#17191C] border border-[#272A30] px-2 py-1.5 text-xs text-[#F4F3EF] focus:outline-none focus:border-[#E8A838]"
+              >
+                <option value="auto">{isId ? 'Ikuti Soal' : 'Match Question'}</option>
+                <option value="id">Bahasa Indonesia</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+
+            <div className="inline-flex items-center gap-1.5">
+              <span>{isId ? 'Opsi PG:' : 'MCQ Options:'}</span>
+              <select
+                value={String(studySet.optionCount === 5 ? 5 : 4)}
+                onChange={(e) =>
+                  onUpdateStudySet({
+                    optionCount: Number(e.target.value) === 5 ? 5 : 4,
+                  })
+                }
+                className="rounded-lg bg-[#17191C] border border-[#272A30] px-2 py-1.5 text-xs font-mono tabular-nums text-[#F4F3EF] focus:outline-none focus:border-[#E8A838]"
+              >
+                <option value="4">4 (A–D)</option>
+                <option value="5">5 (A–E)</option>
+              </select>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -296,6 +347,21 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                         <p className="text-sm font-medium text-[#F4F3EF] truncate">{mat.title}</p>
                         <p className="text-xs text-[#94969C] font-mono tabular-nums mt-0.5">
                           {mat.sourceType} · {mat.charCount.toLocaleString()} chars
+                          {mat.hasNativeBinary && mat.nativeFileSize && (
+                            <>
+                              {' · '}
+                              <span className="text-[#34D399]">
+                                {mat.nativeMimeType === 'application/pdf'
+                                  ? isId
+                                    ? 'PDF Asli'
+                                    : 'Native PDF'
+                                  : isId
+                                  ? 'File Asli'
+                                  : 'Native File'}{' '}
+                                ({(mat.nativeFileSize / (1024 * 1024)).toFixed(1)} MB)
+                              </span>
+                            </>
+                          )}
                           {hasPages && (
                             <>
                               {' · '}
@@ -308,6 +374,36 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                     </button>
 
                     <div className="flex items-center gap-1 shrink-0">
+                      {onOpenGrounding && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenGrounding({
+                              title: mat.title,
+                              queryText: mat.title,
+                              sourceMaterialId: mat.id,
+                              sourcePageNumber: 1,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[11px] font-medium text-[#E8A838] transition-colors whitespace-nowrap"
+                          title={
+                            isId
+                              ? 'Buka tampilan dokumen asli berdampingan'
+                              : 'Open native document split viewer'
+                          }
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">
+                            {mat.hasNativeBinary
+                              ? isId
+                                ? 'Buka Dokumen Asli'
+                                : 'View Original'
+                              : isId
+                              ? 'Buka Side-by-Side'
+                              : 'Split View'}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -325,11 +421,12 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          void deleteMaterialBinary(mat.id);
                           onUpdateStudySet({
                             materials: studySet.materials.filter((m) => m.id !== mat.id),
-                          })
-                        }
+                          });
+                        }}
                         className="p-2 rounded-lg text-[#94969C] hover:text-[#F87171] hover:bg-[#261214] transition-colors"
                         aria-label="Delete material"
                       >

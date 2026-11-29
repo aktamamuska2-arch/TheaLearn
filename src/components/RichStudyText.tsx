@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import katex from 'katex';
+import 'katex/contrib/mhchem';
 import { GlossaryTerm } from '../types';
 import { InlineToken, parseRichStudyContent, RichBlock } from '../utils/mathFormat';
 import { BookOpen, X } from 'lucide-react';
@@ -54,7 +55,7 @@ export const DesmosEquationBlock: React.FC<{ equations: string[]; className?: st
   if (equations.length === 0) return null;
   return (
     <div
-      className={`my-2.5 rounded-lg bg-[#0E0F11] border border-[#272A30] border-l-2 border-l-[#E8A838] divide-y divide-[#272A30] overflow-x-auto ${className}`}
+      className={`my-2.5 rounded-lg bg-[#0E0F11] border border-[#272A30] divide-y divide-[#272A30] overflow-x-auto ${className}`}
     >
       {equations.map((eq, idx) => (
         <div key={idx} className="px-4 py-2.5 min-w-0">
@@ -178,6 +179,47 @@ export const RichStudyText: React.FC<RichStudyTextProps> = ({
       if (block.type === 'math-group') {
         return <DesmosEquationBlock key={k} equations={block.equations} />;
       }
+      if (block.type === 'table') {
+        const alignClass = (a?: 'left' | 'center' | 'right') =>
+          a === 'right' ? 'text-right' : a === 'center' ? 'text-center' : 'text-left';
+        return (
+          <div
+            key={k}
+            className="my-2.5 overflow-x-auto rounded-xl border border-[#272A30] bg-[#0E0F11]"
+          >
+            <table className="w-full text-xs sm:text-sm border-collapse tabular-nums">
+              <thead>
+                <tr className="border-b border-[#272A30] bg-[#14161A] text-[#E8A838]">
+                  {block.headers.map((hTokens, hIdx) => (
+                    <th
+                      key={`${k}-th-${hIdx}`}
+                      className={`py-2.5 px-3 font-semibold whitespace-nowrap ${alignClass(
+                        block.alignments[hIdx]
+                      )}`}
+                    >
+                      {renderInlineTokens(hTokens, `${k}-th-${hIdx}`)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#22252A] text-[#F4F3EF]">
+                {block.rows.map((rowCells, rIdx) => (
+                  <tr key={`${k}-tr-${rIdx}`} className="hover:bg-[#17191C]/60">
+                    {rowCells.map((cellTokens, cIdx) => (
+                      <td
+                        key={`${k}-td-${rIdx}-${cIdx}`}
+                        className={`py-2 px-3 ${alignClass(block.alignments[cIdx])}`}
+                      >
+                        {renderInlineTokens(cellTokens, `${k}-td-${rIdx}-${cIdx}`)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+      }
       if (block.type === 'heading') {
         const headingClass =
           block.level <= 2
@@ -193,7 +235,7 @@ export const RichStudyText: React.FC<RichStudyTextProps> = ({
         return (
           <blockquote
             key={k}
-            className="border-l-2 border-[#E8A838] bg-[#0E0F11] pl-4 pr-3 py-2.5 text-[#D4D3CE] space-y-2 my-2 rounded-r-lg"
+            className="rounded-lg border border-[#272A30] bg-[#0E0F11] px-4 py-2.5 text-[#D4D3CE] space-y-2 my-2"
           >
             {renderBlocks(block.blocks, `${k}-q`)}
           </blockquote>

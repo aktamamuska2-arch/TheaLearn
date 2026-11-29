@@ -6,21 +6,34 @@ import {
   CoarenaModel,
   ExamSession,
   FeedbackLogEntry,
+  FeynmanSession,
   GenerationTraceEvent,
+  GroundingRequest,
   LikertLevel,
   MaterialItem,
   MindMapNode,
   MistakeRecord,
   NavTab,
   QuestionItem,
+  QuestionSubmissionPayload,
   ResearchProject,
   SlotModelOverrides,
   StudyGuideChecklistItem,
+  StudyLanguage,
   StudySet,
+  SubjectFocus,
   UiLanguage,
   VariabilityIndicatorId,
 } from './types';
 import { getDefaultIndicatorsForLikert } from './constants/variability';
+import { inferMisconceptionTagsForMistake } from './constants/misconceptions';
+import {
+  evaluateQuestionSubmission,
+  formatCorrectAnswerSummary,
+  formatUserAnswerSummary,
+  isQuestionAnswered,
+  resetQuestionAnswer,
+} from './utils/questionHelpers';
 import {
   buildOfflineRemedialFallback,
   calculateBarPercent,
@@ -59,6 +72,7 @@ import {
   generateParaphrasedRemedialQuestion,
   generateStudyGuide,
   generateWeakSpotDrillQuestions,
+  gradeActivePassiveRewriteWithAi,
   selectNextUncoveredChecklistItems,
   sendCoarenaFeedback,
 } from './services/coarenaService';
@@ -75,6 +89,9 @@ import { ProvideMaterialsModal } from './components/ProvideMaterialsModal';
 import { ApiKeyManagerModal } from './components/ApiKeyManagerModal';
 import { DifficultySettingsModal } from './components/DifficultySettingsModal';
 import { ReasoningTraceDrawer } from './components/ReasoningTraceDrawer';
+import { SourceGroundingSplitDrawer } from './components/SourceGroundingSplitDrawer';
+import { MochiMascot } from './components/MochiMascot';
+import { deleteMaterialBinariesBulk } from './utils/nativeBinaryStore';
 import {
   AlertTriangle,
   BookOpen,
@@ -85,8 +102,9 @@ import {
   Home,
   KeyRound,
   Layers,
-  Menu,
   MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
   Share2,
   SlidersHorizontal,
   ThumbsDown,
@@ -140,7 +158,10 @@ export default function App() {
   const [isApiKeyModalOpen, setIsApiKeyModalOpen] = useState(false);
   const [isDifficultyModalOpen, setIsDifficultyModalOpen] = useState(false);
   const [isFeedbackModalOpen, setIsFeedbackModalOpen] = useState(false);
-  const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
+  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : false
+  );
+  const [groundingRequest, setGroundingRequest] = useState<GroundingRequest | null>(null);
 
   // Generation, Background Prefetch & Celebration state
   const [isGenerating, setIsGenerating] = useState(false);
@@ -165,6 +186,7 @@ export default function App() {
   const prefetchCooldownUntilRef = useRef(0);
   const slotsRef = useRef<ApiKeySlot[]>(slots);
   const activeSlotRef = useRef<number>(activeSlotIndex);
+  const questionResetEpochRef = useRef<number>(0);
 
   const appendTraceEvent = useCallback((evt: GenerationTraceEvent) => {
     setGenerationTrace((prev) => [evt, ...prev].slice(0, 60));
@@ -289,14 +311,34 @@ export default function App() {
     [activeSet, updateSetById]
   );
 
+  const handleOpenGrounding = useCallback((req: GroundingRequest) => {
+    setGroundingRequest(req);
+  }, []);
+
+  const handleSaveFeynmanSession = useCallback(
+    (sessionKey: string, session: FeynmanSession) => {
+      if (!activeSet) return;
+      updateSetById(activeSet.id, (prev) => ({
+        ...prev,
+        feynmanSessions: {
+          ...(prev.feynmanSessions || {}),
+          [sessionKey]: session,
+        },
+        updatedAt: Date.now(),
+      }));
+    },
+    [activeSet, updateSetById]
+  );
+
   const handleRefreshModels = useCallback(async () => {
     setIsLoadingModels(true);
     setModelsError(null);
     try {
       const models = await fetchCoarenaModels(slots, activeSlotIndex);
       setAvailableModels(models);
-      if (models.length > 0 && !models.some((m) => m.id === selectedModel)) {
-        setSelectedModel(models[0].id);
+      if (models.length > 0 && !selectedModel.trim()) {
+        const defaultLuna = models.find((m) => m.id === 'gpt-6-luna');
+        setSelectedModel(defaultLuna ? defaultLuna.id : models[0].id);
       }
       showToast(
         isId
@@ -411,7 +453,7 @@ export default function App() {
     const currentIdx = questionIndexBySet[activeSet.id] ?? 0;
     const unansweredAhead = activeSet.questions
       .slice(currentIdx)
-      .filter((q) => typeof q.userAnswerIndex !== 'number').length;
+      .filter((q) => !isQuestionAnswered(q)).length;
 
     const barTarget = (activeSet.barBaseTarget || 20) + (activeSet.barRemedialAdded || 0);
     const barRemainingNeeded = Math.max(0, barTarget - (activeSet.barCompleted || 0));
@@ -420,6 +462,8 @@ export default function App() {
       prefetchLockRef.current = true;
       setIsBackgroundPrefetching(true);
 
+      const epochAtStart = questionResetEpochRef.current;
+      const targetSetId = activeSet.id;
       const batchSize = Math.min(4, Math.max(2, barRemainingNeeded - unansweredAhead));
 
       const prepareSet = async (): Promise<StudySet> => {
@@ -452,7 +496,8 @@ export default function App() {
           });
         })
         .then((res) => {
-          updateSetById(activeSet.id, (prev) => ({
+          if (questionResetEpochRef.current !== epochAtStart) return;
+          updateSetById(targetSetId, (prev) => ({
             ...prev,
             questions: [...prev.questions, ...res.questions],
             barChecklistStatuses: markQuestionsOnChecklist(prev.barChecklistStatuses, res.questions),
@@ -522,15 +567,17 @@ export default function App() {
     );
   };
 
-  const handleGenerateQuestions = async (count = 4) => {
-    if (!activeSet) return;
+  const handleGenerateQuestions = async (count = 4, overrideSet?: StudySet) => {
+    const targetSet = overrideSet ?? activeSet;
+    if (!targetSet) return;
+    prefetchCooldownUntilRef.current = 0;
     setIsGenerating(true);
     setGenerationTarget('questions');
     try {
       // Decoupled Study Guide Architect: enrich if available, NEVER block question generation on failure
-      let preparedSet = activeSet;
+      let preparedSet = targetSet;
       try {
-        preparedSet = await ensureStudyGuideArchitect(activeSet, true);
+        preparedSet = await ensureStudyGuideArchitect(targetSet, true);
       } catch {
         showToast(
           isId
@@ -561,13 +608,13 @@ export default function App() {
       });
 
       const prevCount = preparedSet.questions.length;
-      updateSetById(activeSet.id, (prev) => ({
+      updateSetById(targetSet.id, (prev) => ({
         ...prev,
         questions: [...prev.questions, ...res.questions],
         barChecklistStatuses: markQuestionsOnChecklist(prev.barChecklistStatuses, res.questions),
         updatedAt: Date.now(),
       }));
-      setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: prevCount }));
+      setQuestionIndexBySet((prev) => ({ ...prev, [targetSet.id]: prevCount }));
       setActiveTab('smart_study');
       const fallbackCount = res.questions.filter((q) => q.isLocalFallback).length;
       showToast(
@@ -767,12 +814,20 @@ export default function App() {
     [selectedModel, slotModelOverrides, uiLang, updateSetById, showToast, syncSlots, syncActiveSlot]
   );
 
-  const handleAnswerQuestion = (questionId: string, optionIndex: number) => {
+  const handleAnswerQuestion = (
+    questionId: string,
+    answer: number | QuestionSubmissionPayload
+  ) => {
     if (!activeSet) return;
     const targetQ = activeSet.questions.find((q) => q.id === questionId);
-    if (!targetQ || typeof targetQ.userAnswerIndex === 'number') return;
+    if (!targetQ || isQuestionAnswered(targetQ)) return;
 
-    const isCorrect = optionIndex === targetQ.correctIndex;
+    const payload: QuestionSubmissionPayload =
+      typeof answer === 'number'
+        ? { singleIndex: answer }
+        : answer;
+
+    const { isCorrect, updatedFields } = evaluateQuestionSubmission(targetQ, payload);
     const baseTarget = activeSet.barBaseTarget || 20;
     const nextRemedialAdded =
       (activeSet.barRemedialAdded || 0) + (isCorrect ? 0 : 1);
@@ -823,7 +878,20 @@ export default function App() {
       nextXp = 0;
     }
 
+    const updatedTargetQ: QuestionItem = {
+      ...targetQ,
+      ...updatedFields,
+      answeredAt: Date.now(),
+    };
+
+    const userAnsSummary = formatUserAnswerSummary(targetQ, uiLang, payload);
+    const correctAnsSummary = formatCorrectAnswerSummary(targetQ, uiLang);
+
     const existingMistakes = activeSet.mistakes || [];
+    const chosenIdxForMistake =
+      typeof updatedFields.userAnswerIndex === 'number'
+        ? updatedFields.userAnswerIndex
+        : -1;
     const nextMistakes = isCorrect
       ? existingMistakes
       : existingMistakes.some((m) => m.question.id === questionId)
@@ -831,11 +899,18 @@ export default function App() {
       : [
           {
             id: `mst-ss-${questionId}-${Date.now()}`,
-            question: { ...targetQ, userAnswerIndex: optionIndex },
-            userSelectedIndex: optionIndex,
+            question: updatedTargetQ,
+            userSelectedIndex: chosenIdxForMistake >= 0 ? chosenIdxForMistake : 0,
+            userAnswerSummary: userAnsSummary,
+            correctAnswerSummary: correctAnsSummary,
             source: 'smart_study' as const,
             recordedAt: Date.now(),
             resolved: false,
+            misconceptionTags: inferMisconceptionTagsForMistake({
+              question: updatedTargetQ,
+              chosenIndex: chosenIdxForMistake >= 0 ? chosenIdxForMistake : undefined,
+              userAnswerSummary: userAnsSummary,
+            }),
           },
           ...existingMistakes,
         ];
@@ -851,15 +926,58 @@ export default function App() {
       completedStarChecklists: nextCompletedStarsList,
       mistakes: nextMistakes,
       questions: activeSet.questions.map((q) =>
-        q.id === questionId
-          ? { ...q, userAnswerIndex: optionIndex, answeredAt: Date.now() }
-          : q
+        q.id === questionId ? updatedTargetQ : q
       ),
     });
 
     // If wrong AND bar isn't resetting right now, silently generate paraphrased remedial question at end of bar
     if (!isCorrect && nextCompleted < totalInBar) {
       queueRemedialInBackground(activeSet, targetQ);
+    }
+
+    // If active_passive_rewrite missed exact deterministic match and API key is available, refine via AI rubric
+    if (
+      !isCorrect &&
+      targetQ.questionType === 'active_passive_rewrite' &&
+      targetQ.rewriteConfig &&
+      slotsRef.current.some((s) => s.apiKey.trim().length > 0)
+    ) {
+      const rwConfig = targetQ.rewriteConfig;
+      const rwAnswer = payload.rewriteAnswer || '';
+      const targetSetId = activeSet.id;
+      void gradeActivePassiveRewriteWithAi({
+        userAnswer: rwAnswer,
+        config: rwConfig,
+        explanationLanguage: activeSet.explanationLanguage || activeSet.language,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
+        model: selectedModel,
+        slotModelOverrides,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
+        onRotationNotice: (msg) => showToast(msg, 'info'),
+      }).then((aiEval) => {
+        if (aiEval.gradedBy !== 'ai_rubric') return;
+        updateSetById(targetSetId, (prev) => ({
+          ...prev,
+          questions: prev.questions.map((q) =>
+            q.id === questionId
+              ? {
+                  ...q,
+                  rewriteEvaluation: aiEval,
+                  userIsCorrect: aiEval.isCorrect,
+                }
+              : q
+          ),
+          mistakes: aiEval.isCorrect
+            ? prev.mistakes.filter((m) => m.question.id !== questionId)
+            : prev.mistakes.map((m) =>
+                m.question.id === questionId && aiEval.errorTag
+                  ? { ...m, misconceptionTags: [aiEval.errorTag] }
+                  : m
+              ),
+        }));
+      });
     }
   };
 
@@ -870,11 +988,7 @@ export default function App() {
       barRemedialAdded: 0,
       xpPercent: 0,
       barChecklistStatuses: {},
-      questions: activeSet.questions.map((q) => ({
-        ...q,
-        userAnswerIndex: null,
-        answeredAt: undefined,
-      })),
+      questions: activeSet.questions.map((q) => resetQuestionAnswer(q)),
     });
     setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: 0 }));
     setStarCelebration(null);
@@ -884,6 +998,48 @@ export default function App() {
         : 'Smart Study quiz canceled & restarted from Question #1.',
       'info'
     );
+  };
+
+  const handleClearAllQuestions = () => {
+    if (!activeSet) return;
+    questionResetEpochRef.current += 1;
+    prefetchCooldownUntilRef.current = Date.now() + 120_000;
+    updateSetById(activeSet.id, (prev) => ({
+      ...prev,
+      questions: [],
+      barCompleted: 0,
+      barRemedialAdded: 0,
+      xpPercent: 0,
+      barChecklistStatuses: {},
+      updatedAt: Date.now(),
+    }));
+    setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: 0 }));
+    setStarCelebration(null);
+    showToast(
+      isId
+        ? 'Seluruh soal pada Study Set ini telah dihapus.'
+        : 'All questions in this Study Set have been deleted.',
+      'info'
+    );
+  };
+
+  const handleClearAndRegenerateQuestions = async () => {
+    if (!activeSet) return;
+    questionResetEpochRef.current += 1;
+    prefetchCooldownUntilRef.current = 0;
+    const clearedSet: StudySet = {
+      ...activeSet,
+      questions: [],
+      barCompleted: 0,
+      barRemedialAdded: 0,
+      xpPercent: 0,
+      barChecklistStatuses: {},
+      updatedAt: Date.now(),
+    };
+    updateSetById(activeSet.id, () => clearedSet);
+    setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: 0 }));
+    setStarCelebration(null);
+    await handleGenerateQuestions(4, clearedSet);
   };
 
   const handleShuffleQuestions = () => {
@@ -1168,6 +1324,7 @@ export default function App() {
       title: 'Untitled',
       promptTopic: '',
       language: 'auto',
+      subjectFocus: 'general',
       materials: [],
       questions: [],
       flashcards: [],
@@ -1474,15 +1631,28 @@ export default function App() {
     <div className="min-h-screen bg-[#111214] text-[#F4F3EF] flex flex-col">
       {/* Top Bar — 1-Row Editorial Chrome */}
       <header className="h-14 bg-[#0B0C0E]/95 backdrop-blur-md border-b border-[#272A30] px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
-        {/* Left: Mobile Menu + Brand Wordmark */}
+        {/* Left: Sidebar Toggle (Desktop + Mobile) + Brand Wordmark */}
         <div className="flex items-center gap-3 shrink-0">
           <button
             type="button"
-            onClick={() => setIsMobileNavOpen((v) => !v)}
-            className="lg:hidden p-2 rounded-lg text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#17191C] transition-colors"
-            aria-label="Toggle navigation"
+            onClick={() => setIsSidebarOpen((v) => !v)}
+            className="p-2 rounded-lg text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#17191C] border border-transparent hover:border-[#272A30] transition-colors"
+            title={
+              isSidebarOpen
+                ? isId
+                  ? 'Tutup Sidebar Navigasi (Fokus ke Tengah)'
+                  : 'Hide Navigation Sidebar (Focus Mode)'
+                : isId
+                ? 'Buka Sidebar Navigasi'
+                : 'Show Navigation Sidebar'
+            }
+            aria-label={isSidebarOpen ? 'Close navigation sidebar' : 'Open navigation sidebar'}
           >
-            <Menu className="w-5 h-5" />
+            {isSidebarOpen ? (
+              <PanelLeftClose className="w-5 h-5 text-[#E8A838]" />
+            ) : (
+              <PanelLeftOpen className="w-5 h-5" />
+            )}
           </button>
 
           <button
@@ -1585,50 +1755,79 @@ export default function App() {
         </div>
       </header>
 
-      <div className="flex flex-1 min-h-0">
-        {/* Left Sidebar Navigation */}
-        <aside
-          className={`${
-            isMobileNavOpen ? 'fixed inset-y-0 left-0 z-40 pt-16 flex' : 'hidden'
-          } lg:static lg:flex w-[220px] shrink-0 bg-[#0B0C0E] border-r border-[#272A30] flex-col justify-between p-4`}
-        >
-          <div className="space-y-1">
-            {navItems.map((item) => {
-              const active = activeTab === item.id;
-              return (
+      <div className="flex flex-1 min-h-0 relative">
+        {/* Mobile Backdrop when Sidebar is open */}
+        {isSidebarOpen && (
+          <div
+            onClick={() => setIsSidebarOpen(false)}
+            className="fixed inset-0 top-14 bg-black/55 backdrop-blur-[1px] z-30 lg:hidden"
+            aria-hidden="true"
+          />
+        )}
+
+        {/* Collapsible Left Sidebar Navigation */}
+        {isSidebarOpen && (
+          <aside className="fixed inset-y-0 left-0 top-14 z-40 lg:static lg:top-auto lg:z-auto w-[220px] shrink-0 bg-[#0B0C0E] border-r border-[#272A30] flex flex-col justify-between p-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between px-2 pb-1">
+                <span className="text-[10px] font-mono uppercase tracking-wider text-[#686B73]">
+                  {isId ? 'Navigasi Studio' : 'Navigation'}
+                </span>
                 <button
-                  key={item.id}
                   type="button"
-                  onClick={() => {
-                    setActiveTab(item.id);
-                    setIsMobileNavOpen(false);
-                  }}
-                  className={`relative w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors duration-150 text-left whitespace-nowrap ${
-                    active
-                      ? 'text-[#F4F3EF]'
-                      : 'text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#17191C]/60'
-                  }`}
+                  onClick={() => setIsSidebarOpen(false)}
+                  title={
+                    isId
+                      ? 'Tutup sidebar agar fokus ke tengah'
+                      : 'Close sidebar to focus on center'
+                  }
+                  aria-label={isId ? 'Tutup sidebar' : 'Close sidebar'}
+                  className="p-1 rounded-md text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#17191C] transition-colors"
                 >
-                  {active && (
-                    <motion.div
-                      layoutId="sidebarActiveBg"
-                      transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-                      className="absolute inset-0 rounded-lg bg-[#17191C] border border-[#343840] -z-0"
-                    />
-                  )}
-                  <span className={`relative z-10 ${active ? 'text-[#E8A838]' : 'text-[#94969C]'}`}>
-                    {item.icon}
-                  </span>
-                  <span className="relative z-10 flex-1">{item.label}</span>
-                  {typeof item.badge === 'number' && item.badge > 0 && (
-                    <span className="relative z-10 text-[11px] font-mono font-semibold tabular-nums text-[#FBBF24]">
-                      {item.badge}
-                    </span>
-                  )}
+                  <X className="w-3.5 h-3.5" />
                 </button>
-              );
-            })}
-          </div>
+              </div>
+
+              <div className="space-y-1">
+                {navItems.map((item) => {
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(item.id);
+                        if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+                          setIsSidebarOpen(false);
+                        }
+                      }}
+                      className={`relative w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors duration-150 text-left whitespace-nowrap ${
+                        active
+                          ? 'text-[#F4F3EF]'
+                          : 'text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#17191C]/60'
+                      }`}
+                    >
+                      {active && (
+                        <motion.div
+                          layoutId="sidebarActiveBg"
+                          transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                          className="absolute inset-0 rounded-lg bg-[#17191C] border border-[#343840] -z-0"
+                        />
+                      )}
+                      <span className={`relative z-10 ${active ? 'text-[#E8A838]' : 'text-[#94969C]'}`}>
+                        {item.icon}
+                      </span>
+                      <span className="relative z-10 flex-1">{item.label}</span>
+                      {typeof item.badge === 'number' && item.badge > 0 && (
+                        <span className="relative z-10 text-[11px] font-mono font-semibold tabular-nums text-[#FBBF24]">
+                          {item.badge}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
           {/* Bottom Sidebar Controls */}
           <div className="space-y-3 pt-4 border-t border-[#272A30]">
@@ -1641,6 +1840,7 @@ export default function App() {
                 onChange={(e) => {
                   setActiveSetId(e.target.value);
                   setStarCelebration(null);
+                  setGroundingRequest(null);
                 }}
                 className="w-full rounded-lg bg-[#17191C] border border-[#272A30] px-2.5 py-1.5 text-xs text-[#F4F3EF] focus:outline-none focus:border-[#E8A838] truncate"
               >
@@ -1675,11 +1875,13 @@ export default function App() {
                 </button>
               </div>
             </div>
-          </div>
-        </aside>
+            </div>
+          </aside>
+        )}
 
-        {/* Main Content Workspace */}
-        <main className="flex-1 overflow-y-auto bg-[#111214] relative">
+        {/* Main Content Workspace + Bi-directional Source Grounding Split Pane */}
+        <div className="flex-1 flex flex-col lg:flex-row min-w-0 min-h-0">
+          <main className="flex-1 overflow-y-auto bg-[#111214] relative min-w-0">
           <AnimatePresence mode="wait">
             <motion.div
               key={`${activeTab}-${activeSet?.id ?? 'none'}`}
@@ -1698,6 +1900,7 @@ export default function App() {
                   onSelectSet={(id, nav) => {
                     setActiveSetId(id);
                     setStarCelebration(null);
+                    setGroundingRequest(null);
                     if (nav) setActiveTab(nav);
                   }}
                   onCreateNewSet={handleCreateNewSet}
@@ -1713,6 +1916,15 @@ export default function App() {
                     );
                   }}
                   onDeleteSet={(id) => {
+                    const targetSet = studySets.find((s) => s.id === id);
+                    if (targetSet) {
+                      void deleteMaterialBinariesBulk(
+                        targetSet.materials.map((m) => m.id)
+                      );
+                    }
+                    if (activeSetId === id) {
+                      setGroundingRequest(null);
+                    }
                     setStudySets((prev) => {
                       const next = prev.filter((s) => s.id !== id);
                       if (activeSetId === id && next[0]) {
@@ -1720,6 +1932,13 @@ export default function App() {
                       }
                       return next;
                     });
+                  }}
+                  onUpdateSetSubject={(id: string, subjectFocus: SubjectFocus) => {
+                    updateSetById(id, (prev) => ({
+                      ...prev,
+                      subjectFocus,
+                      updatedAt: Date.now(),
+                    }));
                   }}
                   onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
                 />
@@ -1736,6 +1955,7 @@ export default function App() {
                   onGenerateQuestions={() => handleGenerateQuestions(4)}
                   onGenerateStudyGuide={handleGenerateStudyGuide}
                   onGenerateFlashcards={handleGenerateFlashcards}
+                  onOpenGrounding={handleOpenGrounding}
                 />
               )}
 
@@ -1765,9 +1985,13 @@ export default function App() {
                   onDrillChecklistItem={handleDrillChecklistItem}
                   onShuffleQuestions={handleShuffleQuestions}
                   onRestartSmartStudy={handleRestartSmartStudy}
+                  onClearAllQuestions={handleClearAllQuestions}
+                  onClearAndRegenerateQuestions={handleClearAndRegenerateQuestions}
                   onOpenDifficultySettings={() => setIsDifficultyModalOpen(true)}
                   onFeedbackTutorReply={handleFeedbackTutorReply}
                   onDismissCelebration={() => setStarCelebration(null)}
+                  onOpenGrounding={handleOpenGrounding}
+                  onSaveFeynmanSession={handleSaveFeynmanSession}
                 />
               )}
 
@@ -1787,6 +2011,8 @@ export default function App() {
                   onGenerateStudyGuide={handleGenerateStudyGuide}
                   onGenerateMindMap={handleGenerateMindMap}
                   onDrillMindMapNode={handleDrillMindMapNode}
+                  onSaveFeynmanSession={handleSaveFeynmanSession}
+                  onOpenGrounding={handleOpenGrounding}
                 />
               )}
 
@@ -1832,6 +2058,7 @@ export default function App() {
                   onLaunchWeakSpotDrill={handleLaunchWeakSpotDrill}
                   onToggleResolved={handleToggleMistakeResolved}
                   onRemoveMistake={handleRemoveMistake}
+                  onOpenGrounding={handleOpenGrounding}
                 />
               )}
 
@@ -1888,13 +2115,53 @@ export default function App() {
             liveThinkingText={liveThinkingText}
             traceEvents={generationTrace}
             slots={slots}
+            activeSlotIndex={activeSlotIndex}
+            selectedModel={selectedModel}
+            slotModelOverrides={slotModelOverrides}
             onClearTrace={() => {
               setGenerationTrace([]);
               setLiveThinkingText('');
             }}
           />
         </main>
+
+        <AnimatePresence>
+          {groundingRequest && activeSet && (
+            <SourceGroundingSplitDrawer
+              studySet={activeSet}
+              request={groundingRequest}
+              uiLang={uiLang}
+              onClose={() => setGroundingRequest(null)}
+            />
+          )}
+        </AnimatePresence>
+        </div>
       </div>
+
+      {/* Interactive Physics Mascot: Mochi si Slime Lab */}
+      <MochiMascot
+        studySet={activeSet}
+        activeTab={activeTab}
+        activeQuestion={
+          activeSet && activeSet.questions.length > 0
+            ? activeSet.questions[
+                Math.min(
+                  questionIndexBySet[activeSet.id] ?? 0,
+                  activeSet.questions.length - 1
+                )
+              ]
+            : undefined
+        }
+        uiLang={uiLang}
+        slots={slots}
+        activeSlotIndex={activeSlotIndex}
+        selectedModel={selectedModel}
+        slotModelOverrides={slotModelOverrides}
+        onSlotsChange={syncSlots}
+        onActiveSlotChange={syncActiveSlot}
+        onRotationNotice={(msg) => showToast(msg, 'info')}
+        onSaveFeynmanSession={handleSaveFeynmanSession}
+      />
 
       {/* Modals */}
       {activeSet && (
@@ -1930,6 +2197,7 @@ export default function App() {
         modelsError={modelsError}
         uiLang={uiLang}
         onUpdateSlot={handleUpdateSlot}
+        onUpdateAllSlots={syncSlots}
         onSetActiveSlot={handleSetActiveSlot}
         onResetAllExhausted={handleResetAllExhausted}
         onSelectModel={setSelectedModel}
@@ -1943,6 +2211,8 @@ export default function App() {
           onClose={() => setIsDifficultyModalOpen(false)}
           likertLevel={activeSet.likertLevel}
           enabledIndicators={activeSet.enabledIndicators}
+          optionCount={activeSet.optionCount || 4}
+          explanationLanguage={activeSet.explanationLanguage || 'auto'}
           uiLang={uiLang}
           onChangeLikert={(level: LikertLevel, syncRecommended: boolean) =>
             updateActiveSet({
@@ -1961,6 +2231,10 @@ export default function App() {
               enabledIndicators: next.length > 0 ? next : [id],
             });
           }}
+          onChangeOptionCount={(cnt: 4 | 5) => updateActiveSet({ optionCount: cnt })}
+          onChangeExplanationLanguage={(lang: StudyLanguage) =>
+            updateActiveSet({ explanationLanguage: lang })
+          }
         />
       )}
 

@@ -1,11 +1,25 @@
 import React, { useState } from 'react';
-import { MistakeRecord, StudySet, UiLanguage } from '../types';
+import { GroundingRequest, MistakeRecord, StudySet, UiLanguage } from '../types';
+import {
+  formatCorrectAnswerSummary,
+  formatUserAnswerSummary,
+  getQuestionTypeLabel,
+} from '../utils/questionHelpers';
 import { RichStudyText } from './RichStudyText';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
+import { ChemistryVisualPanel } from './ChemistryVisualPanel';
+import { EnglishVisualPanel } from './EnglishVisualPanel';
+import {
+  getMisconceptionLabel,
+  inferMisconceptionTagsForMistake,
+  MISCONCEPTION_TAXONOMY,
+} from '../constants/misconceptions';
 import {
   AlertCircle,
   BrainCircuit,
   CheckCircle2,
+  FileSearch,
+  Lightbulb,
   Loader2,
   Target,
   Trash2,
@@ -20,6 +34,7 @@ interface MistakeNotebookViewProps {
   onLaunchWeakSpotDrill: () => Promise<void>;
   onToggleResolved: (mistakeId: string) => void;
   onRemoveMistake: (mistakeId: string) => void;
+  onOpenGrounding?: (req: GroundingRequest) => void;
 }
 
 export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
@@ -31,6 +46,7 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
   onLaunchWeakSpotDrill,
   onToggleResolved,
   onRemoveMistake,
+  onOpenGrounding,
 }) => {
   const [filter, setFilter] = useState<'all' | 'unresolved' | 'resolved' | 'smart_study' | 'test'>(
     'unresolved'
@@ -50,6 +66,33 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
   });
 
   const analysis = studySet.weakSpotAnalysis;
+
+  const taxonomySummary = (() => {
+    const counts = new Map<string, number>();
+    const sourceList = unresolvedCount > 0 ? mistakes.filter((m) => !m.resolved) : mistakes;
+    for (const m of sourceList) {
+      const tags =
+        m.misconceptionTags && m.misconceptionTags.length > 0
+          ? m.misconceptionTags
+          : inferMisconceptionTagsForMistake({
+              question: m.question,
+              chosenIndex: m.userSelectedIndex,
+              userAnswerSummary: m.userAnswerSummary,
+            });
+      for (const t of tags) {
+        counts.set(t, (counts.get(t) || 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([tagId, count]) => ({
+        tagId,
+        count,
+        label: getMisconceptionLabel(tagId, isId),
+        tip: MISCONCEPTION_TAXONOMY[tagId]?.remediationTipId,
+      }));
+  })();
 
   return (
     <div className="max-w-4xl mx-auto px-6 py-10 space-y-8">
@@ -96,6 +139,35 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Taxonomy Misconception Frequency Strip */}
+      {taxonomySummary.length > 0 && (
+        <div className="rounded-xl bg-[#17191C] border border-[#272A30] px-5 py-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-mono font-semibold text-[#E8A838]">
+              {isId ? 'Pola Miskonsepsi Terdeteksi (Taksonomi Bab)' : 'Detected Misconception Patterns'}
+            </span>
+            <span className="text-[11px] font-mono text-[#94969C]">
+              {isId ? 'Otomatis dari riwayat salah' : 'Auto-tagged'}
+            </span>
+          </div>
+          <div className="divide-y divide-[#22252A]">
+            {taxonomySummary.map((row) => (
+              <div key={row.tagId} className="py-2 first:pt-0 last:pb-0 flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                <div className="space-y-0.5">
+                  <span className="font-semibold text-[#F4F3EF]">{row.label}</span>
+                  {row.tip && (
+                    <p className="text-[11px] text-[#94969C]">{row.tip}</p>
+                  )}
+                </div>
+                <span className="font-mono tabular-nums text-[#FBBF24] shrink-0">
+                  {row.count}x
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* AI Misconception Pattern Analysis (flat hairline-divided panel) */}
       {analysis && (
@@ -180,106 +252,192 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
         </div>
       ) : (
         <div className="space-y-4">
-          {filtered.map((item) => (
-            <div
-              key={item.id}
-              className={`rounded-xl border p-5 space-y-3 transition-colors ${
-                item.resolved
-                  ? 'bg-[#0F211B]/50 border-[#34D399]/35'
-                  : 'bg-[#17191C] border-[#272A30]'
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2 font-mono tabular-nums text-[#94969C]">
-                  <span className="text-[#E8A838]">
-                    {item.source === 'test' ? 'Test Mode' : 'Smart Study'}
-                  </span>
-                  <span>·</span>
-                  <span>Likert {item.question.difficultyLikert}/6</span>
-                  <span>·</span>
-                  <span
-                    className={`inline-flex items-center gap-1 font-sans font-semibold ${
-                      item.resolved ? 'text-[#34D399]' : 'text-[#FBBF24]'
-                    }`}
-                  >
-                    {item.resolved ? (
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                    ) : (
-                      <AlertCircle className="w-3.5 h-3.5" />
+          {filtered.map((item) => {
+            const typeLabel = getQuestionTypeLabel(item.question.questionType, uiLang);
+            const userSummary =
+              item.userAnswerSummary ||
+              formatUserAnswerSummary(item.question, uiLang, item.userSelectedIndex);
+            const correctSummary =
+              item.correctAnswerSummary ||
+              formatCorrectAnswerSummary(item.question, uiLang);
+
+            return (
+              <div
+                key={item.id}
+                className={`rounded-xl border p-5 space-y-3 transition-colors ${
+                  item.resolved
+                    ? 'bg-[#0F211B]/50 border-[#34D399]/35'
+                    : 'bg-[#17191C] border-[#272A30]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 font-mono tabular-nums text-[#94969C]">
+                    <span className="text-[#E8A838]">
+                      {item.source === 'test' ? 'Test Mode' : 'Smart Study'}
+                    </span>
+                    <span>·</span>
+                    <span className="text-[#D4D3CE]">{typeLabel}</span>
+                    <span>·</span>
+                    <span>Likert {item.question.difficultyLikert}/6</span>
+                    <span>·</span>
+                    <span
+                      className={`inline-flex items-center gap-1 font-sans font-semibold ${
+                        item.resolved ? 'text-[#34D399]' : 'text-[#FBBF24]'
+                      }`}
+                    >
+                      {item.resolved ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5" />
+                      )}
+                      {item.resolved
+                        ? isId
+                          ? 'Sudah Dikuasai'
+                          : 'Mastered'
+                        : isId
+                        ? 'Perlu Dilatih'
+                        : 'Needs Drill'}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {studySet.materials.length > 0 && onOpenGrounding && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenGrounding({
+                            title: item.question.question.slice(0, 80),
+                            queryText: item.question.question,
+                            sourceMaterialId: item.question.sourceMaterialId,
+                            sourcePageNumber: item.question.sourcePageNumber,
+                            sourceExcerpt: item.question.sourceExcerpt,
+                            keywords: [
+                              item.question.question,
+                              ...(item.question.coveredChecklistLabels || []),
+                            ],
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-xs font-medium text-[#E8A838] transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <FileSearch className="w-3.5 h-3.5" />
+                        {isId ? 'Cek di Halaman Materi' : 'Check Source Page'}
+                      </button>
                     )}
-                    {item.resolved
-                      ? isId
-                        ? 'Sudah Dikuasai'
-                        : 'Mastered'
-                      : isId
-                      ? 'Perlu Dilatih'
-                      : 'Needs Drill'}
-                  </span>
+                    <button
+                      type="button"
+                      onClick={() => onToggleResolved(item.id)}
+                      className="px-3 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {item.resolved
+                        ? isId
+                          ? 'Buka Lagi'
+                          : 'Reopen'
+                        : isId
+                        ? 'Tandai Paham'
+                        : 'Mark Mastered'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveMistake(item.id)}
+                      className="p-1.5 rounded-lg text-[#94969C] hover:text-[#F87171] hover:bg-[#261214] transition-colors"
+                      aria-label="Remove mistake"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onToggleResolved(item.id)}
-                    className="px-3 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
-                  >
-                    {item.resolved
-                      ? isId
-                        ? 'Buka Lagi'
-                        : 'Reopen'
-                      : isId
-                      ? 'Tandai Paham'
-                      : 'Mark Mastered'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onRemoveMistake(item.id)}
-                    className="p-1.5 rounded-lg text-[#94969C] hover:text-[#F87171] hover:bg-[#261214] transition-colors"
-                    aria-label="Remove mistake"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                <div className="text-base font-display font-semibold text-[#F4F3EF] prose-measure">
+                  <RichStudyText text={item.question.question} terms={item.question.glossaryTerms} />
                 </div>
+
+                {item.question.visualGraph && (
+                  <ScientificGraphRenderer spec={item.question.visualGraph} uiLang={uiLang} />
+                )}
+
+                {item.question.chemistryVisual && (
+                  <ChemistryVisualPanel spec={item.question.chemistryVisual} isAnswered={true} uiLang={uiLang} />
+                )}
+
+                {(item.question.readingPassage ||
+                  item.question.englishVisual ||
+                  item.question.errorCorrectionConfig) && (
+                  <EnglishVisualPanel
+                    question={item.question}
+                    isAnswered={true}
+                    uiLang={uiLang}
+                  />
+                )}
+
+                {(() => {
+                  const rowTags =
+                    item.misconceptionTags && item.misconceptionTags.length > 0
+                      ? item.misconceptionTags
+                      : inferMisconceptionTagsForMistake({
+                          question: item.question,
+                          chosenIndex: item.userSelectedIndex,
+                          userAnswerSummary: item.userAnswerSummary,
+                        });
+                  if (rowTags.length === 0) return null;
+                  return (
+                    <div className="text-[11px] font-mono text-[#FBBF24]">
+                      {isId ? 'Tag Kesalahan: ' : 'Misconception Tag: '}
+                      {rowTags.map((t) => getMisconceptionLabel(t, isId)).join(' · ')}
+                    </div>
+                  );
+                })()}
+
+                <div className="text-xs space-y-1.5 text-[#D4D3CE] prose-measure py-1">
+                  <div className="flex items-start gap-1.5">
+                    <strong className="text-[#F87171] shrink-0">
+                      {isId ? 'Jawaban Anda:' : 'Your Answer:'}
+                    </strong>{' '}
+                    <span className="text-[#FCA5A5]">{userSummary}</span>
+                  </div>
+                  <div className="flex items-start gap-1.5">
+                    <strong className="text-[#34D399] shrink-0">
+                      {isId ? 'Jawaban Benar:' : 'Correct Answer:'}
+                    </strong>{' '}
+                    <span className="text-[#34D399] font-medium">{correctSummary}</span>
+                  </div>
+                </div>
+
+                {/* Cara Penyelesaian (Structured Step-by-Step Solution) */}
+                {item.question.solutionSteps && item.question.solutionSteps.length > 0 && (
+                  <div className="pt-2 border-t border-[#272A30]/60 space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-xs font-mono font-semibold text-[#E8A838]">
+                      <Lightbulb className="w-3.5 h-3.5 shrink-0" />
+                      <span>{isId ? 'Cara Penyelesaian' : 'Step-by-Step Solution'}</span>
+                    </div>
+                    <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] px-3.5 py-2.5 space-y-1.5">
+                      {item.question.solutionSteps.map((step, sIdx) => (
+                        <div key={sIdx} className="text-xs text-[#D4D3CE] leading-relaxed flex items-start gap-2">
+                          <span className="font-mono text-[11px] text-[#E8A838] font-bold shrink-0 mt-0.5">
+                            {sIdx + 1}.
+                          </span>
+                          <span className="flex-1">
+                            <RichStudyText text={step} terms={item.question.glossaryTerms} inlineOnly />
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {item.question.explanationBullets.length > 0 && (
+                  <div className="pt-1 border-t border-[#272A30]/40">
+                    <ul className="list-disc pl-5 text-xs text-[#D4D3CE] space-y-1.5 prose-measure">
+                      {item.question.explanationBullets.map((b, i) => (
+                        <li key={i}>
+                          <RichStudyText text={b} terms={item.question.glossaryTerms} />
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </div>
-
-              <div className="text-base font-display font-semibold text-[#F4F3EF] prose-measure">
-                <RichStudyText text={item.question.question} terms={item.question.glossaryTerms} />
-              </div>
-
-              {item.question.visualGraph && (
-                <ScientificGraphRenderer spec={item.question.visualGraph} uiLang={uiLang} />
-              )}
-
-              <div className="text-xs space-y-1 text-[#D4D3CE] prose-measure">
-                <div>
-                  <strong className="text-[#F87171]">
-                    {isId ? 'Jawaban Anda:' : 'Your Answer:'}
-                  </strong>{' '}
-                  {item.question.options[item.userSelectedIndex] ? (
-                    <RichStudyText text={item.question.options[item.userSelectedIndex]} inlineOnly />
-                  ) : (
-                    '-'
-                  )}
-                </div>
-                <div>
-                  <strong className="text-[#34D399]">
-                    {isId ? 'Jawaban Benar:' : 'Correct Answer:'}
-                  </strong>{' '}
-                  <RichStudyText text={item.question.options[item.question.correctIndex]} inlineOnly />
-                </div>
-              </div>
-
-              {item.question.explanationBullets.length > 0 && (
-                <ul className="list-disc pl-5 text-xs text-[#D4D3CE] space-y-1.5 pt-1 prose-measure">
-                  {item.question.explanationBullets.map((b, i) => (
-                    <li key={i}>
-                      <RichStudyText text={b} terms={item.question.glossaryTerms} />
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

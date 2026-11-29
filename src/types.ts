@@ -11,6 +11,155 @@ export type NavTab =
 export type UiLanguage = 'id' | 'en';
 export type StudyLanguage = 'auto' | 'id' | 'en';
 export type LikertLevel = 1 | 2 | 3 | 4 | 5 | 6;
+export type SubjectFocus =
+  | 'general'
+  | 'chemistry'
+  | 'english'
+  | 'mathematics'
+  | 'physics'
+  | 'biology'
+  | 'indonesian'
+  | 'history'
+  | 'economics'
+  | 'upcoming';
+
+export type EnglishSkillKind =
+  | 'passive_voice'
+  | 'active_passive_rewrite'
+  | 'error_correction'
+  | 'reading_comprehension'
+  | 'discussion_structure'
+  | 'fact_vs_opinion'
+  | 'cloze_passage';
+
+export type ReadingSkillTag =
+  | 'main_idea'
+  | 'explicit'
+  | 'inference'
+  | 'vocabulary_in_context'
+  | 'reference'
+  | 'writers_purpose'
+  | 'argument_analysis'
+  | 'evidence_evaluation'
+  | 'perspective'
+  | 'conclusion'
+  | 'discussion_structure'
+  | 'fact_vs_opinion';
+
+export type ChemistryTopicKind =
+  | 'vsepr_imf'
+  | 'stoichiometry'
+  | 'thermo_diagram'
+  | 'hess'
+  | 'enthalpy_hf'
+  | 'bond_energy'
+  | 'calorimetry'
+  | 'kinetics_order'
+  | 'kinetics_graph'
+  | 'collision_mb'
+  | 'kinetics_lab';
+
+export interface ProceduralStepItem {
+  id: string;
+  stepKind?: 'choice' | 'short_answer' | 'passive_blocks';
+  prompt: string;
+  hint?: string;
+  options?: string[];
+  correctIndex?: number;
+  acceptedAnswers?: string[];
+  blockBank?: string[];
+  expectedBlocks?: string[];
+  unit?: string;
+  explanation: string;
+}
+
+export type ChemistryVisualSpec =
+  | {
+      kind: 'vsepr';
+      formula: string;
+      centralAtom: string;
+      outerAtom: string;
+      bondPairs: number;
+      lonePairs: number;
+      axeNotation: string;
+      geometryName: string;
+      hybridization: string;
+      bondAngle: string;
+      polarity: 'Polar' | 'Nonpolar';
+      imf: string;
+    }
+  | {
+      kind: 'mbs_table';
+      equation: string;
+      isBalanced: boolean;
+      balanceNote?: string;
+      species: string[];
+      coefficients: number[];
+      initialMoles: number[];
+      reactedMoles: number[];
+      remainingMoles: number[];
+      limitingSpecies: string;
+      unitLabel?: string;
+    }
+  | {
+      kind: 'thermo_diagram';
+      reactionLabel: string;
+      eReactant: number;
+      eProduct: number;
+      eaPeak: number;
+      deltaH: number;
+      isExothermic: boolean;
+    }
+  | {
+      kind: 'hess_steps';
+      targetEquation: string;
+      steps: Array<{
+        equation: string;
+        originalDeltaH: number;
+        operation: 'keep' | 'reverse' | 'multiply' | 'reverse_multiply';
+        factor: number;
+        adjustedDeltaH: number;
+      }>;
+      totalDeltaH: number;
+      showCycle?: boolean;
+    }
+  | {
+      kind: 'kinetics_table';
+      equation: string;
+      labelA: string;
+      labelB?: string;
+      experiments: Array<{
+        run: number;
+        concA: number;
+        concB?: number;
+        rate: number;
+      }>;
+      orderA: number;
+      orderB?: number;
+      kValue: number;
+      kUnit: string;
+    }
+  | {
+      kind: 'maxwell_boltzmann';
+      title: string;
+      temperatureK: number;
+      eaKj: number;
+      catalystEaKj?: number;
+    }
+  | {
+      kind: 'lab_beakers';
+      title: string;
+      trials: Array<{
+        label: string;
+        reactantFormula: string;
+        molarity: number;
+        particleForm: 'serbuk' | 'keping' | 'pita' | 'larutan';
+        temperatureC: number;
+        hasCatalyst?: boolean;
+        durationSec?: number;
+        highlightFactor?: string;
+      }>;
+    };
 
 export type VariabilityIndicatorId =
   | 'bloom_depth'
@@ -80,6 +229,10 @@ export interface MaterialItem {
   charCount: number;
   sourceUrl?: string;
   pageNotes?: ScannedPageNote[];
+  hasNativeBinary?: boolean;
+  nativeMimeType?: string;
+  nativeFileSize?: number;
+  nativePageCount?: number;
   createdAt: number;
 }
 
@@ -128,30 +281,226 @@ export interface ScientificGraphSpec {
   markers?: GraphMarker[];
 }
 
+export type QuestionType =
+  | 'single_choice'
+  | 'multiple_choice'
+  | 'matching'
+  | 'drag_drop'
+  | 'short_answer'
+  | 'categorical_matrix'
+  | 'active_passive_rewrite';
+
+export interface MatchingPair {
+  id: string;
+  left: string;
+  right: string;
+}
+
+export interface DragDropSlot {
+  id: string;
+  prompt: string;
+  correctTokenId: string;
+}
+
+export interface DragDropToken {
+  id: string;
+  text: string;
+}
+
+export interface DragDropConfig {
+  slots: DragDropSlot[];
+  tokens: DragDropToken[];
+}
+
+export interface ShortAnswerConfig {
+  acceptedAnswers: string[];
+  unit?: string;
+  placeholder?: string;
+  caseSensitive?: boolean;
+  numericTolerance?: number;
+  numericTolerancePercent?: number;
+  requireUnit?: boolean;
+}
+
+export interface CategoricalMatrixRow {
+  id: string;
+  statement: string;
+  correctColumnIndex: 0 | 1;
+  explanation?: string;
+}
+
+export interface CategoricalMatrixConfig {
+  columns: [string, string];
+  rows: CategoricalMatrixRow[];
+}
+
+export interface ActivePassiveRewriteConfig {
+  direction: 'active_to_passive' | 'passive_to_active';
+  sourceSentence: string;
+  targetTense: string;
+  expectedAnswer: string;
+  acceptedVariants: string[];
+  allowOptionalByAgent?: boolean;
+  rubricNotes?: string;
+}
+
+export interface RewriteEvaluationResult {
+  scorePercent: number;
+  isCorrect: boolean;
+  passedTense: boolean;
+  passedVoiceV3: boolean;
+  passedObjectSubjectSwap: boolean;
+  passedByAgent: boolean;
+  feedback: string;
+  errorTag?: string;
+  gradedBy?: 'deterministic' | 'ai_rubric';
+}
+
+export interface ReadingPassageParagraph {
+  id: string;
+  label?: string;
+  text: string;
+  structureRole?: 'issue' | 'arguments_for' | 'arguments_against' | 'conclusion';
+}
+
+export interface ReadingPassageData {
+  title?: string;
+  paragraphs: ReadingPassageParagraph[];
+  signalWords?: string[];
+}
+
+export interface ReadingEvidenceAnchor {
+  paragraphIndex: number;
+  quote: string;
+  explanation?: string;
+}
+
+export interface ErrorCorrectionSegment {
+  id: string;
+  text: string;
+  isError?: boolean;
+  correction?: string;
+}
+
+export interface ErrorCorrectionConfig {
+  sentenceSegments: ErrorCorrectionSegment[];
+  cueWords?: string[];
+}
+
+export type EnglishVisualSpec =
+  | {
+      kind: 'passive_formula_cue';
+      tenseId: string;
+      tenseLabel: string;
+      formula: string;
+      cueWord?: string;
+      explanationId?: string;
+      isTrapQuestion?: boolean;
+      baseVerbV1?: string;
+      v2?: string;
+      v3?: string;
+    }
+  | {
+      kind: 'irregular_verb_cards';
+      title: string;
+      cards: Array<{ v1: string; v2: string; v3: string; meaningId: string }>;
+    }
+  | {
+      kind: 'error_correction_card';
+      sentence: string;
+      segments: ErrorCorrectionSegment[];
+      explanation: string;
+    };
+
+export interface QuestionSubmissionPayload {
+  singleIndex?: number;
+  multipleIndices?: number[];
+  matchingAnswers?: Record<string, string>;
+  dragDropAnswers?: Record<string, string>;
+  shortAnswer?: string;
+  matrixAnswers?: Record<string, number>;
+  rewriteAnswer?: string;
+}
+
 export interface QuestionItem {
   id: string;
+  questionType?: QuestionType;
   question: string;
-  options: [string, string, string, string];
+  options: string[];
   correctIndex: number;
+  correctIndices?: number[];
+  expectedSelectCount?: number;
+  matchingPairs?: MatchingPair[];
+  matchingRightOptions?: string[];
+  dragDropConfig?: DragDropConfig;
+  shortAnswerConfig?: ShortAnswerConfig;
+  matrixConfig?: CategoricalMatrixConfig;
+  rewriteConfig?: ActivePassiveRewriteConfig;
+  solutionSteps?: string[];
   explanationBullets: string[];
   glossaryTerms: GlossaryTerm[];
   difficultyLikert: LikertLevel;
   activeIndicators: VariabilityIndicatorId[];
   visualGraph?: ScientificGraphSpec;
+  subjectFocus?: SubjectFocus;
+  chemistryTopic?: ChemistryTopicKind;
+  chemistryVisual?: ChemistryVisualSpec;
+  englishSkill?: EnglishSkillKind;
+  englishVisual?: EnglishVisualSpec;
+  cueWords?: string[];
+  isTrapQuestion?: boolean;
+  readingSkillTag?: ReadingSkillTag;
+  readingPassage?: ReadingPassageData;
+  readingEvidence?: ReadingEvidenceAnchor;
+  errorCorrectionConfig?: ErrorCorrectionConfig;
+  proceduralSteps?: ProceduralStepItem[];
+  misconceptionTags?: string[];
+  optionMisconceptions?: Record<number, string>;
   coarenaRequestId?: string;
   generatedBySlot?: number;
   modelId?: string;
   userAnswerIndex?: number | null;
+  userSelectedIndices?: number[] | null;
+  userMatchingAnswers?: Record<string, string> | null;
+  userDragDropAnswers?: Record<string, string> | null;
+  userShortAnswer?: string | null;
+  userMatrixAnswers?: Record<string, number> | null;
+  userRewriteAnswer?: string | null;
+  rewriteEvaluation?: RewriteEvaluationResult | null;
+  userIsCorrect?: boolean | null;
   userRating?: 'up' | 'down' | null;
   answeredAt?: number;
   isRemedial?: boolean;
   remedialOfId?: string;
   coveredChecklistIds?: string[];
   coveredChecklistLabels?: string[];
+  sourceMaterialId?: string;
+  sourcePageNumber?: number;
+  sourceExcerpt?: string;
   isLocalFallback?: boolean;
   reasoningScratchpad?: string;
   modelThinking?: string;
   verificationDerivation?: string;
+  auditSummary?: QuestionAuditSummary;
+}
+
+export interface QuestionAuditSummary {
+  architectTopic?: string;
+  builderSlot?: number;
+  builderModel?: string;
+  substanceSlot?: number;
+  substanceVerdict?: 'pass' | 'revise' | 'reject';
+  substanceNote?: string;
+  psychometricSlot?: number;
+  psychometricVerdict?: 'pass' | 'revise' | 'reject';
+  psychometricNote?: string;
+  editorialSlot?: number;
+  editorialVerdict?: 'pass' | 'revise' | 'reject';
+  editorialNote?: string;
+  arbitratorSlot?: number;
+  arbitratorDecision?: 'approved' | 'reconciled' | 'rebuilt';
+  arbitratorNote?: string;
+  layoutAutoFixes?: string[];
 }
 
 export interface FlashcardItem {
@@ -171,6 +520,9 @@ export interface StudyGuideSection {
   keyPoints: string[];
   glossary: GlossaryTerm[];
   visualGraph?: ScientificGraphSpec;
+  sourceMaterialId?: string;
+  sourcePageNumber?: number;
+  sourceExcerpt?: string;
 }
 
 export interface StudyGuideChecklistItem {
@@ -181,6 +533,8 @@ export interface StudyGuideChecklistItem {
   keyConcepts: string[];
   sourceKeywords: string[];
   sourceSnippet?: string;
+  sourceMaterialId?: string;
+  sourcePageNumber?: number;
 }
 
 export type ChecklistItemStatus = 'pending' | 'in_progress' | 'mastered' | 'needs_review';
@@ -232,9 +586,12 @@ export interface MistakeRecord {
   id: string;
   question: QuestionItem;
   userSelectedIndex: number;
+  userAnswerSummary?: string;
+  correctAnswerSummary?: string;
   source: 'smart_study' | 'test';
   recordedAt: number;
   resolved: boolean;
+  misconceptionTags?: string[];
 }
 
 export interface WeakSpotPattern {
@@ -262,7 +619,7 @@ export interface ExamSession {
   startedAt: number;
   completedAt?: number;
   questions: QuestionItem[];
-  answers: Record<string, number>;
+  answers: Record<string, number | QuestionSubmissionPayload>;
   flaggedIds: string[];
   status: 'config' | 'running' | 'completed';
 }
@@ -272,6 +629,10 @@ export interface StudySet {
   title: string;
   promptTopic: string;
   language: StudyLanguage;
+  explanationLanguage?: StudyLanguage;
+  optionCount?: 4 | 5;
+  subjectFocus?: SubjectFocus;
+  customSubjectLabel?: string;
   materials: MaterialItem[];
   questions: QuestionItem[];
   flashcards: FlashcardItem[];
@@ -289,6 +650,7 @@ export interface StudySet {
   enabledIndicators: VariabilityIndicatorId[];
   barChecklistStatuses?: Record<string, ChecklistItemStatus>;
   completedStarChecklists?: BarChecklistRecord[];
+  feynmanSessions?: Record<string, FeynmanSession>;
   updatedAt: number;
 }
 
@@ -452,7 +814,23 @@ export interface SlotModelHealthMetric {
   supportsJsonMode?: boolean;
 }
 
+export type AgentRoleId6 =
+  | 'architect'
+  | 'builder'
+  | 'substance_critic'
+  | 'psychometric_critic'
+  | 'editorial_critic'
+  | 'arbitrator'
+  | 'layout_linter';
+
 export type GenerationTracePhase =
+  | 'architect'
+  | 'builder'
+  | 'critic_substance'
+  | 'critic_psychometric'
+  | 'critic_editorial'
+  | 'layout_linter'
+  | 'arbitrator'
   | 'dispatch'
   | 'parallel'
   | 'stream_thinking'
@@ -468,11 +846,72 @@ export interface GenerationTraceEvent {
   id: string;
   timestamp: number;
   phase: GenerationTracePhase;
+  agentRole?: AgentRoleId6;
+  critiqueVerdict?: 'pass' | 'revise' | 'reject' | 'fixed';
   slotIndex?: number;
   modelId?: string;
   batchLabel?: string;
   title: string;
   detail?: string;
   latencyMs?: number;
+}
+
+export interface FeynmanTurn {
+  id: string;
+  role: 'ai' | 'user';
+  content: string;
+  createdAt: number;
+}
+
+export type FeynmanDiagnosisStatus =
+  | 'needs_depth'
+  | 'logic_leap'
+  | 'memorized_only'
+  | 'analogy_flaw'
+  | 'mastered';
+
+export interface FeynmanEvaluation {
+  scoreClarity: number; // 1..5
+  scoreLogic: number; // 1..5
+  scoreAnalogy: number; // 1..5
+  isMastered: boolean;
+  statusLabel: FeynmanDiagnosisStatus;
+  detectedIssues: string[];
+  praise: string;
+  analogyFeedback?: string;
+  nextProbeQuestion: string;
+}
+
+export interface FeynmanSession {
+  id: string;
+  topicTitle: string;
+  conceptContext?: string;
+  promptQuestion: string;
+  sourceMaterialId?: string;
+  sourcePageNumber?: number;
+  sourceExcerpt?: string;
+  turns: FeynmanTurn[];
+  latestEvaluation?: FeynmanEvaluation;
+  coarenaRequestId?: string;
+  updatedAt: number;
+}
+
+export interface MochiChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  mode: 'chat' | 'feynman';
+  evaluation?: FeynmanEvaluation;
+  coarenaRequestId?: string;
+  createdAt: number;
+}
+
+export interface GroundingRequest {
+  title: string;
+  queryText: string;
+  sourceMaterialId?: string;
+  sourcePageNumber?: number;
+  sourceExcerpt?: string;
+  keywords?: string[];
 }
 

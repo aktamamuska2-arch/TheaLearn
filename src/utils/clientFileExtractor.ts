@@ -1,4 +1,5 @@
 import { parseJsonResponseSafe } from './apiResponse';
+import { cleanAcademicImportText } from './importCleanup';
 
 export interface ExtractedDocumentResult {
   filename: string;
@@ -34,11 +35,7 @@ function getExtension(filename: string): string {
 }
 
 function normalizeExtractedText(raw: string): string {
-  return raw
-    .replace(/\u0000/g, '')
-    .replace(/\r\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return cleanAcademicImportText(raw);
 }
 
 async function extractPdfInBrowser(file: File): Promise<string> {

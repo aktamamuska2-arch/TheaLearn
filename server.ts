@@ -1,6 +1,7 @@
 import express from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
+import fs from 'fs';
 import { fileURLToPath } from 'url';
 import dns from 'dns/promises';
 import net from 'net';
@@ -10,6 +11,89 @@ import { PDFParse } from 'pdf-parse';
 import { YoutubeTranscript } from 'youtube-transcript';
 
 dotenv.config();
+
+const REPEATED_HEADER_LINE_RE =
+  /^(?:(?:halaman|hal\.?|page)\s+\d+(?:\s*(?:\/|of|dari)\s*\d+)?|[-–—]{1,4}\s*\d+(?:\s*(?:\/|of|dari)\s*\d+)?\s*[-–—]{1,4}|(?:sumber|kisi-kisi|dokumen)\s*:\s*(?:kisi-kisi|asesmen).*)$/i;
+
+function fixKnownAcademicTypos(text: string): string {
+  return text
+    .replace(/\bnomor\s+molekul\s+relatif\b/gi, 'massa molekul relatif (Mr)')
+    .replace(/\bmassa\s+atom\s+relatif\s*\(\s*Mr\s*\)/gi, 'massa molekul relatif (Mr)')
+    .replace(/\bkalor\s+jenis\s+larutan\s+air\b/gi, 'kalor jenis larutan')
+    .replace(/\u00a0/g, ' ');
+}
+
+function cleanAcademicImportText(rawText: string): string {
+  if (!rawText) return '';
+
+  let text = rawText
+    .replace(/\u0000/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+
+  text = fixKnownAcademicTypos(text);
+
+  text = text.replace(
+    /([^\n.!?:])\n+(?:={2,}\s*HALAMAN\s+\d+[^=\n]*={2,}|---\s*HALAMAN\s+\d+\s*---|\[\s*HALAMAN\s+\d+\s*\])\n+([a-z(])/gi,
+    '$1 $2'
+  );
+
+  const lines = text.split('\n');
+  const filteredLines: string[] = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (REPEATED_HEADER_LINE_RE.test(trimmed)) {
+      continue;
+    }
+    if (/^\d{1,3}$/.test(trimmed) && filteredLines.length > 0) {
+      continue;
+    }
+    filteredLines.push(rawLine.replace(/[ \t]+/g, ' ').trimEnd());
+  }
+
+  const merged: string[] = [];
+  for (const line of filteredLines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (merged.length > 0 && merged[merged.length - 1] !== '') {
+        merged.push('');
+      }
+      continue;
+    }
+
+    if (merged.length > 0) {
+      let targetIdx = merged.length - 1;
+      if (merged[targetIdx] === '' && merged.length >= 2) {
+        targetIdx = merged.length - 2;
+      }
+      const prev = merged[targetIdx].trim();
+      const prevEndsTerminal = /[.!?:;)]$/.test(prev);
+      const nextStartsLowerOrContinuation =
+        /^[a-z(,;%\d]/.test(trimmed) ||
+        /^(?:dan|atau|serta|yang|dengan|untuk|pada|dari|ke|dalam|jika|sehingga|terhadap|berdasarkan|menggunakan)\b/i.test(
+          trimmed
+        );
+
+      if (!prevEndsTerminal && nextStartsLowerOrContinuation) {
+        merged[targetIdx] = `${prev} ${trimmed}`;
+        continue;
+      }
+
+      if (/[a-zA-Z]-$/.test(prev) && /^[a-z]/.test(trimmed)) {
+        merged[targetIdx] = `${prev.slice(0, -1)}${trimmed}`;
+        continue;
+      }
+    }
+
+    merged.push(line);
+  }
+
+  return merged
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -761,15 +845,34 @@ function extractYouTubeVideoId(rawUrl: string): string | null {
   return null;
 }
 
+function resolveServerPort(): number {
+  const portFlagIdx = process.argv.indexOf('--port');
+  if (portFlagIdx !== -1 && process.argv[portFlagIdx + 1]) {
+    const cliPort = Number(process.argv[portFlagIdx + 1]);
+    if (Number.isFinite(cliPort) && cliPort > 0) return cliPort;
+  }
+  const envPort = Number(process.env.PORT || 0);
+  const nginxPort = Number(process.env.NGINX_PORT || 0);
+  if (envPort > 0 && envPort !== nginxPort) {
+    return envPort;
+  }
+  return Number(process.env.DEFAULT_APP_PORT || 3000);
+}
+
 async function startServer() {
   const app = express();
-  const PORT = Number(process.env.PORT || 3000);
+  const PORT = resolveServerPort();
 
   app.use(express.json({ limit: '20mb' }));
 
   // Health check
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  // Cloud Run and container probe endpoint
+  app.get('/healthz', (_req, res) => {
+    res.status(200).json({ ok: true, uptime: process.uptime() });
   });
 
   // Coarena live models list proxy
@@ -961,12 +1064,12 @@ async function startServer() {
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 95000);
-    const onReqClose = () => {
+    const onResClose = () => {
       if (!res.writableEnded) {
         controller.abort(new Error('client_closed'));
       }
     };
-    req.on('close', onReqClose);
+    res.on('close', onResClose);
 
     const openUpstreamStream = async (includeResponseFormat: boolean) => {
       const payload: Record<string, unknown> = {
@@ -1124,7 +1227,7 @@ async function startServer() {
       }
     } finally {
       clearTimeout(timeoutId);
-      req.off('close', onReqClose);
+      res.off('close', onResClose);
     }
   });
 
@@ -1224,7 +1327,7 @@ async function startServer() {
         return;
       }
 
-      const normalized = extractedText.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      const normalized = cleanAcademicImportText(extractedText);
       res.json({
         filename: originalName,
         mimeType: file.mimetype,
@@ -1557,7 +1660,14 @@ async function startServer() {
     res.status(status).json({ error: message, code: anyErr?.code });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const isExplicitDev = process.env.NODE_ENV === 'development';
+  const isCloudRun = Boolean(process.env.K_SERVICE || process.env.K_REVISION);
+  const isProduction = !isExplicitDev && (process.env.NODE_ENV === 'production' || isCloudRun);
+  const distPath = path.resolve(__dirname, 'dist');
+  const distIndex = path.join(distPath, 'index.html');
+  const hasDist = fs.existsSync(distIndex);
+
+  if (isExplicitDev || (!isProduction && !hasDist)) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1565,15 +1675,22 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (hasDist) {
+        res.sendFile(distIndex);
+      } else {
+        res.status(503).send('Application assets are initializing. Please refresh momentarily.');
+      }
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`TheaLearn server running on http://0.0.0.0:${PORT}`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`TheaLearn server successfully listening on 0.0.0.0:${PORT} (mode: ${isProduction ? 'production' : 'development'})`);
+  });
+
+  server.on('error', (err) => {
+    console.error(`FATAL: Server failed to bind on port ${PORT}:`, err);
   });
 }
 

@@ -2338,8 +2338,10 @@ Kembalikan JSON:
       const parsedQuiz = parseJsonResilient<{
         questions?: Array<{
           question: string;
-          options: [string, string, string, string];
+          options: string[];
           correctIndex: number;
+          solutionSteps?: string[];
+          stepByStepReasoning?: string;
           explanationBullets: string[];
           glossaryTerms?: Array<{ term: string; definition: string }>;
         }>;
@@ -2347,12 +2349,18 @@ Kembalikan JSON:
 
       if (Array.isArray(parsedQuiz.questions) && parsedQuiz.questions.length > 0) {
         starterQuizDraft = parsedQuiz.questions
-          .filter((q) => q.question && Array.isArray(q.options) && q.options.length === 4)
+          .filter((q) => q.question && Array.isArray(q.options) && q.options.length >= 2)
           .map((q, idx) => ({
             id: `rq-${Date.now()}-${idx}`,
+            questionType: 'single_choice' as const,
             question: q.question,
-            options: q.options,
-            correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex) || 0)),
+            options: q.options.slice(0, 4),
+            correctIndex: Math.max(0, Math.min(q.options.length - 1, Number(q.correctIndex) || 0)),
+            solutionSteps: Array.isArray(q.solutionSteps) && q.solutionSteps.length > 0
+              ? q.solutionSteps
+              : q.stepByStepReasoning
+              ? [q.stepByStepReasoning]
+              : undefined,
             explanationBullets: Array.isArray(q.explanationBullets) ? q.explanationBullets : [],
             glossaryTerms: Array.isArray(q.glossaryTerms) ? q.glossaryTerms : [],
             difficultyLikert: 4,

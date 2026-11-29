@@ -1,11 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ApiKeySlot,
   GenerationTraceEvent,
   QuestionItem,
   SlotModelHealthMetric,
+  SlotModelOverrides,
   UiLanguage,
 } from '../types';
+import { resolveSixRoleAssignments, SIX_AGENT_ROLES } from '../constants/agentRoles';
 import { getHealthMetricsList } from '../utils/modelHealth';
 import {
   Activity,
@@ -15,8 +17,10 @@ import {
   Cpu,
   GitBranch,
   Loader2,
+  Scale,
   ShieldCheck,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 
@@ -33,6 +37,9 @@ interface ReasoningTraceDrawerProps {
   liveThinkingText: string;
   traceEvents: GenerationTraceEvent[];
   slots: ApiKeySlot[];
+  activeSlotIndex?: number;
+  selectedModel?: string;
+  slotModelOverrides?: SlotModelOverrides;
   onClearTrace: () => void;
 }
 
@@ -51,6 +58,9 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
   liveThinkingText,
   traceEvents,
   slots,
+  activeSlotIndex = 1,
+  selectedModel = 'default',
+  slotModelOverrides,
   onClearTrace,
 }) => {
   const isId = uiLang === 'id';
@@ -63,13 +73,19 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
     }
   }, [isOpen, traceEvents.length, isGenerating]);
 
+  const roleAssignments = useMemo(
+    () => resolveSixRoleAssignments(slots, activeSlotIndex, selectedModel, slotModelOverrides),
+    [slots, activeSlotIndex, selectedModel, slotModelOverrides]
+  );
+
   const isStreamingActive = isGenerating || isBackgroundPrefetching;
 
   const hasQuestionReasoning = Boolean(
     activeQuestion &&
       (activeQuestion.reasoningScratchpad ||
         activeQuestion.modelThinking ||
-        activeQuestion.verificationDerivation)
+        activeQuestion.verificationDerivation ||
+        activeQuestion.auditSummary)
   );
 
   const formatClock = (ts: number) => {
@@ -84,8 +100,22 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
 
   const phaseLabel = (phase: GenerationTraceEvent['phase']) => {
     switch (phase) {
+      case 'architect':
+        return isId ? '1. Arsitek Silabus' : '1. Syllabus Architect';
+      case 'builder':
+        return isId ? '2. Builder Soal' : '2. Question Builder';
+      case 'layout_linter':
+        return isId ? 'Pembersih Tata Letak' : 'Layout Linter';
+      case 'critic_substance':
+        return isId ? '3. Kritikus Ilmu' : '3. Substance Critic';
+      case 'critic_psychometric':
+        return isId ? '4. Psikometrik Bloom' : '4. Psychometrician';
+      case 'critic_editorial':
+        return isId ? '5. Editor Visual' : '5. Editorial Critic';
+      case 'arbitrator':
+        return isId ? '6. Arbitrator' : '6. Arbitrator';
       case 'parallel':
-        return isId ? 'Paralel Multi-Key' : 'Parallel Multi-Key';
+        return isId ? 'Formasi Multi-Key' : 'Multi-Key Formation';
       case 'dispatch':
         return isId ? 'Kirim Batch' : 'Batch Dispatch';
       case 'stream_thinking':
@@ -109,12 +139,20 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
 
   const phaseTextTone = (phase: GenerationTraceEvent['phase']) => {
     switch (phase) {
+      case 'architect':
+        return 'text-[#93C5FD]';
+      case 'builder':
+      case 'arbitrator':
       case 'parallel':
       case 'stream_thinking':
         return 'text-[#E8A838]';
       case 'complete':
       case 'verify_hots':
+      case 'critic_substance':
+      case 'critic_psychometric':
+      case 'critic_editorial':
         return 'text-[#34D399]';
+      case 'layout_linter':
       case 'model_fallback':
       case 'parse_repair':
       case 'dedupe':
@@ -125,6 +163,47 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
       default:
         return 'text-[#D4D3CE]';
     }
+  };
+
+  const verdictBadge = (verdict?: GenerationTraceEvent['critiqueVerdict'] | 'approved' | 'reconciled' | 'rebuilt') => {
+    if (!verdict) return null;
+    const map: Record<string, { label: string; cls: string }> = {
+      pass: {
+        label: isId ? 'LULUS' : 'PASS',
+        cls: 'text-[#34D399] bg-[#0F211B] border-[#34D399]/40',
+      },
+      approved: {
+        label: isId ? 'DISETUJUI' : 'APPROVED',
+        cls: 'text-[#34D399] bg-[#0F211B] border-[#34D399]/40',
+      },
+      revise: {
+        label: isId ? 'REVISI' : 'REVISE',
+        cls: 'text-[#FBBF24] bg-[#241D0F] border-[#FBBF24]/40',
+      },
+      reconciled: {
+        label: isId ? 'DIREKONSILIASI' : 'RECONCILED',
+        cls: 'text-[#E8A838] bg-[#241D0F] border-[#E8A838]/40',
+      },
+      fixed: {
+        label: isId ? 'DIBERSIHKAN' : 'CLEANED',
+        cls: 'text-[#FBBF24] bg-[#241D0F] border-[#FBBF24]/40',
+      },
+      reject: {
+        label: isId ? 'TOLAK' : 'REJECT',
+        cls: 'text-[#F87171] bg-[#261214] border-[#F87171]/40',
+      },
+      rebuilt: {
+        label: isId ? 'DIBUAT ULANG' : 'REBUILT',
+        cls: 'text-[#F87171] bg-[#261214] border-[#F87171]/40',
+      },
+    };
+    const item = map[verdict];
+    if (!item) return null;
+    return (
+      <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold tracking-wide ${item.cls}`}>
+        {item.label}
+      </span>
+    );
   };
 
   const healthySlotCount = slots.filter(
@@ -299,6 +378,131 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
                       </div>
                     )}
 
+                    {activeQuestion.auditSummary && (
+                      <div className="pt-3 border-t border-[#272A30] space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-xs font-medium text-[#E8A838] flex items-center gap-1.5">
+                            <Scale className="w-3.5 h-3.5" />
+                            {isId
+                              ? 'Audit Dewan 6 Agen (Check & Balance)'
+                              : '6-Agent Check & Balance Audit'}
+                          </p>
+                          {verdictBadge(activeQuestion.auditSummary.arbitratorDecision)}
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                          {(activeQuestion.auditSummary.architectTopic || activeQuestion.auditSummary.builderSlot) && (
+                            <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3 space-y-1">
+                              <span className="font-mono text-[11px] text-[#94969C]">
+                                {isId ? '1–2. Arsitek & Builder' : '1–2. Architect & Builder'}
+                              </span>
+                              {activeQuestion.auditSummary.architectTopic && (
+                                <p className="text-[#D4D3CE]">
+                                  {isId ? 'Acuan: ' : 'Anchor: '}
+                                  <span className="text-[#F4F3EF]">{activeQuestion.auditSummary.architectTopic}</span>
+                                </p>
+                              )}
+                              {activeQuestion.auditSummary.builderSlot && (
+                                <p className="font-mono text-[11px] text-[#E8A838]">
+                                  Slot {activeQuestion.auditSummary.builderSlot}
+                                  {activeQuestion.auditSummary.builderModel
+                                    ? ` · ${activeQuestion.auditSummary.builderModel}`
+                                    : ''}
+                                </p>
+                              )}
+                            </div>
+                          )}
+
+                          {activeQuestion.auditSummary.substanceVerdict && (
+                            <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3 space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono text-[11px] text-[#94969C]">
+                                  3. {isId ? 'Kritikus Ilmu' : 'Substance Critic'}
+                                  {activeQuestion.auditSummary.substanceSlot
+                                    ? ` (Slot ${activeQuestion.auditSummary.substanceSlot})`
+                                    : ''}
+                                </span>
+                                {verdictBadge(activeQuestion.auditSummary.substanceVerdict)}
+                              </div>
+                              {activeQuestion.auditSummary.substanceNote && (
+                                <p className="text-[#D4D3CE] leading-relaxed">
+                                  {activeQuestion.auditSummary.substanceNote}
+                                </p>
+                              )}
+                            </div>
+                          )}
+
+                          {activeQuestion.auditSummary.psychometricVerdict && (
+                            <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3 space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono text-[11px] text-[#94969C]">
+                                  4. {isId ? 'Psikometrik Bloom' : 'Psychometrician'}
+                                  {activeQuestion.auditSummary.psychometricSlot
+                                    ? ` (Slot ${activeQuestion.auditSummary.psychometricSlot})`
+                                    : ''}
+                                </span>
+                                {verdictBadge(activeQuestion.auditSummary.psychometricVerdict)}
+                              </div>
+                              {activeQuestion.auditSummary.psychometricNote && (
+                                <p className="text-[#D4D3CE] leading-relaxed">
+                                  {activeQuestion.auditSummary.psychometricNote}
+                                </p>
+                              )}
+                            </div>
+                          )}
+
+                          {activeQuestion.auditSummary.editorialVerdict && (
+                            <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3 space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono text-[11px] text-[#94969C]">
+                                  5. {isId ? 'Editor Mata Manusia' : 'Editorial Critic'}
+                                  {activeQuestion.auditSummary.editorialSlot
+                                    ? ` (Slot ${activeQuestion.auditSummary.editorialSlot})`
+                                    : ''}
+                                </span>
+                                {verdictBadge(activeQuestion.auditSummary.editorialVerdict)}
+                              </div>
+                              {activeQuestion.auditSummary.editorialNote && (
+                                <p className="text-[#D4D3CE] leading-relaxed">
+                                  {activeQuestion.auditSummary.editorialNote}
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {activeQuestion.auditSummary.layoutAutoFixes &&
+                          activeQuestion.auditSummary.layoutAutoFixes.length > 0 && (
+                            <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3 space-y-1 text-xs">
+                              <span className="font-mono text-[11px] text-[#FBBF24]">
+                                {isId
+                                  ? 'Pembersihan Tata Letak Otomatis (Pra-Layar):'
+                                  : 'Automatic Layout Fixes:'}
+                              </span>
+                              <ul className="list-disc list-inside text-[#D4D3CE] space-y-0.5">
+                                {activeQuestion.auditSummary.layoutAutoFixes.map((fix, idx) => (
+                                  <li key={idx}>{fix}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                        {activeQuestion.auditSummary.arbitratorNote && (
+                          <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3 text-xs space-y-1">
+                            <span className="font-mono text-[11px] text-[#E8A838]">
+                              6. {isId ? 'Putusan Arbitrator' : 'Arbitrator Decision'}
+                              {activeQuestion.auditSummary.arbitratorSlot
+                                ? ` (Slot ${activeQuestion.auditSummary.arbitratorSlot})`
+                                : ''}
+                            </span>
+                            <p className="text-[#D4D3CE] leading-relaxed">
+                              {activeQuestion.auditSummary.arbitratorNote}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {activeQuestion.modelThinking && (
                       <div className="pt-3 border-t border-[#272A30] space-y-1.5">
                         <p className="text-xs font-medium text-[#D4D3CE]">
@@ -316,9 +520,64 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
               </div>
             )}
 
-            {/* 2. Live Thinking Stream + Pipeline Execution Steps */}
+            {/* 2. Live 6-Agent Roster + Live Thinking Stream + Pipeline Execution Steps */}
             {(filter === 'all' || filter === 'pipeline') && (
               <div className="space-y-4">
+                {/* 6-Agent Heterogeneous Roster Grid */}
+                <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-display font-semibold text-[#F4F3EF] flex items-center gap-2">
+                      <Users className="w-4 h-4 text-[#E8A838]" />
+                      {isId
+                        ? 'Formasi 6 Agen Heterogen (Check & Balance)'
+                        : '6-Agent Heterogeneous Roster (Check & Balance)'}
+                    </h3>
+                    <span className="text-xs font-mono tabular-nums text-[#94969C]">
+                      {healthySlotCount >= 6
+                        ? isId
+                          ? '6/6 Slot Terpisah Penuh'
+                          : '6/6 Isolated Slots'
+                        : isId
+                        ? `${healthySlotCount}/6 Slot Aktif (Distribusi Cerdas)`
+                        : `${healthySlotCount}/6 Active (Smart Distribution)`}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {SIX_AGENT_ROLES.map((role) => {
+                      const assigned = roleAssignments[role.roleId];
+                      return (
+                        <div
+                          key={role.roleId}
+                          className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-[#F4F3EF] truncate">
+                              {role.preferredSlot}. {isId ? role.shortNameId : role.shortNameEn}
+                            </span>
+                            <span
+                              className={`font-mono text-[11px] shrink-0 ${
+                                assigned.isDedicatedSlot ? 'text-[#34D399]' : 'text-[#E8A838]'
+                              }`}
+                            >
+                              Slot {assigned.assignedSlotIndex}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#94969C] leading-snug">
+                            {isId ? role.dimensionId : role.dimensionEn}
+                          </p>
+                          <p
+                            className="font-mono text-[10px] text-[#D4D3CE] truncate"
+                            title={assigned.modelId}
+                          >
+                            {assigned.modelId}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {(liveThinkingText || isStreamingActive) && (
                   <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-5 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
@@ -349,8 +608,8 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
                     <h3 className="text-sm font-display font-semibold text-[#F4F3EF] flex items-center gap-2">
                       <GitBranch className="w-4 h-4 text-[#E8A838]" />
                       {isId
-                        ? 'Alur Eksekusi Multi-Key & Pembuatan Soal'
-                        : 'Multi-Key Pipeline Execution Trace'}
+                        ? 'Alur Eksekusi Multi-Key & Pengawasan 6 Agen'
+                        : 'Multi-Key Pipeline & 6-Agent Audit Trace'}
                     </h3>
                     <span className="text-xs font-mono tabular-nums text-[#94969C]">
                       {traceEvents.length} {isId ? 'event' : 'events'}
@@ -372,6 +631,7 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
                               <span className={`font-medium ${phaseTextTone(evt.phase)}`}>
                                 {phaseLabel(evt.phase)}
                               </span>
+                              {verdictBadge(evt.critiqueVerdict)}
                               {evt.batchLabel && (
                                 <>
                                   <span aria-hidden="true" className="text-[#686B73]">·</span>

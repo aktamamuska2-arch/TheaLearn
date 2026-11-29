@@ -183,36 +183,17 @@ export function getModelFallbackChain(params: {
   const candidates: string[] = [params.primaryModel];
   const seen = new Set<string>([params.primaryModel]);
 
-  const pushIfNew = (id?: string) => {
-    const clean = (id || '').trim();
-    if (clean && !seen.has(clean)) {
-      seen.add(clean);
-      candidates.push(clean);
-    }
-  };
-
+  // Only include models if explicitly assigned by the user in slotModelOverrides
   if (params.slotModelOverrides) {
-    Object.values(params.slotModelOverrides).forEach(pushIfNew);
-  }
-
-  // Proven healthy models from telemetry
-  const healthyMetrics = getHealthMetricsList()
-    .filter((m) => m.successCount > 0 && computeHealthScore(m) > 0.35)
-    .map((m) => m.modelId);
-  healthyMetrics.forEach(pushIfNew);
-
-  if (params.availableModels && params.availableModels.length > 0) {
-    const lightPattern = /(mini|flash|3b|4b|7b|8b|9b|lite|haiku|nano|fast)/i;
-    const sorted = [...params.availableModels].sort((a, b) => {
-      const aLight = lightPattern.test(a.id) ? 1 : 0;
-      const bLight = lightPattern.test(b.id) ? 1 : 0;
-      if (params.preferLightweight && aLight !== bLight) {
-        return bLight - aLight;
+    Object.values(params.slotModelOverrides).forEach((id) => {
+      const clean = (id || '').trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        candidates.push(clean);
       }
-      return a.id.localeCompare(b.id);
     });
-    sorted.slice(0, 6).forEach((m) => pushIfNew(m.id));
   }
 
-  return candidates.slice(0, 4);
+  // Never force-switch to unrequested models (e.g. deepseek/gemini) when the user specified a model
+  return candidates;
 }
