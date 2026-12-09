@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { ApiKeySlot, CoarenaModel, SlotModelOverrides, UiLanguage } from '../types';
-import { SIX_AGENT_ROLES } from '../constants/agentRoles';
+import { SIX_AGENT_ROLES, DEFAULT_SLOT_MODEL_OVERRIDES } from '../constants/agentRoles';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 import {
   applyExtractedKeysToSlots,
@@ -45,6 +45,7 @@ interface ApiKeyManagerModalProps {
   onResetAllExhausted: () => void;
   onSelectModel: (modelId: string) => void;
   onUpdateSlotModelOverride?: (slotIndex: number, modelId: string) => void;
+  onApplyOptimalPreset?: () => void;
   onRefreshModels: () => void;
 }
 
@@ -65,6 +66,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   onResetAllExhausted,
   onSelectModel,
   onUpdateSlotModelOverride,
+  onApplyOptimalPreset,
   onRefreshModels,
 }) => {
   const [visibleKeys, setVisibleKeys] = useState<Record<number, boolean>>({});
@@ -704,10 +706,35 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           )}
 
           {/* Section title for 6 Slots */}
-          <div className="flex items-center justify-between pt-1">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#94969C]">
-              {isId ? 'Daftar Slot Key Individu (1–6)' : 'Individual Key Slots (1–6)'}
-            </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex items-center gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#94969C]">
+                {isId ? 'Daftar Slot Key Individu (1–6)' : 'Individual Key Slots (1–6)'}
+              </h3>
+              {onUpdateSlotModelOverride && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onApplyOptimalPreset) {
+                      onApplyOptimalPreset();
+                    } else {
+                      for (let i = 1; i <= 6; i++) {
+                        onUpdateSlotModelOverride(i, DEFAULT_SLOT_MODEL_OVERRIDES[i] || '');
+                      }
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/50 text-[11px] font-mono text-[#E8A838] transition-colors"
+                  title={
+                    isId
+                      ? 'Terapkan formasi 3 model rekomendasi: Slot 1 & 4 Gemini, Slot 2 & 6 Luna, Slot 3 & 5 DeepSeek'
+                      : 'Apply recommended 3-model formation: Slots 1 & 4 Gemini, Slots 2 & 6 Luna, Slots 3 & 5 DeepSeek'
+                  }
+                >
+                  <Sparkles className="w-3 h-3 text-[#E8A838]" />
+                  {isId ? 'Formasi 3-Model Ideal' : 'Apply 3-Model Combo'}
+                </button>
+              )}
+            </div>
             {configuredCount > 0 && (
               <button
                 type="button"
@@ -826,13 +853,19 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       </span>
                       {availableModels.length > 0 ? (
                         <select
-                          value={slotModelOverrides[slot.slotIndex] || ''}
+                          value={
+                            slotModelOverrides[slot.slotIndex] ??
+                            DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ??
+                            ''
+                          }
                           onChange={(e) =>
                             onUpdateSlotModelOverride(slot.slotIndex, e.target.value)
                           }
                           className="flex-1 min-w-0 rounded-md bg-[#17191C] border border-[#272A30] px-2 py-1 text-[11px] font-mono text-[#E8A838] focus:outline-none focus:border-[#E8A838] truncate"
                         >
-                          <option value="">Default ({selectedModel})</option>
+                          <option value="">
+                            Default ({DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] || selectedModel})
+                          </option>
                           {availableModels.map((m) => (
                             <option key={m.id} value={m.id}>
                               {m.id}
@@ -842,11 +875,15 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       ) : (
                         <input
                           type="text"
-                          value={slotModelOverrides[slot.slotIndex] || ''}
+                          value={
+                            slotModelOverrides[slot.slotIndex] ??
+                            DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ??
+                            ''
+                          }
                           onChange={(e) =>
                             onUpdateSlotModelOverride(slot.slotIndex, e.target.value)
                           }
-                          placeholder={`Default: ${selectedModel}`}
+                          placeholder={`Default: ${DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] || selectedModel}`}
                           className="flex-1 min-w-0 rounded-md bg-[#17191C] border border-[#272A30] px-2 py-1 text-[11px] font-mono text-[#E8A838] placeholder:text-[#686B73] focus:outline-none focus:border-[#E8A838]"
                         />
                       )}

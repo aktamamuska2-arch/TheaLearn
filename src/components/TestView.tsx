@@ -3,6 +3,7 @@ import {
   ApiKeySlot,
   CoarenaModel,
   ExamSession,
+  FeedbackLogEntry,
   GenerationTraceEvent,
   LikertLevel,
   MistakeRecord,
@@ -34,6 +35,7 @@ import { InteractiveQuestionBody } from './InteractiveQuestionBody';
 import { RichStudyText } from './RichStudyText';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
 import { ChemistryVisualPanel } from './ChemistryVisualPanel';
+import { MatrixVisualPanel } from './MatrixVisualPanel';
 import { EnglishVisualPanel } from './EnglishVisualPanel';
 import {
   BarChart3,
@@ -57,6 +59,8 @@ interface TestViewProps {
   slotModelOverrides?: SlotModelOverrides;
   availableModels?: CoarenaModel[];
   examHistory: ExamSession[];
+  feedbackLogs?: FeedbackLogEntry[];
+  onEnsureArchitect?: () => void;
   onSlotsChange: (slots: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice: (msg: string) => void;
@@ -75,6 +79,8 @@ export const TestView: React.FC<TestViewProps> = ({
   slotModelOverrides,
   availableModels,
   examHistory,
+  feedbackLogs,
+  onEnsureArchitect,
   onSlotsChange,
   onActiveSlotChange,
   onRotationNotice,
@@ -98,6 +104,7 @@ export const TestView: React.FC<TestViewProps> = ({
   const [session, setSession] = useState<ExamSession | null>(null);
   const [activeIdx, setActiveIdx] = useState(0);
   const [isStarting, setIsStarting] = useState(false);
+  const [expectedTotalCount, setExpectedTotalCount] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const finalizedSessionsRef = useRef<Set<string>>(new Set());
 
@@ -182,14 +189,18 @@ export const TestView: React.FC<TestViewProps> = ({
     setIsStarting(true);
 
     try {
-      let examQuestions: QuestionItem[] = [];
-
       if (sourceMode === 'ai') {
+        onEnsureArchitect?.();
+        setExpectedTotalCount(questionCount);
+        const sessionId = `exam-${Date.now()}`;
+        let sessionStarted = false;
+
         const res = await generateAdaptiveQuestions({
           studySet,
           count: questionCount,
           likertLevel: examLikert,
           activeIndicators: examIndicators,
+          feedbackLogs,
           slots,
           activeSlotIndex,
           model: selectedModel,
@@ -200,8 +211,61 @@ export const TestView: React.FC<TestViewProps> = ({
           onRotationNotice,
           onTraceEvent,
           onLiveThinking,
+          onBatchReady: (batchQuestions) => {
+            if (batchQuestions.length === 0) return;
+            if (!sessionStarted) {
+              sessionStarted = true;
+              const newSession: ExamSession = {
+                id: sessionId,
+                studySetId: studySet.id,
+                title: `${studySet.title} · Exam`,
+                likertLevel: examLikert,
+                activeIndicators: examIndicators,
+                durationSeconds: durationMinutes * 60,
+                remainingSeconds: durationMinutes * 60,
+                startedAt: Date.now(),
+                questions: batchQuestions,
+                answers: {},
+                flaggedIds: [],
+                status: 'running',
+              };
+              setSession(newSession);
+              setActiveIdx(0);
+              setIsStarting(false);
+            } else {
+              setSession((prev) => {
+                if (!prev || prev.id !== sessionId) return prev;
+                const existingIds = new Set(prev.questions.map((q) => q.id));
+                const unique = batchQuestions.filter((q) => !existingIds.has(q.id));
+                if (unique.length === 0) return prev;
+                return {
+                  ...prev,
+                  questions: [...prev.questions, ...unique],
+                };
+              });
+            }
+          },
         });
-        examQuestions = res.questions;
+
+        if (!sessionStarted) {
+          const newSession: ExamSession = {
+            id: sessionId,
+            studySetId: studySet.id,
+            title: `${studySet.title} · Exam`,
+            likertLevel: examLikert,
+            activeIndicators: examIndicators,
+            durationSeconds: durationMinutes * 60,
+            remainingSeconds: durationMinutes * 60,
+            startedAt: Date.now(),
+            questions: res.questions,
+            answers: {},
+            flaggedIds: [],
+            status: 'running',
+          };
+          setSession(newSession);
+          setActiveIdx(0);
+        }
+        setExpectedTotalCount(res.questions.length);
       } else {
         if (studySet.questions.length === 0) {
           throw new Error(
@@ -210,30 +274,32 @@ export const TestView: React.FC<TestViewProps> = ({
               : 'No questions available in this set. Choose AI generation mode.'
           );
         }
-        examQuestions = [...studySet.questions]
+        const examQuestions = [...studySet.questions]
           .sort(() => Math.random() - 0.5)
           .slice(0, questionCount);
+        setExpectedTotalCount(examQuestions.length);
+
+        const newSession: ExamSession = {
+          id: `exam-${Date.now()}`,
+          studySetId: studySet.id,
+          title: `${studySet.title} · Exam`,
+          likertLevel: examLikert,
+          activeIndicators: examIndicators,
+          durationSeconds: durationMinutes * 60,
+          remainingSeconds: durationMinutes * 60,
+          startedAt: Date.now(),
+          questions: examQuestions,
+          answers: {},
+          flaggedIds: [],
+          status: 'running',
+        };
+
+        setSession(newSession);
+        setActiveIdx(0);
       }
-
-      const newSession: ExamSession = {
-        id: `exam-${Date.now()}`,
-        studySetId: studySet.id,
-        title: `${studySet.title} · Exam`,
-        likertLevel: examLikert,
-        activeIndicators: examIndicators,
-        durationSeconds: durationMinutes * 60,
-        remainingSeconds: durationMinutes * 60,
-        startedAt: Date.now(),
-        questions: examQuestions,
-        answers: {},
-        flaggedIds: [],
-        status: 'running',
-      };
-
-      setSession(newSession);
-      setActiveIdx(0);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Gagal memulai ujian.');
+      setExpectedTotalCount(0);
     } finally {
       setIsStarting(false);
     }
@@ -509,13 +575,21 @@ export const TestView: React.FC<TestViewProps> = ({
       <div className="max-w-5xl mx-auto px-6 py-8 space-y-6">
         {/* Top Timer & Progress */}
         <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl bg-[#17191C] border border-[#272A30] px-5 py-3.5">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <span className="text-sm font-display font-semibold text-[#F4F3EF]">
               {session.title}
             </span>
             <span className="text-xs font-mono tabular-nums text-[#94969C]">
               {answeredCount}/{session.questions.length} {isId ? 'terjawab' : 'answered'}
             </span>
+            {expectedTotalCount > session.questions.length && (
+              <span className="inline-flex items-center gap-1.5 text-xs font-mono tabular-nums text-[#E8A838]">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                {isId
+                  ? `Menyiapkan soal ${session.questions.length}/${expectedTotalCount}...`
+                  : `Streaming ${session.questions.length}/${expectedTotalCount}...`}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-3">
@@ -619,6 +693,10 @@ export const TestView: React.FC<TestViewProps> = ({
               <ChemistryVisualPanel spec={q.chemistryVisual} isAnswered={false} uiLang={uiLang} />
             )}
 
+            {q.matrixVisual && (
+              <MatrixVisualPanel spec={q.matrixVisual} isAnswered={false} uiLang={uiLang} />
+            )}
+
             {(q.readingPassage || q.englishVisual || q.errorCorrectionConfig) && (
               <EnglishVisualPanel
                 question={q}
@@ -675,29 +753,43 @@ export const TestView: React.FC<TestViewProps> = ({
               {isId ? 'Navigasi Soal' : 'Question Map'}
             </h3>
             <div className="grid grid-cols-5 gap-2">
-              {session.questions.map((item, idx) => {
-                const answered = isExamAnswerComplete(item, session.answers[item.id]);
-                const flagged = session.flaggedIds.includes(item.id);
-                const current = idx === activeIdx;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setActiveIdx(idx)}
-                    className={`h-9 rounded-lg font-mono text-xs font-semibold tabular-nums border transition-colors ${
-                      current
-                        ? 'border-[#E8A838] bg-[#1E2025] text-[#F4F3EF]'
-                        : flagged
-                        ? 'border-[#FBBF24]/70 bg-[#241D0F] text-[#FBBF24]'
-                        : answered
-                        ? 'border-[#34D399]/50 bg-[#0F211B] text-[#34D399]'
-                        : 'border-[#272A30] bg-[#0E0F11] text-[#686B73]'
-                    }`}
-                  >
-                    {idx + 1}
-                  </button>
-                );
-              })}
+              {Array.from({ length: Math.max(session.questions.length, expectedTotalCount) }).map(
+                (_, idx) => {
+                  const item = session.questions[idx];
+                  if (!item) {
+                    return (
+                      <div
+                        key={`pending-${idx}`}
+                        aria-label={isId ? `Soal ${idx + 1} sedang dimuat` : `Loading question ${idx + 1}`}
+                        className="h-9 rounded-lg font-mono text-xs border border-[#272A30]/70 bg-[#0E0F11]/60 text-[#686B73] flex items-center justify-center animate-pulse"
+                      >
+                        ...
+                      </div>
+                    );
+                  }
+                  const answered = isExamAnswerComplete(item, session.answers[item.id]);
+                  const flagged = session.flaggedIds.includes(item.id);
+                  const current = idx === activeIdx;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setActiveIdx(idx)}
+                      className={`h-9 rounded-lg font-mono text-xs font-semibold tabular-nums border transition-colors ${
+                        current
+                          ? 'border-[#E8A838] bg-[#1E2025] text-[#F4F3EF]'
+                          : flagged
+                          ? 'border-[#FBBF24]/70 bg-[#241D0F] text-[#FBBF24]'
+                          : answered
+                          ? 'border-[#34D399]/50 bg-[#0F211B] text-[#34D399]'
+                          : 'border-[#272A30] bg-[#0E0F11] text-[#686B73]'
+                      }`}
+                    >
+                      {idx + 1}
+                    </button>
+                  );
+                }
+              )}
             </div>
           </div>
         </div>
@@ -878,6 +970,9 @@ export const TestView: React.FC<TestViewProps> = ({
                 )}
                 {q.chemistryVisual && (
                   <ChemistryVisualPanel spec={q.chemistryVisual} isAnswered={true} uiLang={uiLang} />
+                )}
+                {q.matrixVisual && (
+                  <MatrixVisualPanel spec={q.matrixVisual} isAnswered={true} uiLang={uiLang} />
                 )}
                 {(q.readingPassage || q.englishVisual || q.errorCorrectionConfig) && (
                   <EnglishVisualPanel

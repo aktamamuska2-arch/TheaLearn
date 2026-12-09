@@ -3,6 +3,7 @@ import { AgentRoleId6, ApiKeySlot, SlotModelOverrides } from '../types';
 export interface SixAgentRoleDefinition {
   roleId: Exclude<AgentRoleId6, 'layout_linter'>;
   preferredSlot: number; // 1..6
+  defaultModelId: string;
   shortNameId: string;
   shortNameEn: string;
   titleId: string;
@@ -11,10 +12,29 @@ export interface SixAgentRoleDefinition {
   dimensionEn: string;
 }
 
+export const DEFAULT_ROLE_MODELS: Record<Exclude<AgentRoleId6, 'layout_linter'>, string> = {
+  architect: 'gemini-3-8-flash',
+  builder: 'gpt-6-luna',
+  substance_critic: 'deepseek-v4-1-flash-1017',
+  psychometric_critic: 'gemini-3-8-flash',
+  editorial_critic: 'deepseek-v4-1-flash-1017',
+  arbitrator: 'gpt-6-luna',
+};
+
+export const DEFAULT_SLOT_MODEL_OVERRIDES: SlotModelOverrides = {
+  1: 'gemini-3-8-flash',
+  2: 'gpt-6-luna',
+  3: 'deepseek-v4-1-flash-1017',
+  4: 'gemini-3-8-flash',
+  5: 'deepseek-v4-1-flash-1017',
+  6: 'gpt-6-luna',
+};
+
 export const SIX_AGENT_ROLES: SixAgentRoleDefinition[] = [
   {
     roleId: 'architect',
     preferredSlot: 1,
+    defaultModelId: 'gemini-3-8-flash',
     shortNameId: 'Arsitek',
     shortNameEn: 'Architect',
     titleId: 'Syllabus Architect',
@@ -25,6 +45,7 @@ export const SIX_AGENT_ROLES: SixAgentRoleDefinition[] = [
   {
     roleId: 'builder',
     preferredSlot: 2,
+    defaultModelId: 'gpt-6-luna',
     shortNameId: 'Builder',
     shortNameEn: 'Builder',
     titleId: 'Question Builder',
@@ -35,6 +56,7 @@ export const SIX_AGENT_ROLES: SixAgentRoleDefinition[] = [
   {
     roleId: 'substance_critic',
     preferredSlot: 3,
+    defaultModelId: 'deepseek-v4-1-flash-1017',
     shortNameId: 'Kritikus Ilmu',
     shortNameEn: 'Substance Critic',
     titleId: 'Adversarial Substance Critic',
@@ -45,6 +67,7 @@ export const SIX_AGENT_ROLES: SixAgentRoleDefinition[] = [
   {
     roleId: 'psychometric_critic',
     preferredSlot: 4,
+    defaultModelId: 'gemini-3-8-flash',
     shortNameId: 'Psikometrik',
     shortNameEn: 'Psychometrician',
     titleId: 'Bloom & Distractor Psychometrician',
@@ -55,6 +78,7 @@ export const SIX_AGENT_ROLES: SixAgentRoleDefinition[] = [
   {
     roleId: 'editorial_critic',
     preferredSlot: 5,
+    defaultModelId: 'deepseek-v4-1-flash-1017',
     shortNameId: 'Editor Visual',
     shortNameEn: 'Editorial Critic',
     titleId: 'Human-Eye Editorial & Layout Critic',
@@ -65,6 +89,7 @@ export const SIX_AGENT_ROLES: SixAgentRoleDefinition[] = [
   {
     roleId: 'arbitrator',
     preferredSlot: 6,
+    defaultModelId: 'gpt-6-luna',
     shortNameId: 'Arbitrator',
     shortNameEn: 'Arbitrator',
     titleId: 'Arbitrator & Reconciler',
@@ -87,6 +112,8 @@ export interface ResolvedRoleAssignment {
  * - When all 6 slots are healthy, each role strictly maps to its dedicated slot (1..6).
  * - When fewer healthy slots exist, roles are spread round-robin while avoiding
  *   assigning Builder and Critic roles to the same slot whenever >= 2 healthy keys exist.
+ * - Each role defaults to its specialized heterogeneous model (gemini-3-8-flash,
+ *   gpt-6-luna, deepseek-v4-1-flash-1017) unless explicitly overridden by slot.
  */
 export function resolveSixRoleAssignments(
   slots: ApiKeySlot[],
@@ -108,9 +135,6 @@ export function resolveSixRoleAssignments(
     fallbackPool.length > 0
       ? fallbackPool
       : [{ slotIndex: activeSlotIndex || 1, label: 'Slot 1', apiKey: '', status: 'empty' as const, requestCount: 0 }];
-
-  const getModelFor = (slotIdx: number) =>
-    slotModelOverrides?.[slotIdx]?.trim() || defaultModel;
 
   // Pick Builder slot first: prefer Slot 2 if healthy, else activeSlotIndex, else first healthy
   const builderSlotObj =
@@ -147,11 +171,17 @@ export function resolveSixRoleAssignments(
       isDedicated = false;
     }
 
+    const explicitSlotOverride = slotModelOverrides?.[chosenSlot]?.trim();
+    const explicitPreferredOverride = slotModelOverrides?.[roleDef.preferredSlot]?.trim();
+    const roleDefault = DEFAULT_ROLE_MODELS[roleDef.roleId] || roleDef.defaultModelId;
+    const resolvedModel =
+      explicitSlotOverride || explicitPreferredOverride || roleDefault || defaultModel;
+
     assignments[roleDef.roleId] = {
       roleId: roleDef.roleId,
       preferredSlot: roleDef.preferredSlot,
       assignedSlotIndex: chosenSlot,
-      modelId: getModelFor(chosenSlot),
+      modelId: resolvedModel,
       isDedicatedSlot: isDedicated,
     };
   }

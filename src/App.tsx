@@ -29,6 +29,7 @@ import { getDefaultIndicatorsForLikert } from './constants/variability';
 import { inferMisconceptionTagsForMistake } from './constants/misconceptions';
 import {
   evaluateQuestionSubmission,
+  findNextPendingQuestionIndex,
   formatCorrectAnswerSummary,
   formatUserAnswerSummary,
   isQuestionAnswered,
@@ -42,6 +43,7 @@ import {
   computeMaterialFingerprint,
   loadActiveSetId,
   loadActiveSlotIndex,
+  DEFAULT_SLOT_MODEL_OVERRIDES,
   loadApiKeySlots,
   loadAvailableModels,
   loadExamHistory,
@@ -73,9 +75,11 @@ import {
   generateStudyGuide,
   generateWeakSpotDrillQuestions,
   gradeActivePassiveRewriteWithAi,
+  reauditUnverifiedQuestions,
   selectNextUncoveredChecklistItems,
   sendCoarenaFeedback,
 } from './services/coarenaService';
+import { computeOverallAuditStatus } from './utils/questionAudit';
 import { exportStudySetJson } from './utils/exportImport';
 import { HomeView } from './components/HomeView';
 import { MaterialsView } from './components/MaterialsView';
@@ -175,6 +179,7 @@ export default function App() {
   const [pendingRemedialCount, setPendingRemedialCount] = useState(0);
   const [generationTrace, setGenerationTrace] = useState<GenerationTraceEvent[]>([]);
   const [liveThinkingText, setLiveThinkingText] = useState('');
+  const [guideGenerationProgress, setGuideGenerationProgress] = useState('');
   const [isReasoningPanelOpen, setIsReasoningPanelOpen] = useState(false);
   const [starCelebration, setStarCelebration] = useState<{
     stars: number;
@@ -184,6 +189,8 @@ export default function App() {
   const reasoningSectionRef = useRef<HTMLElement | null>(null);
   const prefetchLockRef = useRef(false);
   const prefetchCooldownUntilRef = useRef(0);
+  const architectInFlightRef = useRef<Set<string>>(new Set());
+  const reauditLockRef = useRef(false);
   const slotsRef = useRef<ApiKeySlot[]>(slots);
   const activeSlotRef = useRef<number>(activeSlotIndex);
   const questionResetEpochRef = useRef<number>(0);
@@ -400,48 +407,59 @@ export default function App() {
           targetSet.studyGuide.materialFingerprint !== fingerprint);
 
       if (!needsArchitect) return targetSet;
+      if (architectInFlightRef.current.has(targetSet.id)) return targetSet;
 
+      architectInFlightRef.current.add(targetSet.id);
       if (notifyUser) {
         showToast(
           isId
-            ? 'Agen Arsitek Study Guide menyusun checklist acuan materi terlebih dahulu agar tidak ada topik terlewat...'
-            : 'Study Guide Architect Agent is mapping your full material checklist first...',
+            ? 'Agen Arsitek Study Guide menyusun checklist acuan secara paralel...'
+            : 'Study Guide Architect Agent is mapping your checklist in parallel...',
           'info'
         );
       }
 
-      const guide = await generateStudyGuide({
-        studySet: targetSet,
-        slots: slotsRef.current,
-        activeSlotIndex: activeSlotRef.current,
-        model: selectedModel,
-        slotModelOverrides,
-        availableModels,
-        onSlotsChange: syncSlots,
-        onActiveSlotChange: syncActiveSlot,
-        onRotationNotice: (msg) => showToast(msg, 'info'),
-        onTraceEvent: appendTraceEvent,
-        onLiveThinking: setLiveThinkingText,
-      });
+      try {
+        const guide = await generateStudyGuide({
+          studySet: targetSet,
+          slots: slotsRef.current,
+          activeSlotIndex: activeSlotRef.current,
+          model: selectedModel,
+          slotModelOverrides,
+          availableModels,
+          onSlotsChange: syncSlots,
+          onActiveSlotChange: syncActiveSlot,
+          onRotationNotice: (msg) => showToast(msg, 'info'),
+          onTraceEvent: appendTraceEvent,
+          onLiveThinking: setLiveThinkingText,
+        });
 
-      const updated: StudySet = {
-        ...targetSet,
-        studyGuide: guide,
-        updatedAt: Date.now(),
-      };
-      updateSetById(targetSet.id, (prev) => ({
-        ...prev,
-        studyGuide: guide,
-        updatedAt: Date.now(),
-      }));
-      return updated;
+        const updated: StudySet = {
+          ...targetSet,
+          studyGuide: guide,
+          updatedAt: Date.now(),
+        };
+        updateSetById(targetSet.id, (prev) => ({
+          ...prev,
+          studyGuide: guide,
+          updatedAt: Date.now(),
+        }));
+        return updated;
+      } finally {
+        architectInFlightRef.current.delete(targetSet.id);
+      }
     },
     [selectedModel, slotModelOverrides, availableModels, isId, showToast, updateSetById, syncSlots, syncActiveSlot, appendTraceEvent]
   );
 
-  // Silent Background Question Prefetcher so user never waits while answering in Smart Study
+  // Aggressive Zero-Wait Prefetcher: keeps >=5 unanswered questions ready in Smart Study & pre-warms from nearby tabs
   useEffect(() => {
-    if (activeTab !== 'smart_study' || !activeSet) return;
+    const isPrefetchTab =
+      activeTab === 'smart_study' ||
+      activeTab === 'materials' ||
+      activeTab === 'study_guide' ||
+      activeTab === 'mistakes';
+    if (!isPrefetchTab || !activeSet) return;
     if (activeSet.materials.length === 0 && !activeSet.promptTopic.trim()) return;
     if (Date.now() < prefetchCooldownUntilRef.current) return;
     const hasConfiguredKey = slots.some(
@@ -457,53 +475,55 @@ export default function App() {
 
     const barTarget = (activeSet.barBaseTarget || 20) + (activeSet.barRemedialAdded || 0);
     const barRemainingNeeded = Math.max(0, barTarget - (activeSet.barCompleted || 0));
+    const threshold = activeTab === 'smart_study' ? 5 : 2;
 
-    if (unansweredAhead < 3 && barRemainingNeeded > unansweredAhead) {
+    if (unansweredAhead < threshold && barRemainingNeeded > unansweredAhead) {
       prefetchLockRef.current = true;
       setIsBackgroundPrefetching(true);
 
       const epochAtStart = questionResetEpochRef.current;
       const targetSetId = activeSet.id;
-      const batchSize = Math.min(4, Math.max(2, barRemainingNeeded - unansweredAhead));
+      const batchSize =
+        activeTab === 'smart_study'
+          ? Math.min(6, Math.max(3, barRemainingNeeded - unansweredAhead))
+          : 3;
 
-      const prepareSet = async (): Promise<StudySet> => {
-        try {
-          return await ensureStudyGuideArchitect(activeSet, false);
-        } catch {
-          return activeSet;
-        }
-      };
+      // Never block prefetch on Study Guide Architect — run in parallel if needed
+      void ensureStudyGuideArchitect(activeSet, false).catch(() => {});
 
-      prepareSet()
-        .then((preparedSet) => {
-          const targetChecklistItems = selectNextUncoveredChecklistItems(preparedSet, batchSize);
-          return generateAdaptiveQuestions({
-            studySet: preparedSet,
-            count: batchSize,
-            likertLevel: preparedSet.likertLevel,
-            activeIndicators: preparedSet.enabledIndicators,
-            targetChecklistItems,
-            slots: slotsRef.current,
-            activeSlotIndex: activeSlotRef.current,
-            model: selectedModel,
-            slotModelOverrides,
-            availableModels,
-            onSlotsChange: syncSlots,
-            onActiveSlotChange: syncActiveSlot,
-            onRotationNotice: (msg) => showToast(msg, 'info'),
-            onTraceEvent: appendTraceEvent,
-            onLiveThinking: setLiveThinkingText,
+      const targetChecklistItems = selectNextUncoveredChecklistItems(activeSet, batchSize);
+      generateAdaptiveQuestions({
+        studySet: activeSet,
+        count: batchSize,
+        likertLevel: activeSet.likertLevel,
+        activeIndicators: activeSet.enabledIndicators,
+        targetChecklistItems,
+        feedbackLogs,
+        slots: slotsRef.current,
+        activeSlotIndex: activeSlotRef.current,
+        model: selectedModel,
+        slotModelOverrides,
+        availableModels,
+        onSlotsChange: syncSlots,
+        onActiveSlotChange: syncActiveSlot,
+        onRotationNotice: (msg) => showToast(msg, 'info'),
+        onTraceEvent: appendTraceEvent,
+        onLiveThinking: setLiveThinkingText,
+        onBatchReady: (batchQuestions) => {
+          if (questionResetEpochRef.current !== epochAtStart || batchQuestions.length === 0) return;
+          updateSetById(targetSetId, (prev) => {
+            const existingIds = new Set(prev.questions.map((q) => q.id));
+            const unique = batchQuestions.filter((q) => !existingIds.has(q.id));
+            if (unique.length === 0) return prev;
+            return {
+              ...prev,
+              questions: [...prev.questions, ...unique],
+              barChecklistStatuses: markQuestionsOnChecklist(prev.barChecklistStatuses, unique),
+              updatedAt: Date.now(),
+            };
           });
-        })
-        .then((res) => {
-          if (questionResetEpochRef.current !== epochAtStart) return;
-          updateSetById(targetSetId, (prev) => ({
-            ...prev,
-            questions: [...prev.questions, ...res.questions],
-            barChecklistStatuses: markQuestionsOnChecklist(prev.barChecklistStatuses, res.questions),
-            updatedAt: Date.now(),
-          }));
-        })
+        },
+      })
         .catch(() => {
           // Back off for 60s on failure so background prefetch never loops/spams API keys
           prefetchCooldownUntilRef.current = Date.now() + 60_000;
@@ -521,11 +541,75 @@ export default function App() {
     selectedModel,
     slotModelOverrides,
     availableModels,
+    feedbackLogs,
     isGenerating,
     updateSetById,
     showToast,
     ensureStudyGuideArchitect,
     markQuestionsOnChecklist,
+    syncSlots,
+    syncActiveSlot,
+    appendTraceEvent,
+  ]);
+
+  // Silent Background Auto-Reauditor: rescues unanswered non-fallback 'unverified' questions when idle
+  useEffect(() => {
+    if (!activeSet || isGenerating || prefetchLockRef.current || reauditLockRef.current) return;
+    const hasHealthyKey = slots.some(
+      (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid' && s.status !== 'exhausted'
+    );
+    if (!hasHealthyKey) return;
+
+    const now = Date.now();
+    const candidates = activeSet.questions
+      .filter(
+        (q) =>
+          !q.isLocalFallback &&
+          !isQuestionAnswered(q) &&
+          computeOverallAuditStatus(q.auditSummary) === 'unverified' &&
+          (!q.auditSummary?.lastAuditAttemptAt || now - q.auditSummary.lastAuditAttemptAt > 120_000)
+      )
+      .slice(0, 4);
+
+    if (candidates.length === 0) return;
+
+    reauditLockRef.current = true;
+    const epochAtStart = questionResetEpochRef.current;
+    const targetSetId = activeSet.id;
+
+    reauditUnverifiedQuestions({
+      studySet: activeSet,
+      candidates,
+      slots: slotsRef.current,
+      activeSlotIndex: activeSlotRef.current,
+      model: selectedModel,
+      slotModelOverrides,
+      availableModels,
+      onSlotsChange: syncSlots,
+      onTraceEvent: appendTraceEvent,
+    })
+      .then(({ updatedById }) => {
+        if (questionResetEpochRef.current !== epochAtStart || updatedById.size === 0) return;
+        updateSetById(targetSetId, (prev) => ({
+          ...prev,
+          questions: prev.questions.map((q) => updatedById.get(q.id) ?? q),
+          updatedAt: Date.now(),
+        }));
+      })
+      .catch(() => {
+        // Silent best-effort background upgrade
+      })
+      .finally(() => {
+        reauditLockRef.current = false;
+      });
+  }, [
+    activeSet,
+    isGenerating,
+    slots,
+    selectedModel,
+    slotModelOverrides,
+    availableModels,
+    updateSetById,
     syncSlots,
     syncActiveSlot,
     appendTraceEvent,
@@ -571,30 +655,25 @@ export default function App() {
     const targetSet = overrideSet ?? activeSet;
     if (!targetSet) return;
     prefetchCooldownUntilRef.current = 0;
+    const epochAtStart = questionResetEpochRef.current;
+    const initialPrevCount = targetSet.questions.length;
+    let unlockedUi = false;
+
     setIsGenerating(true);
     setGenerationTarget('questions');
     try {
-      // Decoupled Study Guide Architect: enrich if available, NEVER block question generation on failure
-      let preparedSet = targetSet;
-      try {
-        preparedSet = await ensureStudyGuideArchitect(targetSet, true);
-      } catch {
-        showToast(
-          isId
-            ? 'Study Guide Architect dilewati — langsung membuat soal dari materi.'
-            : 'Study Guide Architect skipped — generating questions directly from materials.',
-          'info'
-        );
-      }
+      // Zero-wait: run Study Guide Architect in parallel — never block Question Batch 1!
+      void ensureStudyGuideArchitect(targetSet, false).catch(() => {});
 
-      const targetChecklistItems = selectNextUncoveredChecklistItems(preparedSet, count);
+      const targetChecklistItems = selectNextUncoveredChecklistItems(targetSet, count);
 
       const res = await generateAdaptiveQuestions({
-        studySet: preparedSet,
+        studySet: targetSet,
         count,
-        likertLevel: preparedSet.likertLevel,
-        activeIndicators: preparedSet.enabledIndicators,
+        likertLevel: targetSet.likertLevel,
+        activeIndicators: targetSet.enabledIndicators,
         targetChecklistItems,
+        feedbackLogs,
         slots: slotsRef.current,
         activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
@@ -605,17 +684,46 @@ export default function App() {
         onRotationNotice: (msg) => showToast(msg, 'info'),
         onTraceEvent: appendTraceEvent,
         onLiveThinking: setLiveThinkingText,
+        onBatchReady: (batchQuestions) => {
+          if (questionResetEpochRef.current !== epochAtStart || batchQuestions.length === 0) return;
+          updateSetById(targetSet.id, (prev) => {
+            const existingIds = new Set(prev.questions.map((q) => q.id));
+            const unique = batchQuestions.filter((q) => !existingIds.has(q.id));
+            if (unique.length === 0) return prev;
+            return {
+              ...prev,
+              questions: [...prev.questions, ...unique],
+              barChecklistStatuses: markQuestionsOnChecklist(prev.barChecklistStatuses, unique),
+              updatedAt: Date.now(),
+            };
+          });
+          if (!unlockedUi) {
+            unlockedUi = true;
+            setQuestionIndexBySet((prev) => ({ ...prev, [targetSet.id]: initialPrevCount }));
+            setActiveTab('smart_study');
+            setIsGenerating(false);
+            setGenerationTarget(null);
+            setIsBackgroundPrefetching(true);
+          }
+        },
       });
 
-      const prevCount = preparedSet.questions.length;
-      updateSetById(targetSet.id, (prev) => ({
-        ...prev,
-        questions: [...prev.questions, ...res.questions],
-        barChecklistStatuses: markQuestionsOnChecklist(prev.barChecklistStatuses, res.questions),
-        updatedAt: Date.now(),
-      }));
-      setQuestionIndexBySet((prev) => ({ ...prev, [targetSet.id]: prevCount }));
-      setActiveTab('smart_study');
+      if (!unlockedUi && questionResetEpochRef.current === epochAtStart && res.questions.length > 0) {
+        updateSetById(targetSet.id, (prev) => {
+          const existingIds = new Set(prev.questions.map((q) => q.id));
+          const unique = res.questions.filter((q) => !existingIds.has(q.id));
+          if (unique.length === 0) return prev;
+          return {
+            ...prev,
+            questions: [...prev.questions, ...unique],
+            barChecklistStatuses: markQuestionsOnChecklist(prev.barChecklistStatuses, unique),
+            updatedAt: Date.now(),
+          };
+        });
+        setQuestionIndexBySet((prev) => ({ ...prev, [targetSet.id]: initialPrevCount }));
+        setActiveTab('smart_study');
+      }
+
       const fallbackCount = res.questions.filter((q) => q.isLocalFallback).length;
       showToast(
         fallbackCount === res.questions.length
@@ -623,8 +731,8 @@ export default function App() {
             ? `${res.questions.length} soal Cadangan Lokal disiapkan dari materi.`
             : `${res.questions.length} Local Fallback questions prepared.`
           : isId
-          ? `${res.questions.length} soal Likert ${preparedSet.likertLevel}/6 berhasil dibuat (Slot ${res.usedSlotIndex}).`
-          : `Generated ${res.questions.length} Likert ${preparedSet.likertLevel}/6 questions (Slot ${res.usedSlotIndex}).`,
+          ? `${res.questions.length} soal Likert ${targetSet.likertLevel}/6 siap dikerjakan (Slot ${res.usedSlotIndex}).`
+          : `Generated ${res.questions.length} Likert ${targetSet.likertLevel}/6 questions (Slot ${res.usedSlotIndex}).`,
         'success'
       );
     } catch (err) {
@@ -632,11 +740,17 @@ export default function App() {
     } finally {
       setIsGenerating(false);
       setGenerationTarget(null);
+      setIsBackgroundPrefetching(false);
     }
   };
 
   const handleDrillChecklistItem = async (item: StudyGuideChecklistItem) => {
     if (!activeSet) return;
+    const targetSetId = activeSet.id;
+    const initialPrevCount = activeSet.questions.length;
+    const epochAtStart = questionResetEpochRef.current;
+    let unlockedUi = false;
+
     setIsGenerating(true);
     setGenerationTarget('questions');
     try {
@@ -646,6 +760,7 @@ export default function App() {
         likertLevel: activeSet.likertLevel,
         activeIndicators: activeSet.enabledIndicators,
         targetChecklistItems: [item],
+        feedbackLogs,
         slots: slotsRef.current,
         activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
@@ -656,20 +771,50 @@ export default function App() {
         onRotationNotice: (msg) => showToast(msg, 'info'),
         onTraceEvent: appendTraceEvent,
         onLiveThinking: setLiveThinkingText,
+        onBatchReady: (batchQuestions) => {
+          if (questionResetEpochRef.current !== epochAtStart || batchQuestions.length === 0) return;
+          updateSetById(targetSetId, (prev) => {
+            const existingIds = new Set(prev.questions.map((q) => q.id));
+            const unique = batchQuestions.filter((q) => !existingIds.has(q.id));
+            if (unique.length === 0) return prev;
+            return {
+              ...prev,
+              questions: [...prev.questions, ...unique],
+              barChecklistStatuses: {
+                ...(prev.barChecklistStatuses || {}),
+                [item.id]: 'in_progress',
+              },
+              updatedAt: Date.now(),
+            };
+          });
+          if (!unlockedUi) {
+            unlockedUi = true;
+            setQuestionIndexBySet((prev) => ({ ...prev, [targetSetId]: initialPrevCount }));
+            setActiveTab('smart_study');
+            setIsGenerating(false);
+            setGenerationTarget(null);
+            setIsBackgroundPrefetching(true);
+          }
+        },
       });
 
-      const prevCount = activeSet.questions.length;
-      updateSetById(activeSet.id, (prev) => ({
-        ...prev,
-        questions: [...prev.questions, ...res.questions],
-        barChecklistStatuses: {
-          ...(prev.barChecklistStatuses || {}),
-          [item.id]: 'in_progress',
-        },
-        updatedAt: Date.now(),
-      }));
-      setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: prevCount }));
-      setActiveTab('smart_study');
+      if (!unlockedUi && questionResetEpochRef.current === epochAtStart && res.questions.length > 0) {
+        updateSetById(targetSetId, (prev) => {
+          const existingIds = new Set(prev.questions.map((q) => q.id));
+          const unique = res.questions.filter((q) => !existingIds.has(q.id));
+          return {
+            ...prev,
+            questions: [...prev.questions, ...unique],
+            barChecklistStatuses: {
+              ...(prev.barChecklistStatuses || {}),
+              [item.id]: 'in_progress',
+            },
+            updatedAt: Date.now(),
+          };
+        });
+        setQuestionIndexBySet((prev) => ({ ...prev, [targetSetId]: initialPrevCount }));
+        setActiveTab('smart_study');
+      }
       showToast(
         isId
           ? `${res.questions.length} soal terfokus untuk "${item.topic}" siap dilatih.`
@@ -684,6 +829,7 @@ export default function App() {
     } finally {
       setIsGenerating(false);
       setGenerationTarget(null);
+      setIsBackgroundPrefetching(false);
     }
   };
 
@@ -691,6 +837,11 @@ export default function App() {
     if (!activeSet) return;
     setIsGenerating(true);
     setGenerationTarget('guide');
+    setGuideGenerationProgress(
+      isId
+        ? 'Agen 1 Penulis menyusun eksposisi mendalam & contoh kasus...'
+        : 'Agent 1 Author is drafting deep exposition & worked examples...'
+    );
     try {
       const guide = await generateStudyGuide({
         studySet: activeSet,
@@ -702,21 +853,29 @@ export default function App() {
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
+        onProgress: setGuideGenerationProgress,
         onTraceEvent: appendTraceEvent,
         onLiveThinking: setLiveThinkingText,
       });
       updateActiveSet({ studyGuide: guide });
       setActiveTab('study_guide');
-      showToast(
-        guide.isLocalFallback
+      const statusLabel =
+        guide.auditSummary?.overallStatus === 'reconciled'
+          ? isId
+            ? 'Study Guide mendalam selesai & diperdalam oleh Dewan 4 Agen.'
+            : 'Deep Study Guide completed & enriched by 4-Agent Council.'
+          : guide.auditSummary?.overallStatus === 'pass'
+          ? isId
+            ? 'Study Guide mendalam lolos verifikasi Dewan Agen.'
+            : 'Deep Study Guide verified by Multi-Agent Council.'
+          : guide.isLocalFallback
           ? isId
             ? 'Study Guide Cadangan Lokal disusun otomatis dari materi Anda.'
             : 'Local Fallback Study Guide built from your materials.'
           : isId
-          ? 'Study Guide berhasil dibuat oleh AI.'
-          : 'AI Study Guide generated.',
-        guide.isLocalFallback ? 'info' : 'success'
-      );
+          ? 'Study Guide berhasil dibuat oleh AI (sebagian verifikasi tertunda).'
+          : 'AI Study Guide generated (partial verification pending).';
+      showToast(statusLabel, guide.isLocalFallback ? 'info' : 'success');
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : 'Gagal membuat Study Guide.',
@@ -725,6 +884,7 @@ export default function App() {
     } finally {
       setIsGenerating(false);
       setGenerationTarget(null);
+      setGuideGenerationProgress('');
     }
   };
 
@@ -882,6 +1042,8 @@ export default function App() {
       ...targetQ,
       ...updatedFields,
       answeredAt: Date.now(),
+      isSkipped: false,
+      skippedAt: undefined,
     };
 
     const userAnsSummary = formatUserAnswerSummary(targetQ, uiLang, payload);
@@ -978,6 +1140,40 @@ export default function App() {
               ),
         }));
       });
+    }
+  };
+
+  const handleSkipQuestion = (questionId: string) => {
+    if (!activeSet) return;
+    const targetIdx = activeSet.questions.findIndex((q) => q.id === questionId);
+    if (targetIdx === -1) return;
+    const targetQ = activeSet.questions[targetIdx];
+    if (isQuestionAnswered(targetQ)) return;
+
+    const updatedQuestions = activeSet.questions.map((q) =>
+      q.id === questionId
+        ? {
+            ...q,
+            isSkipped: true,
+            skippedAt: Date.now(),
+          }
+        : q
+    );
+
+    updateActiveSet({
+      questions: updatedQuestions,
+    });
+
+    const nextIdx = findNextPendingQuestionIndex(updatedQuestions, targetIdx);
+    if (nextIdx !== -1) {
+      setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: nextIdx }));
+    } else {
+      showToast(
+        isId
+          ? 'Semua soal tersisa sudah ditandai dilewati.'
+          : 'All remaining questions are marked as skipped.',
+        'info'
+      );
     }
   };
 
@@ -1095,6 +1291,11 @@ export default function App() {
 
   const handleDrillMindMapNode = async (node: MindMapNode) => {
     if (!activeSet) return;
+    const targetSetId = activeSet.id;
+    const initialPrevCount = activeSet.questions.length;
+    const epochAtStart = questionResetEpochRef.current;
+    let unlockedUi = false;
+
     setIsGenerating(true);
     setGenerationTarget('questions');
     try {
@@ -1107,6 +1308,7 @@ export default function App() {
         count: 4,
         likertLevel: activeSet.likertLevel,
         activeIndicators: activeSet.enabledIndicators,
+        feedbackLogs,
         slots: slotsRef.current,
         activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
@@ -1117,13 +1319,41 @@ export default function App() {
         onRotationNotice: (msg) => showToast(msg, 'info'),
         onTraceEvent: appendTraceEvent,
         onLiveThinking: setLiveThinkingText,
+        onBatchReady: (batchQuestions) => {
+          if (questionResetEpochRef.current !== epochAtStart || batchQuestions.length === 0) return;
+          updateSetById(targetSetId, (prev) => {
+            const existingIds = new Set(prev.questions.map((q) => q.id));
+            const unique = batchQuestions.filter((q) => !existingIds.has(q.id));
+            if (unique.length === 0) return prev;
+            return {
+              ...prev,
+              questions: [...prev.questions, ...unique],
+              updatedAt: Date.now(),
+            };
+          });
+          if (!unlockedUi) {
+            unlockedUi = true;
+            setQuestionIndexBySet((prev) => ({ ...prev, [targetSetId]: initialPrevCount }));
+            setActiveTab('smart_study');
+            setIsGenerating(false);
+            setGenerationTarget(null);
+            setIsBackgroundPrefetching(true);
+          }
+        },
       });
-      const prevCount = activeSet.questions.length;
-      updateActiveSet({
-        questions: [...activeSet.questions, ...res.questions],
-      });
-      setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: prevCount }));
-      setActiveTab('smart_study');
+      if (!unlockedUi && questionResetEpochRef.current === epochAtStart && res.questions.length > 0) {
+        updateSetById(targetSetId, (prev) => {
+          const existingIds = new Set(prev.questions.map((q) => q.id));
+          const unique = res.questions.filter((q) => !existingIds.has(q.id));
+          return {
+            ...prev,
+            questions: [...prev.questions, ...unique],
+            updatedAt: Date.now(),
+          };
+        });
+        setQuestionIndexBySet((prev) => ({ ...prev, [targetSetId]: initialPrevCount }));
+        setActiveTab('smart_study');
+      }
       showToast(
         isId
           ? `${res.questions.length} soal terarah untuk "${node.label}" siap dilatih.`
@@ -1138,6 +1368,7 @@ export default function App() {
     } finally {
       setIsGenerating(false);
       setGenerationTarget(null);
+      setIsBackgroundPrefetching(false);
     }
   };
 
@@ -1395,6 +1626,16 @@ export default function App() {
     });
   };
 
+  const handleApplyOptimalModelPreset = useCallback(() => {
+    setSlotModelOverrides({ ...DEFAULT_SLOT_MODEL_OVERRIDES });
+    showToast(
+      isId
+        ? 'Formasi 3 model rekomendasi diterapkan: Slot 1 & 4 (Gemini), Slot 2 & 6 (Luna), Slot 3 & 5 (DeepSeek).'
+        : 'Recommended 3-model combo applied: Slots 1 & 4 (Gemini), Slots 2 & 6 (Luna), Slots 3 & 5 (DeepSeek).',
+      'success'
+    );
+  }, [isId, showToast]);
+
   const handleSaveResearchProject = useCallback((project: ResearchProject) => {
     setResearchProjects((prev) => {
       const exists = prev.some((p) => p.id === project.id);
@@ -1553,7 +1794,8 @@ export default function App() {
       return;
     }
 
-    // Generate initial Smart Study questions automatically from the dossier
+    // Generate initial Smart Study questions automatically from the dossier with progressive streaming
+    let unlockedResearchUi = false;
     setIsGenerating(true);
     setGenerationTarget('questions');
     try {
@@ -1562,19 +1804,48 @@ export default function App() {
         count: 5,
         likertLevel: 4,
         activeIndicators: newStudySet.enabledIndicators,
+        feedbackLogs,
         slots: slotsRef.current,
         activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
         slotModelOverrides,
+        availableModels,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
+        onTraceEvent: appendTraceEvent,
+        onLiveThinking: setLiveThinkingText,
+        onBatchReady: (batchQuestions) => {
+          if (batchQuestions.length === 0) return;
+          updateSetById(newSetId, (prev) => {
+            const existingIds = new Set(prev.questions.map((q) => q.id));
+            const unique = batchQuestions.filter((q) => !existingIds.has(q.id));
+            if (unique.length === 0) return prev;
+            return {
+              ...prev,
+              questions: [...prev.questions, ...unique],
+              updatedAt: Date.now(),
+            };
+          });
+          if (!unlockedResearchUi) {
+            unlockedResearchUi = true;
+            setIsGenerating(false);
+            setGenerationTarget(null);
+            setIsBackgroundPrefetching(true);
+          }
+        },
       });
-      updateSetById(newSetId, (prev) => ({
-        ...prev,
-        questions: [...prev.questions, ...res.questions],
-        updatedAt: Date.now(),
-      }));
+      if (!unlockedResearchUi && res.questions.length > 0) {
+        updateSetById(newSetId, (prev) => {
+          const existingIds = new Set(prev.questions.map((q) => q.id));
+          const unique = res.questions.filter((q) => !existingIds.has(q.id));
+          return {
+            ...prev,
+            questions: [...prev.questions, ...unique],
+            updatedAt: Date.now(),
+          };
+        });
+      }
       showToast(
         isId
           ? `Riset berhasil dikonversi! ${res.questions.length} soal Smart Study siap dikerjakan.`
@@ -1589,6 +1860,7 @@ export default function App() {
     } finally {
       setIsGenerating(false);
       setGenerationTarget(null);
+      setIsBackgroundPrefetching(false);
     }
   };
 
@@ -1979,6 +2251,7 @@ export default function App() {
                     setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: idx }))
                   }
                   onAnswerQuestion={handleAnswerQuestion}
+                  onSkipQuestion={handleSkipQuestion}
                   onRateQuestion={handleRateQuestion}
                   onGenerateMoreQuestions={handleGenerateQuestions}
                   onGenerateStudyGuide={handleGenerateStudyGuide}
@@ -2000,6 +2273,7 @@ export default function App() {
                   studySet={activeSet}
                   uiLang={uiLang}
                   isGenerating={isGenerating && generationTarget === 'guide'}
+                  generationProgress={guideGenerationProgress}
                   isGeneratingMindMap={isGeneratingMindMap}
                   slots={slots}
                   activeSlotIndex={activeSlotIndex}
@@ -2036,6 +2310,10 @@ export default function App() {
                   slotModelOverrides={slotModelOverrides}
                   availableModels={availableModels}
                   examHistory={examHistory}
+                  feedbackLogs={feedbackLogs}
+                  onEnsureArchitect={() => {
+                    void ensureStudyGuideArchitect(activeSet, false).catch(() => {});
+                  }}
                   onSlotsChange={syncSlots}
                   onActiveSlotChange={syncActiveSlot}
                   onRotationNotice={(msg) => showToast(msg, 'info')}
@@ -2202,6 +2480,7 @@ export default function App() {
         onResetAllExhausted={handleResetAllExhausted}
         onSelectModel={setSelectedModel}
         onUpdateSlotModelOverride={handleUpdateSlotModelOverride}
+        onApplyOptimalPreset={handleApplyOptimalModelPreset}
         onRefreshModels={handleRefreshModels}
       />
 

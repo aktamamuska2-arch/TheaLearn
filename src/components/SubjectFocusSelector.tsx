@@ -44,10 +44,10 @@ export const SUBJECT_CATALOG: SubjectCatalogItem[] = [
     id: 'mathematics',
     labelId: 'Matematika',
     labelEn: 'Mathematics',
-    summaryId: 'Aljabar, kalkulus, grafik fungsi & pembuktian numerik presisi',
-    summaryEn: 'Algebra, calculus, function plots & precise numeric derivation',
+    summaryId: 'Matriks & Transformasi 2D · Kalkulus · Aljabar & Grafik Fungsi',
+    summaryEn: 'Matrices & 2D Transforms · Calculus · Algebra & Function Plots',
     accentClass: 'text-[#60A5FA]',
-    keywords: ['matematika', 'math', 'kalkulus', 'aljabar', 'trigonometri', 'geometri'],
+    keywords: ['matematika', 'math', 'matriks', 'matrix', 'determinan', 'invers', 'transformasi', 'kalkulus', 'aljabar', 'trigonometri', 'geometri'],
   },
   {
     id: 'physics',

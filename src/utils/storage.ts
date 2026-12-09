@@ -120,10 +120,10 @@ export function loadStudySets(): StudySet[] {
 }
 
 export function computeMaterialFingerprint(studySet: Pick<StudySet, 'title' | 'promptTopic' | 'materials'>): string {
-  const matSig = studySet.materials
+  const matSig = (studySet.materials || [])
     .map((m) => `${m.id}:${m.charCount}`)
     .join('|');
-  return `${studySet.title.trim()}::${studySet.promptTopic.trim().slice(0, 200)}::${matSig}`;
+  return `${(studySet.title || '').trim()}::${(studySet.promptTopic || '').trim().slice(0, 200)}::${matSig}`;
 }
 
 export function saveStudySets(sets: StudySet[]): void {
@@ -254,10 +254,24 @@ export function saveResearchProjects(projects: ResearchProject[]): void {
   safeWrite(KEYS.RESEARCH_PROJECTS, projects.slice(0, 20));
 }
 
+export const DEFAULT_SLOT_MODEL_OVERRIDES: SlotModelOverrides = {
+  1: 'gemini-3-8-flash',
+  2: 'gpt-6-luna',
+  3: 'deepseek-v4-1-flash-1017',
+  4: 'gemini-3-8-flash',
+  5: 'deepseek-v4-1-flash-1017',
+  6: 'gpt-6-luna',
+};
+
 export function loadSlotModelOverrides(): SlotModelOverrides {
-  return safeRead<SlotModelOverrides>(KEYS.SLOT_MODEL_OVERRIDES, {});
+  const saved = safeRead<SlotModelOverrides | null>(KEYS.SLOT_MODEL_OVERRIDES, null);
+  if (!saved || Object.keys(saved).length === 0) {
+    return { ...DEFAULT_SLOT_MODEL_OVERRIDES };
+  }
+  return { ...DEFAULT_SLOT_MODEL_OVERRIDES, ...saved };
 }
 
 export function saveSlotModelOverrides(overrides: SlotModelOverrides): void {
   safeWrite(KEYS.SLOT_MODEL_OVERRIDES, overrides);
 }
+

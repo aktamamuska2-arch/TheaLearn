@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   ApiKeySlot,
+  CriticVerdict,
   FeynmanSession,
   GroundingRequest,
   MindMapNode,
@@ -13,24 +14,31 @@ import { GlossaryText } from './GlossaryText';
 import { RichStudyText } from './RichStudyText';
 import { MindMapView } from './MindMapView';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
+import { MatrixVisualPanel } from './MatrixVisualPanel';
 import { FeynmanCoachPanel } from './FeynmanCoachPanel';
 import { generateGraphFromPrompt } from '../services/coarenaService';
+import { determinant } from '../utils/matrixEngine';
 import {
+  AlertTriangle,
   BookOpen,
   BookOpenCheck,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   FileSearch,
   GraduationCap,
   LineChart,
   Loader2,
   Network,
+  ShieldCheck,
 } from 'lucide-react';
 
 interface StudyGuideViewProps {
   studySet: StudySet;
   uiLang: UiLanguage;
   isGenerating: boolean;
+  generationProgress?: string;
   isGeneratingMindMap: boolean;
   slots: ApiKeySlot[];
   activeSlotIndex: number;
@@ -84,8 +92,8 @@ const PRESET_GRAPHS: Array<{ labelId: string; labelEn: string; spec: ScientificG
     labelEn: 'Math: Quadratic & Derivative',
     spec: {
       chartType: 'function_plot',
-      title: 'Grafik Fungsi f(x) = x^2 - 4x + 3 dan Turunannya f\'(x) = 2x - 4',
-      caption: 'Titik balik minimum berada pada x = 2 di mana f\'(x) = 0.',
+      title: "Grafik Fungsi f(x) = x^2 - 4x + 3 dan Turunannya f'(x) = 2x - 4",
+      caption: "Titik balik minimum berada pada x = 2 di mana f'(x) = 0.",
       xLabel: 'x',
       yLabel: 'y',
       xMin: -1,
@@ -163,10 +171,40 @@ const PRESET_GRAPHS: Array<{ labelId: string; labelEn: string; spec: ScientificG
   },
 ];
 
+function formatVerdictText(
+  verdict: CriticVerdict | undefined,
+  isId: boolean
+): { label: string; colorClass: string } {
+  switch (verdict) {
+    case 'pass':
+      return {
+        label: isId ? 'LULUS' : 'PASS',
+        colorClass: 'text-[#34D399]',
+      };
+    case 'revise':
+      return {
+        label: isId ? 'PERLU PENDALAMAN' : 'NEEDS DEPTH',
+        colorClass: 'text-[#E8A838]',
+      };
+    case 'reject':
+      return {
+        label: isId ? 'TOLAK / REVISI BESAR' : 'MAJOR REVISION',
+        colorClass: 'text-[#F87171]',
+      };
+    case 'unverified':
+    default:
+      return {
+        label: isId ? 'BELUM TERVERIFIKASI' : 'UNVERIFIED',
+        colorClass: 'text-[#94969C]',
+      };
+  }
+}
+
 export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
   studySet,
   uiLang,
   isGenerating,
+  generationProgress,
   isGeneratingMindMap,
   slots,
   activeSlotIndex,
@@ -183,34 +221,110 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<'guide' | 'mindmap' | 'graph_lab'>('guide');
   const [copied, setCopied] = useState(false);
+  const [isAuditOpen, setIsAuditOpen] = useState(false);
+  const [collapsedExamples, setCollapsedExamples] = useState<Record<string, boolean>>({});
   const [openFeynmanBySection, setOpenFeynmanBySection] = useState<Record<number, boolean>>({});
 
   // AI Graph Lab state
+  const [labMode, setLabMode] = useState<'scientific_graph' | 'matrix_sandbox'>('scientific_graph');
   const [graphPrompt, setGraphPrompt] = useState('');
   const [isGraphLoading, setIsGraphLoading] = useState(false);
   const [graphError, setGraphError] = useState<string | null>(null);
   const [labGraph, setLabGraph] = useState<ScientificGraphSpec>(PRESET_GRAPHS[0].spec);
+  const [sandboxMatrix, setSandboxMatrix] = useState<[[number, number], [number, number]]>([
+    [1, 1],
+    [0, 1],
+  ]);
 
   const isId = uiLang === 'id';
   const guide = studySet.studyGuide;
+  const audit = guide?.auditSummary;
+  const revisedSet = new Set(audit?.revisedSectionIndices || []);
+
+  const toggleExample = (key: string) => {
+    setCollapsedExamples((prev) => ({
+      ...prev,
+      [key]: !prev[key],
+    }));
+  };
+
+  const scrollToSection = (sIdx: number) => {
+    const el = document.getElementById(`guide-section-${sIdx}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
 
   const handleCopyMarkdown = async () => {
     if (!guide) return;
-    const md = [
-      `# ${studySet.title}`,
-      '',
-      guide.overview,
-      '',
-      ...guide.sections.flatMap((sec) => [
-        `## ${sec.title}`,
-        sec.summary,
-        '',
-        ...sec.keyPoints.map((p) => `- ${p}`),
-        '',
-      ]),
-    ].join('\n');
+    const lines: string[] = [`# ${studySet.title}`, '', guide.overview, ''];
 
-    await navigator.clipboard.writeText(md);
+    if (guide.conceptConnections && guide.conceptConnections.length > 0) {
+      lines.push(isId ? '## Jembatan Konsep Lintas Bagian' : '## Cross-Concept Bridges');
+      for (const conn of guide.conceptConnections) {
+        lines.push(`- ${conn}`);
+      }
+      lines.push('');
+    }
+
+    guide.sections.forEach((sec, idx) => {
+      lines.push(`## ${String(idx + 1).padStart(2, '0')}. ${sec.title}`, '');
+      lines.push(sec.summary, '');
+
+      if (sec.deepExplanation) {
+        lines.push(`### ${isId ? 'Penjelasan Mendalam' : 'Deep Explanation'}`, sec.deepExplanation, '');
+      }
+
+      if (sec.mechanismOrDerivation && sec.mechanismOrDerivation.length > 0) {
+        lines.push(`### ${isId ? 'Mekanisme / Derivasi Bertahap' : 'Step-by-Step Mechanism'}`);
+        sec.mechanismOrDerivation.forEach((step, sIdx) => {
+          lines.push(`${sIdx + 1}. ${step}`);
+        });
+        lines.push('');
+      }
+
+      if (sec.workedExamples && sec.workedExamples.length > 0) {
+        lines.push(`### ${isId ? 'Contoh Kasus & Pembahasan' : 'Worked Examples'}`);
+        sec.workedExamples.forEach((ex) => {
+          lines.push(`**${ex.title}**`);
+          lines.push(ex.problemOrCase);
+          ex.stepByStepSolution.forEach((st, stIdx) => {
+            lines.push(`${stIdx + 1}. ${st}`);
+          });
+          if (ex.takeaway) {
+            lines.push(`_${isId ? 'Intisari' : 'Takeaway'}: ${ex.takeaway}_`);
+          }
+          lines.push('');
+        });
+      }
+
+      if (sec.commonPitfalls && sec.commonPitfalls.length > 0) {
+        lines.push(`### ${isId ? 'Jebakan Umum & Miskonsepsi' : 'Common Pitfalls'}`);
+        sec.commonPitfalls.forEach((pf) => {
+          lines.push(`- **${isId ? 'Miskonsepsi' : 'Misconception'}:** ${pf.misconception}`);
+          lines.push(`  **${isId ? 'Koreksi' : 'Correction'}:** ${pf.correction}`);
+        });
+        lines.push('');
+      }
+
+      if (sec.keyPoints.length > 0) {
+        lines.push(`### ${isId ? 'Poin Kunci' : 'Key Takeaways'}`);
+        sec.keyPoints.forEach((p) => lines.push(`- ${p}`));
+        lines.push('');
+      }
+
+      if (sec.synthesisNote) {
+        lines.push(`_${isId ? 'Catatan Sintesis' : 'Synthesis'}: ${sec.synthesisNote}_`, '');
+      }
+
+      if (sec.glossary.length > 0) {
+        lines.push(`### ${isId ? 'Glosarium Bab' : 'Chapter Glossary'}`);
+        sec.glossary.forEach((g) => lines.push(`- **${g.term}:** ${g.definition}`));
+        lines.push('');
+      }
+    });
+
+    await navigator.clipboard.writeText(lines.join('\n'));
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -240,6 +354,38 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
     }
   };
 
+  const auditBadgeText = (() => {
+    if (!guide) return null;
+    if (guide.isLocalFallback) {
+      return {
+        label: isId ? 'Cadangan Lokal (Belum Diaudit AI)' : 'Local Fallback (Unaudited)',
+        colorClass: 'text-[#FBBF24]',
+      };
+    }
+    if (!audit) {
+      return {
+        label: isId ? 'Study Guide Klasik (Belum Diaudit 4 Agen)' : 'Legacy Guide (Pre-Council)',
+        colorClass: 'text-[#94969C]',
+      };
+    }
+    if (audit.overallStatus === 'reconciled') {
+      return {
+        label: isId ? 'Diperdalam Dewan 4 Agen' : '4-Agent Reconciled',
+        colorClass: 'text-[#34D399]',
+      };
+    }
+    if (audit.overallStatus === 'pass') {
+      return {
+        label: isId ? 'Terverifikasi 3 Agen' : '3-Agent Verified',
+        colorClass: 'text-[#34D399]',
+      };
+    }
+    return {
+      label: isId ? 'Audit Parsial / Belum Terverifikasi' : 'Partial / Unverified Audit',
+      colorClass: 'text-[#FBBF24]',
+    };
+  })();
+
   return (
     <div className="max-w-5xl mx-auto px-6 py-10 space-y-8">
       {/* Header + Sub-tabs */}
@@ -250,8 +396,8 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
           </h1>
           <p className="text-xs text-[#94969C] mt-1">
             {isId
-              ? 'Panduan Belajar, Peta Konsep Interaktif & Lab Grafik Sains AI'
-              : 'Study Guide, Interactive Mind Map & AI Scientific Graph Lab'}
+              ? 'Study Guide Mendalam, Peta Konsep Interaktif & Lab Grafik Sains AI'
+              : 'Deep Textbook Study Guide, Interactive Mind Map & AI Scientific Graph Lab'}
           </p>
         </div>
 
@@ -260,19 +406,19 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
           <button
             type="button"
             onClick={() => setSubTab('guide')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               subTab === 'guide'
                 ? 'bg-[#17191C] text-[#F4F3EF] border border-[#343840]'
                 : 'text-[#94969C] hover:text-[#F4F3EF]'
             }`}
           >
             <BookOpen className="w-3.5 h-3.5 text-[#E8A838]" />
-            {isId ? 'Ringkasan' : 'Guide'}
+            {isId ? 'Materi & Ringkasan' : 'Study Guide'}
           </button>
           <button
             type="button"
             onClick={() => setSubTab('mindmap')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               subTab === 'mindmap'
                 ? 'bg-[#17191C] text-[#F4F3EF] border border-[#343840]'
                 : 'text-[#94969C] hover:text-[#F4F3EF]'
@@ -284,7 +430,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
           <button
             type="button"
             onClick={() => setSubTab('graph_lab')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               subTab === 'graph_lab'
                 ? 'bg-[#17191C] text-[#F4F3EF] border border-[#343840]'
                 : 'text-[#94969C] hover:text-[#F4F3EF]'
@@ -296,39 +442,54 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
         </div>
       </div>
 
-      {/* TAB 1: RINGKASAN STUDY GUIDE */}
+      {/* TAB 1: STUDY GUIDE MENDALAM */}
       {subTab === 'guide' && (
         <div className="space-y-6">
-          <div className="flex items-center justify-end gap-2.5">
-            {guide && (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {isGenerating && generationProgress ? (
+              <div className="inline-flex items-center gap-2 text-xs text-[#E8A838]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>{generationProgress}</span>
+              </div>
+            ) : (
+              <div />
+            )}
+
+            <div className="flex items-center gap-2.5 ml-auto">
+              {guide && (
+                <button
+                  type="button"
+                  onClick={handleCopyMarkdown}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
+                >
+                  {copied ? (
+                    <Check className="w-3.5 h-3.5 text-[#34D399]" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  {copied ? (isId ? 'Tersalin' : 'Copied') : 'Copy Markdown'}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={handleCopyMarkdown}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
+                disabled={isGenerating}
+                onClick={onGenerateStudyGuide}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
               >
-                {copied ? <Check className="w-3.5 h-3.5 text-[#34D399]" /> : <Copy className="w-3.5 h-3.5" />}
-                {copied ? (isId ? 'Tersalin' : 'Copied') : 'Copy Markdown'}
+                {isGenerating ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <BookOpenCheck className="w-3.5 h-3.5" />
+                )}
+                {guide
+                  ? isId
+                    ? 'Perbarui dengan Dewan Agen'
+                    : 'Regenerate with Agent Council'
+                  : isId
+                  ? 'Buat Study Guide Mendalam'
+                  : 'Generate Deep Study Guide'}
               </button>
-            )}
-            <button
-              type="button"
-              disabled={isGenerating}
-              onClick={onGenerateStudyGuide}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
-            >
-              {isGenerating ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <BookOpenCheck className="w-3.5 h-3.5" />
-              )}
-              {guide
-                ? isId
-                  ? 'Perbarui dengan AI'
-                  : 'Regenerate with AI'
-                : isId
-                ? 'Buat Study Guide AI'
-                : 'Generate AI Study Guide'}
-            </button>
+            </div>
           </div>
 
           {!guide ? (
@@ -341,67 +502,288 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
               </h3>
               <p className="text-sm text-[#94969C] prose-measure mx-auto leading-relaxed">
                 {isId
-                  ? 'Ringkas seluruh materi atau topik Anda menjadi catatan terstruktur, poin kunci, dan glosarium istilah secara otomatis menggunakan Coarena AI.'
-                  : 'Summarize your materials or topic prompt into structured sections, bullet points, and interactive glossary definitions using Coarena AI.'}
+                  ? 'Dewan 4 Agen (Penulis Buku Ajar, Kritikus Kedalaman, Kritikus Pedagogi, dan Editor Utama) akan menyusun penjelasan mendalam tanpa penyederhanaan berlebih, contoh kasus bertahap, jebakan miskonsepsi, dan glosarium.'
+                  : 'A 4-Agent Council (Textbook Author, Depth Critic, Pedagogy Critic, and Chief Editor) will craft deep, rigorous explanations, worked examples, misconception warnings, and chapter glossaries.'}
               </p>
             </div>
           ) : (
             <div className="space-y-6">
-              {/* Executive Overview */}
-              <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-6 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              {/* Executive Overview + Cross-Concept Bridges + Multi-Agent Check & Balance */}
+              <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <h2 className="text-sm font-display font-semibold text-[#E8A838]">
-                    {isId ? 'Ringkasan Eksekutif' : 'Executive Overview'}
+                    {isId ? 'Gambaran Menyeluruh & Sintesis Materi' : 'Executive Synthesis'}
                   </h2>
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums text-[#94969C]">
-                    {guide.isLocalFallback && (
-                      <span className="text-[#FBBF24]">
-                        {isId ? 'Cadangan Lokal' : 'Local Fallback'}
-                      </span>
+
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums text-[#94969C]">
+                    {auditBadgeText && (
+                      <span className={auditBadgeText.colorClass}>{auditBadgeText.label}</span>
                     )}
-                    {guide.architectSlot && (
+                    {guide.sections.length > 0 && (
                       <>
-                        {guide.isLocalFallback && <span aria-hidden="true">·</span>}
+                        <span aria-hidden="true">·</span>
                         <span>
-                          {isId
-                            ? `Arsitek: Slot ${guide.architectSlot}`
-                            : `Architect: Slot ${guide.architectSlot}`}
+                          {guide.sections.length} {isId ? 'Bagian' : 'Sections'}
                         </span>
                       </>
                     )}
                     {guide.checklist && guide.checklist.length > 0 && (
                       <>
-                        {(guide.isLocalFallback || guide.architectSlot) && (
-                          <span aria-hidden="true">·</span>
-                        )}
-                        <span className="text-[#34D399]">
+                        <span aria-hidden="true">·</span>
+                        <span>
                           {guide.checklist.length}{' '}
                           {isId ? 'Topik Checklist' : 'Checklist Topics'}
                         </span>
                       </>
                     )}
+                    {audit && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <button
+                          type="button"
+                          onClick={() => setIsAuditOpen((prev) => !prev)}
+                          className="inline-flex items-center gap-1 text-[#D4D3CE] hover:text-[#E8A838] transition-colors font-sans font-medium whitespace-nowrap"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5 text-[#E8A838]" />
+                          {isId ? 'Detail Dewan Agen' : 'Agent Council Details'}
+                          {isAuditOpen ? (
+                            <ChevronUp className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
+
                 <RichStudyText
                   text={guide.overview}
                   className="text-[15px] text-[#D4D3CE] prose-measure"
                 />
+
+                {guide.conceptConnections && guide.conceptConnections.length > 0 && (
+                  <div className="pt-3 border-t border-[#272A30] space-y-2">
+                    <div className="text-xs font-display font-semibold text-[#F4F3EF]">
+                      {isId ? 'Jembatan Konsep Lintas Bagian' : 'Cross-Concept Bridges'}
+                    </div>
+                    <ul className="space-y-1.5 list-disc pl-5 text-[13px] text-[#D4D3CE] prose-measure leading-relaxed">
+                      {guide.conceptConnections.map((conn, cIdx) => (
+                        <li key={cIdx}>
+                          <RichStudyText text={conn} inlineOnly />
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {isAuditOpen && audit && (
+                  <div className="pt-4 border-t border-[#272A30] space-y-3">
+                    <div className="text-xs font-display font-semibold text-[#F4F3EF]">
+                      {isId
+                        ? 'Log Check & Balance Dewan Study Guide'
+                        : 'Study Guide Multi-Agent Check & Balance'}
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3.5 space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-[#F4F3EF]">
+                            {isId ? 'Agen 1 · Penulis Buku Ajar' : 'Agent 1 · Textbook Author'}
+                          </span>
+                          <span className="font-mono tabular-nums text-[#94969C]">
+                            {audit.authorSlot ? `Slot ${audit.authorSlot}` : 'Lokal'}
+                          </span>
+                        </div>
+                        {audit.authorModel && (
+                          <div className="text-[11px] font-mono text-[#94969C] truncate">
+                            {audit.authorModel}
+                          </div>
+                        )}
+                        <p className="text-xs text-[#D4D3CE] leading-relaxed">
+                          {isId
+                            ? 'Menyusun eksposisi mendalam, mekanisme bertahap, contoh kasus, dan jebakan umum dari materi sumber.'
+                            : 'Drafted deep exposition, step-by-step mechanisms, worked examples, and pitfalls.'}
+                        </p>
+                      </div>
+
+                      <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3.5 space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-[#F4F3EF]">
+                            {isId ? 'Agen 2 · Kritikus Kedalaman' : 'Agent 2 · Depth Critic'}
+                          </span>
+                          <span
+                            className={`font-mono tabular-nums ${
+                              formatVerdictText(audit.depthVerdict, isId).colorClass
+                            }`}
+                          >
+                            {audit.depthCriticSlot ? `Slot ${audit.depthCriticSlot} · ` : ''}
+                            {formatVerdictText(audit.depthVerdict, isId).label}
+                          </span>
+                        </div>
+                        {audit.depthCriticModel && (
+                          <div className="text-[11px] font-mono text-[#94969C] truncate">
+                            {audit.depthCriticModel}
+                          </div>
+                        )}
+                        <p className="text-xs text-[#D4D3CE] leading-relaxed">
+                          {audit.depthNote ||
+                            (isId
+                              ? 'Memeriksa ketepatan konsep terhadap materi asli serta mencegah penyederhanaan berlebih.'
+                              : 'Audited technical rigor and source fidelity to prevent oversimplification.')}
+                        </p>
+                      </div>
+
+                      <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3.5 space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-[#F4F3EF]">
+                            {isId ? 'Agen 3 · Kritikus Pedagogi' : 'Agent 3 · Pedagogy Critic'}
+                          </span>
+                          <span
+                            className={`font-mono tabular-nums ${
+                              formatVerdictText(audit.pedagogyVerdict, isId).colorClass
+                            }`}
+                          >
+                            {audit.pedagogyCriticSlot ? `Slot ${audit.pedagogyCriticSlot} · ` : ''}
+                            {formatVerdictText(audit.pedagogyVerdict, isId).label}
+                          </span>
+                        </div>
+                        {audit.pedagogyCriticModel && (
+                          <div className="text-[11px] font-mono text-[#94969C] truncate">
+                            {audit.pedagogyCriticModel}
+                          </div>
+                        )}
+                        <p className="text-xs text-[#D4D3CE] leading-relaxed">
+                          {audit.pedagogyNote ||
+                            (isId
+                              ? 'Memastikan contoh kasus jelas, miskonsepsi dibahas tajam, dan rumus/tabel mudah dipelajari.'
+                              : 'Verified clarity of worked examples, misconception warnings, and glossary quality.')}
+                        </p>
+                      </div>
+
+                      <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3.5 space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-[#F4F3EF]">
+                            {isId ? 'Agen 4 · Editor Utama' : 'Agent 4 · Chief Editor'}
+                          </span>
+                          <span
+                            className={`font-mono tabular-nums ${
+                              audit.reconcilerDecision === 'reconciled' ||
+                              audit.reconcilerDecision === 'not_required'
+                                ? 'text-[#34D399]'
+                                : 'text-[#FBBF24]'
+                            }`}
+                          >
+                            {audit.reconcilerSlot ? `Slot ${audit.reconcilerSlot} · ` : ''}
+                            {audit.reconcilerDecision === 'reconciled'
+                              ? isId
+                                ? 'DIPERDALAM'
+                                : 'RECONCILED'
+                              : audit.reconcilerDecision === 'not_required'
+                              ? isId
+                                ? 'SEPAKAT LANGSUNG'
+                                : 'NOT NEEDED'
+                              : isId
+                              ? 'TERTUNDA'
+                              : 'UNVERIFIED'}
+                          </span>
+                        </div>
+                        {audit.reconcilerModel && (
+                          <div className="text-[11px] font-mono text-[#94969C] truncate">
+                            {audit.reconcilerModel}
+                          </div>
+                        )}
+                        <p className="text-xs text-[#D4D3CE] leading-relaxed">
+                          {audit.reconcilerNote}
+                          {audit.revisedSectionIndices && audit.revisedSectionIndices.length > 0
+                            ? ` (${isId ? 'Bagian diperdalam:' : 'Deepened sections:'} ${audit.revisedSectionIndices
+                                .map((idx) => String(idx + 1).padStart(2, '0'))
+                                .join(', ')})`
+                            : ''}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* Hairline-divided Guide Sections */}
+              {/* Quick Section Jump Index (Table of Contents) */}
+              {guide.sections.length > 1 && (
+                <nav
+                  aria-label={isId ? 'Daftar Isi Study Guide' : 'Study Guide Contents'}
+                  className="rounded-xl bg-[#17191C] border border-[#272A30] p-5 space-y-3"
+                >
+                  <div className="text-xs font-display font-semibold text-[#94969C]">
+                    {isId ? 'Daftar Bagian Materi (Klik untuk Lompat)' : 'Chapter Index (Jump to Section)'}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {guide.sections.map((sec, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => scrollToSection(idx)}
+                        className="flex items-baseline gap-2 text-left px-3 py-2 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/50 transition-colors"
+                      >
+                        <span className="font-mono tabular-nums text-xs text-[#E8A838] shrink-0">
+                          {String(idx + 1).padStart(2, '0')}.
+                        </span>
+                        <span className="text-xs text-[#D4D3CE] truncate">{sec.title}</span>
+                      </button>
+                    ))}
+                  </div>
+                </nav>
+              )}
+
+              {/* Hairline-divided Deep Guide Sections */}
               <div className="rounded-xl bg-[#17191C] border border-[#272A30] divide-y divide-[#272A30]">
                 {guide.sections.map((section, sIdx) => {
                   const feynmanOpen = Boolean(openFeynmanBySection[sIdx]);
                   const sectionKey = `guide-sec-${sIdx}-${section.title.slice(0, 32)}`;
+                  const wasReconciled = revisedSet.has(sIdx);
+                  const feynmanContext = [
+                    section.summary,
+                    section.deepExplanation || '',
+                    section.keyPoints.join('\n'),
+                  ]
+                    .filter(Boolean)
+                    .join('\n\n');
+
                   return (
-                    <section key={sIdx} className="p-6 space-y-3.5">
+                    <section
+                      id={`guide-section-${sIdx}`}
+                      key={sIdx}
+                      className="p-6 sm:p-7 space-y-5 scroll-mt-6"
+                    >
+                      {/* Section Header */}
                       <div className="flex flex-wrap items-start justify-between gap-3">
-                        <h3 className="text-lg font-display font-semibold text-[#F4F3EF]">
-                          <span className="font-mono text-[#E8A838] mr-2">
-                            {String(sIdx + 1).padStart(2, '0')}.
-                          </span>
-                          <RichStudyText text={section.title} inlineOnly />
-                        </h3>
+                        <div className="space-y-1">
+                          <h3 className="text-lg font-display font-semibold text-[#F4F3EF]">
+                            <span className="font-mono tabular-nums text-[#E8A838] mr-2">
+                              {String(sIdx + 1).padStart(2, '0')}.
+                            </span>
+                            <RichStudyText text={section.title} inlineOnly />
+                          </h3>
+                          {(wasReconciled || section.sourcePageNumber) && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums text-[#94969C]">
+                              {wasReconciled && (
+                                <span className="text-[#34D399]">
+                                  {isId
+                                    ? 'Diperdalam oleh Editor Utama (Agen 4)'
+                                    : 'Deepened by Chief Editor (Agent 4)'}
+                                </span>
+                              )}
+                              {wasReconciled && section.sourcePageNumber && (
+                                <span aria-hidden="true">·</span>
+                              )}
+                              {section.sourcePageNumber && (
+                                <span>
+                                  {isId
+                                    ? `Acuan Hal. ${section.sourcePageNumber}`
+                                    : `Source Page ${section.sourcePageNumber}`}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
 
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
                           {studySet.materials.length > 0 && onOpenGrounding && (
@@ -417,7 +799,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                                   keywords: [section.title, ...section.keyPoints.slice(0, 2)],
                                 })
                               }
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[11px] font-medium text-[#E8A838] transition-colors"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[11px] font-medium text-[#E8A838] transition-colors whitespace-nowrap"
                             >
                               <FileSearch className="w-3.5 h-3.5" />
                               {isId ? 'Cek Halaman Materi' : 'Check Source Page'}
@@ -431,7 +813,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                                 [sIdx]: !prev[sIdx],
                               }))
                             }
-                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors whitespace-nowrap ${
                               feynmanOpen
                                 ? 'bg-[#34D399]/15 border-[#34D399]/60 text-[#34D399]'
                                 : 'bg-[#0E0F11] hover:bg-[#1E2025] border-[#272A30] text-[#D4D3CE] hover:text-[#34D399]'
@@ -443,19 +825,238 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                         </div>
                       </div>
 
-                      <div className="text-sm text-[#D4D3CE] prose-measure">
+                      {/* Orientation Summary */}
+                      <div className="text-[15px] text-[#F4F3EF]/90 prose-measure leading-relaxed">
                         <GlossaryText text={section.summary} terms={section.glossary} />
                       </div>
-                      <ul className="space-y-2.5 pt-1 list-disc pl-5 text-sm text-[#D4D3CE] leading-relaxed prose-measure">
-                        {section.keyPoints.map((pt, pIdx) => (
-                          <li key={pIdx}>
-                            <GlossaryText text={pt} terms={section.glossary} />
-                          </li>
-                        ))}
-                      </ul>
+
+                      {/* Deep Textbook Exposition */}
+                      {section.deepExplanation && (
+                        <div className="space-y-2 pt-1">
+                          <div className="text-xs font-display font-semibold text-[#E8A838]">
+                            {isId ? 'Penjelasan Mendalam & Mekanisme Inti' : 'In-Depth Explanation'}
+                          </div>
+                          <div className="text-sm text-[#D4D3CE] prose-measure">
+                            <GlossaryText text={section.deepExplanation} terms={section.glossary} />
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Ordered Mechanism or Derivation Steps */}
+                      {section.mechanismOrDerivation && section.mechanismOrDerivation.length > 0 && (
+                        <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-4 space-y-2.5">
+                          <div className="text-xs font-display font-semibold text-[#F4F3EF]">
+                            {isId
+                              ? 'Alur Mekanisme / Penurunan Bertahap'
+                              : 'Step-by-Step Mechanism & Derivation'}
+                          </div>
+                          <ol className="space-y-2">
+                            {section.mechanismOrDerivation.map((step, stIdx) => (
+                              <li
+                                key={stIdx}
+                                className="flex items-start gap-3 text-sm text-[#D4D3CE] leading-relaxed"
+                              >
+                                <span className="font-mono tabular-nums text-xs text-[#E8A838] pt-0.5 shrink-0">
+                                  {String(stIdx + 1).padStart(2, '0')}
+                                </span>
+                                <div className="min-w-0 flex-1 prose-measure">
+                                  <GlossaryText text={step} terms={section.glossary} />
+                                </div>
+                              </li>
+                            ))}
+                          </ol>
+                        </div>
+                      )}
+
+                      {/* Worked Examples / Case Walkthroughs */}
+                      {section.workedExamples && section.workedExamples.length > 0 && (
+                        <div className="space-y-3">
+                          <div className="text-xs font-display font-semibold text-[#F4F3EF]">
+                            {isId
+                              ? 'Contoh Penerapan & Pembahasan Langkah demi Langkah'
+                              : 'Worked Examples & Step-by-Step Walkthroughs'}
+                          </div>
+                          <div className="space-y-3">
+                            {section.workedExamples.map((ex, exIdx) => {
+                              const exKey = `${sIdx}-${exIdx}`;
+                              const isCollapsed = Boolean(collapsedExamples[exKey]);
+                              return (
+                                <div
+                                  key={exIdx}
+                                  className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-4 space-y-3"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="text-sm font-display font-semibold text-[#E8A838]">
+                                      <RichStudyText text={ex.title} inlineOnly />
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleExample(exKey)}
+                                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[#94969C] hover:text-[#F4F3EF] transition-colors whitespace-nowrap"
+                                    >
+                                      {isCollapsed
+                                        ? isId
+                                          ? 'Buka Pembahasan'
+                                          : 'Show Walkthrough'
+                                        : isId
+                                        ? 'Tutup Pembahasan'
+                                        : 'Hide Walkthrough'}
+                                      {isCollapsed ? (
+                                        <ChevronDown className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <ChevronUp className="w-3.5 h-3.5" />
+                                      )}
+                                    </button>
+                                  </div>
+
+                                  <div className="text-sm text-[#F4F3EF] prose-measure">
+                                    <GlossaryText text={ex.problemOrCase} terms={section.glossary} />
+                                  </div>
+
+                                  {!isCollapsed && (
+                                    <div className="pt-2 border-t border-[#272A30] space-y-2.5">
+                                      {ex.stepByStepSolution.length > 0 && (
+                                        <ol className="space-y-2">
+                                          {ex.stepByStepSolution.map((step, stIdx) => (
+                                            <li
+                                              key={stIdx}
+                                              className="flex items-start gap-2.5 text-sm text-[#D4D3CE] leading-relaxed"
+                                            >
+                                              <span className="font-mono tabular-nums text-xs text-[#34D399] pt-0.5 shrink-0">
+                                                {stIdx + 1}.
+                                              </span>
+                                              <div className="min-w-0 flex-1 prose-measure">
+                                                <GlossaryText text={step} terms={section.glossary} />
+                                              </div>
+                                            </li>
+                                          ))}
+                                        </ol>
+                                      )}
+                                      {ex.takeaway && (
+                                        <div className="text-xs text-[#34D399] prose-measure pt-1">
+                                          <strong className="font-semibold">
+                                            {isId ? 'Intisari Kasus: ' : 'Key Takeaway: '}
+                                          </strong>
+                                          <GlossaryText
+                                            text={ex.takeaway}
+                                            terms={section.glossary}
+                                            inlineOnly
+                                          />
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Common Pitfalls & Boundary Conditions */}
+                      {section.commonPitfalls && section.commonPitfalls.length > 0 && (
+                        <div className="space-y-2.5">
+                          <div className="inline-flex items-center gap-1.5 text-xs font-display font-semibold text-[#FBBF24]">
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                            {isId
+                              ? 'Jebakan Umum, Batasan & Miskonsepsi'
+                              : 'Common Pitfalls & Boundary Conditions'}
+                          </div>
+                          <div className="space-y-2.5">
+                            {section.commonPitfalls.map((pf, pfIdx) => (
+                              <div
+                                key={pfIdx}
+                                className="grid grid-cols-1 md:grid-cols-2 gap-3 rounded-lg bg-[#0E0F11] border border-[#272A30] p-4"
+                              >
+                                <div className="space-y-1">
+                                  <div className="text-[11px] font-semibold text-[#F87171]">
+                                    {isId ? 'Miskonsepsi yang Sering Terjadi' : 'Common Misconception'}
+                                  </div>
+                                  <div className="text-xs text-[#D4D3CE] leading-relaxed">
+                                    <GlossaryText text={pf.misconception} terms={section.glossary} />
+                                  </div>
+                                </div>
+                                <div className="space-y-1 md:border-l md:border-[#272A30] md:pl-3">
+                                  <div className="text-[11px] font-semibold text-[#34D399]">
+                                    {isId ? 'Pemahaman & Syarat Tepat' : 'Exact Rule & Correction'}
+                                  </div>
+                                  <div className="text-xs text-[#D4D3CE] leading-relaxed">
+                                    <GlossaryText text={pf.correction} terms={section.glossary} />
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Key Takeaways */}
+                      {section.keyPoints.length > 0 && (
+                        <div className="space-y-2">
+                          <div className="text-xs font-display font-semibold text-[#94969C]">
+                            {isId ? 'Poin Kunci Penguasaan' : 'Core Takeaways'}
+                          </div>
+                          <ul className="space-y-2 list-disc pl-5 text-sm text-[#D4D3CE] leading-relaxed prose-measure">
+                            {section.keyPoints.map((pt, pIdx) => (
+                              <li key={pIdx}>
+                                <GlossaryText text={pt} terms={section.glossary} />
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {/* Synthesis Note */}
+                      {section.synthesisNote && (
+                        <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] px-4 py-3 text-xs text-[#D4D3CE] leading-relaxed prose-measure">
+                          <strong className="text-[#E8A838] font-semibold">
+                            {isId ? 'Sintesis & Keterkaitan Materi: ' : 'Synthesis Note: '}
+                          </strong>
+                          <GlossaryText
+                            text={section.synthesisNote}
+                            terms={section.glossary}
+                            inlineOnly
+                          />
+                        </div>
+                      )}
+
+                      {/* Chapter Glossary */}
+                      {section.glossary && section.glossary.length > 0 && (
+                        <div className="pt-2 space-y-2">
+                          <div className="text-xs font-display font-semibold text-[#94969C]">
+                            {isId ? 'Glosarium Istilah Bab Ini' : 'Chapter Glossary'}
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            {section.glossary.map((termItem, gIdx) => (
+                              <div
+                                key={gIdx}
+                                className="rounded-lg bg-[#0E0F11] border border-[#272A30] px-3.5 py-2.5 space-y-0.5"
+                              >
+                                <div className="text-xs font-semibold text-[#E8A838]">
+                                  {termItem.term}
+                                </div>
+                                <div className="text-xs text-[#D4D3CE] leading-relaxed">
+                                  <RichStudyText text={termItem.definition} inlineOnly />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
                       {section.visualGraph && (
                         <div className="pt-2">
                           <ScientificGraphRenderer spec={section.visualGraph} uiLang={uiLang} />
+                        </div>
+                      )}
+
+                      {section.matrixVisual && (
+                        <div className="pt-2">
+                          <MatrixVisualPanel
+                            spec={section.matrixVisual}
+                            isAnswered={true}
+                            uiLang={uiLang}
+                          />
                         </div>
                       )}
 
@@ -465,7 +1066,7 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                             studySet={studySet}
                             sessionKey={sectionKey}
                             topicTitle={section.title}
-                            conceptContext={`${section.summary}\n${section.keyPoints.join('\n')}`}
+                            conceptContext={feynmanContext}
                             sourceMaterialId={section.sourceMaterialId}
                             sourcePageNumber={section.sourcePageNumber}
                             sourceExcerpt={section.sourceExcerpt}
@@ -514,78 +1115,120 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
         />
       )}
 
-      {/* TAB 3: LAB GRAFIK SAINS AI */}
+      {/* TAB 3: LAB GRAFIK SAINS & SANDBOX MATRIKS */}
       {subTab === 'graph_lab' && (
         <div className="space-y-6">
-          <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-6 space-y-4">
-            <div className="prose-measure">
-              <h2 className="text-base font-display font-semibold text-[#F4F3EF]">
-                {isId
-                  ? 'Generator Grafik Matematika, Fisika, Kimia & Biologi'
-                  : 'AI Scientific Graph & Function Plotter'}
-              </h2>
-              <p className="text-xs text-[#94969C] mt-1 leading-relaxed">
-                {isId
-                  ? 'Ketik persamaan atau fenomena sains yang ingin divisualisasikan — AI menyusun kode grafik interaktif yang dapat Anda inspeksi, edit langsung, dan unduh sebagai SVG.'
-                  : 'Describe any math function or scientific curve — AI writes live editable plotting code rendered cleanly as interactive SVG.'}
-              </p>
-            </div>
-
-            <form onSubmit={handleGenerateGraph} className="flex flex-col sm:flex-row gap-2.5">
-              <input
-                type="text"
-                value={graphPrompt}
-                onChange={(e) => setGraphPrompt(e.target.value)}
-                placeholder={
-                  isId
-                    ? 'Contoh: Diagram Kartesius garis y = 2x - 3 dan titik A(-4,5), atau gelombang teredam y = exp(-0.2*x)*sin(3*x)...'
-                    : 'e.g., Cartesian plane for y = 2x - 3 with point A(-4,5), or damped wave y = exp(-0.2*x)*sin(3*x)...'
-                }
-                className="flex-1 rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-4 py-2.5 text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={isGraphLoading || !graphPrompt.trim()}
-                className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                {isGraphLoading ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <LineChart className="w-4 h-4" />
-                )}
-                {isId ? 'Buat Grafik AI' : 'Plot with AI'}
-              </button>
-            </form>
-
-            {graphError && (
-              <p className="text-xs text-[#F87171]">{graphError}</p>
-            )}
-
-            {/* Quick Presets */}
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <span className="text-[11px] text-[#94969C]">
-                {isId ? 'Contoh cepat:' : 'Quick presets:'}
-              </span>
-              {PRESET_GRAPHS.map((preset, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => setLabGraph(preset.spec)}
-                  className="px-3 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[11px] text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors"
-                >
-                  {isId ? preset.labelId : preset.labelEn}
-                </button>
-              ))}
-            </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setLabMode('scientific_graph')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                labMode === 'scientific_graph'
+                  ? 'bg-[#17191C] border-[#E8A838] text-[#F4F3EF]'
+                  : 'bg-[#0E0F11] border-[#272A30] text-[#94969C] hover:text-[#F4F3EF]'
+              }`}
+            >
+              {isId ? 'Plotter Grafik AI' : 'AI Function & Science Plotter'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLabMode('matrix_sandbox')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                labMode === 'matrix_sandbox'
+                  ? 'bg-[#17191C] border-[#E8A838] text-[#F4F3EF]'
+                  : 'bg-[#0E0F11] border-[#272A30] text-[#94969C] hover:text-[#F4F3EF]'
+              }`}
+            >
+              {isId ? 'Sandbox Transformasi Matriks 2×2' : '2×2 Matrix Transform Sandbox'}
+            </button>
           </div>
 
-          <ScientificGraphRenderer
-            key={labGraph.title}
-            spec={labGraph}
-            uiLang={uiLang}
-            editable
-            onSpecChange={setLabGraph}
-          />
+          {labMode === 'matrix_sandbox' ? (
+            <MatrixVisualPanel
+              spec={{
+                kind: 'matrix_transform',
+                title: isId
+                  ? 'Eksplorasi Interaktif Transformasi Linear & Determinan 2×2'
+                  : 'Interactive 2×2 Linear Transformation & Determinant Explorer',
+                matrix: sandboxMatrix,
+                determinant: determinant(sandboxMatrix),
+              }}
+              isAnswered={true}
+              uiLang={uiLang}
+              interactiveSandbox={true}
+              onChangeSandboxMatrix={setSandboxMatrix}
+            />
+          ) : (
+            <>
+              <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-6 space-y-4">
+                <div className="prose-measure">
+                  <h2 className="text-base font-display font-semibold text-[#F4F3EF]">
+                    {isId
+                      ? 'Generator Grafik Matematika, Fisika, Kimia & Biologi'
+                      : 'AI Scientific Graph & Function Plotter'}
+                  </h2>
+                  <p className="text-xs text-[#94969C] mt-1 leading-relaxed">
+                    {isId
+                      ? 'Ketik persamaan atau fenomena sains yang ingin divisualisasikan — AI menyusun kode grafik interaktif yang dapat Anda inspeksi, edit langsung, dan unduh sebagai SVG.'
+                      : 'Describe any math function or scientific curve — AI writes live editable plotting code rendered cleanly as interactive SVG.'}
+                  </p>
+                </div>
+
+                <form onSubmit={handleGenerateGraph} className="flex flex-col sm:flex-row gap-2.5">
+                  <input
+                    type="text"
+                    value={graphPrompt}
+                    onChange={(e) => setGraphPrompt(e.target.value)}
+                    placeholder={
+                      isId
+                        ? 'Contoh: Diagram Kartesius garis y = 2x - 3 dan titik A(-4,5), atau gelombang teredam y = exp(-0.2*x)*sin(3*x)...'
+                        : 'e.g., Cartesian plane for y = 2x - 3 with point A(-4,5), or damped wave y = exp(-0.2*x)*sin(3*x)...'
+                    }
+                    className="flex-1 rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-4 py-2.5 text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isGraphLoading || !graphPrompt.trim()}
+                    className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {isGraphLoading ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <LineChart className="w-4 h-4" />
+                    )}
+                    {isId ? 'Buat Grafik AI' : 'Plot with AI'}
+                  </button>
+                </form>
+
+                {graphError && <p className="text-xs text-[#F87171]">{graphError}</p>}
+
+                {/* Quick Presets */}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <span className="text-[11px] text-[#94969C]">
+                    {isId ? 'Contoh cepat:' : 'Quick presets:'}
+                  </span>
+                  {PRESET_GRAPHS.map((preset, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => setLabGraph(preset.spec)}
+                      className="px-3 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[11px] text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors"
+                    >
+                      {isId ? preset.labelId : preset.labelEn}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <ScientificGraphRenderer
+                key={labGraph.title}
+                spec={labGraph}
+                uiLang={uiLang}
+                editable
+                onSpecChange={setLabGraph}
+              />
+            </>
+          )}
         </div>
       )}
     </div>

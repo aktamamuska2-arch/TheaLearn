@@ -1,7 +1,7 @@
 # TheaLearn — Blueprint Sistem, PRD & Evaluasi Menyeluruh
 
 > **Dokumen Hidup (Living Document)**  
-> **Terakhir diperbarui:** 29 November 2026  
+> **Terakhir diperbarui:** 30 November 2026  
 > **Lokasi file:** `/DOKUMENTASI_SISTEM_PRD.md`  
 > **Tujuan:** Menjadi panduan lengkap dalam bahasa manusia agar pemilik/pengembang aplikasi dapat memahami seluruh konteks, fitur, mekanisme internal, arsitektur AI, penyimpanan data, hingga hasil evaluasi jujur sistem saat ini beserta roadmap perbaikannya. Setiap perubahan besar pada sistem wajib dicatat di bagian **Log Pembaruan** pada akhir dokumen ini.
 
@@ -16,10 +16,13 @@ Masalah utama aplikasi belajar AI pada umumnya adalah:
 2. **Format berantakan di layar manusia**: tabel terlipat sebaris, simbol matematika/kimia mentah (`->`, `M/s` miring), atau paragraf menumpuk tanpa jeda.
 3. **Kelelahan kuota API (Rate Limit 429/402)**: proses terhenti total ketika 1 API key habis limit.
 4. **Belajar pasif & hafalan dangkal**: tidak ada kalibrasi kedalaman berpikir (Bloom/Likert), tidak ada bukti halaman PDF asli, dan kesalahan tidak dilacak menjadi penguatan terarah.
+5. **Waktu tunggu memblokir antarmuka (*latency fatigue*)**: menunggu seluruh paket soal, audit berulang, dan acuan silabus selesai secara sekuensial merusak suasana belajar pengguna.
 
 **Jawaban TheaLearn:**
 - Menggunakan hingga **6 API Key Coarena paralel** dengan **rotasi failover otomatis** + pembagian peran **6 Agen Heterogen (Check & Balance)**.
+- **Arsitektur Zero-Wait & Streaming Progresif**: Soal batch pertama (2 soal) langsung disajikan untuk dikerjakan dalam hitungan detik tanpa memblokir layar, sementara sisa soal, prefetch latar belakang, dan Arsitek Silabus diproses paralel.
 - Memadukan **LLM dengan Mesin Deterministik** (khususnya Kimia & Bahasa Inggris + Parser Matematika aman) sehingga hitungan rumus, tata bahasa, dan grafik selalu terverifikasi oleh kode.
+- **Integritas Fail-Closed & Cek Buta**: Kunci jawaban tidak pernah dibocorkan ke penilai, kegagalan jaringan/output menghasilkan status `unverified` (bukan lolos), dan koreksi Arbitrator wajib melewati verifikasi buta ulang oleh Kritikus Ilmu.
 - Menyediakan **Source Grounding berdampingan** dengan berkas PDF asli yang tersimpan lokal di **IndexedDB**, **Mode Feynman AI**, serta **Mochi si Slime Lab** sebagai teman belajar berfisika.
 
 ---
@@ -60,19 +63,19 @@ Seluruh data pengguna disimpan **100% lokal di browser** (tanpa database cloud a
   3. *Tier 3 Adaptive Split-Batch Halving*: batch gagal dipecah menjadi sub-batch lebih kecil dengan `leanMode`.
   4. *Tier 4 Deterministic Local Fallback* (`localFallback.ts`): jika seluruh API gagal/offline, soal tetap tersusun secara lokal dari isi materi pengguna.
 
-### 3.2 Pembagian Peran 6 Agen Heterogen (`src/constants/agentRoles.ts`)
-Alih-alih satu AI memonopoli seluruh proses, seluruh 6 slot API dibagi menjadi **tim pengawasan lintas dimensi**. Sistem bekerja di **semua level Likert (1–6)** dan **semua tipe soal**:
+### 3.2 Pembagian Peran 6 Agen Heterogen & Formasi Default 3 Model (`src/constants/agentRoles.ts`)
+Alih-alih satu AI memonopoli seluruh proses atau menggunakan satu model tunggal yang rentan bias homogen dan rate limit, sistem mengaktifkan **formasi default 3 model komplementer** lintas 6 slot peran:
 
-| Slot Ideal | Peran Agen | Dimensi Tugas & Pengawasan |
-|---|---|---|
-| **Slot 1** | **Syllabus Architect** (`architect`) | Memetakan isi materi & halaman PDF menjadi silabus terstruktur (*Checklist Acuan*), lalu memilih target konsep yang belum dikuasai sebelum pembuatan soal. |
-| **Slot 2** | **Question Builder** (`builder`) | Mengonstruksi soal interaktif, variasi stimulus, opsi pengecoh, grafik/visual, serta langkah penyelesaian awal. Jika soal > 4, Builder bisa memecah worker paralel lintas slot sehat. |
-| **Slot 3** | **Adversarial Substance Critic** (`substance_critic`) | *Berjalan paralel.* Menjawab soal secara **buta** (tanpa melihat kunci Builder), mencoba **membela setiap opsi pengecoh** untuk mencari ambiguitas, dan memeriksa kesesuaian fakta dengan materi asli. |
-| **Slot 4** | **Bloom & Distractor Psychometrician** (`psychometric_critic`) | *Berjalan paralel.* Mengaudit sisi pedagogis: apakah soal benar-benar sedalam target **Likert 1–6**, apakah ada **kebocoran petunjuk** (mis. opsi benar jauh lebih panjang), dan apakah pengecoh berbasis miskonsepsi nyata. |
-| **Slot 5** | **Human-Eye Editorial & Layout Critic** (`editorial_critic`) | *Berjalan paralel.* Menerima **pratinjau tampilan layar manusia** (`buildHumanScreenPreview`) + laporan dari Linter Lokal, lalu memoles jeda paragraf, kalimat perintah yang bertumpuk, dan membuang redundansi tanpa mengubah angka/konsep. |
-| **Slot 6** | **Arbitrator & Final Reconciler** (`arbitrator`) | Menjadi hakim akhir. Menimbang laporan 3 kritikus, menyinkronkan ulang `correctIndex`, `options`, `solutionSteps`, dan `explanationBullets` jika direvisi agar tidak saling bertentangan, atau mengeluarkan putusan `reject` agar soal dibuat ulang oleh Builder (Slot 2) dengan catatan kesalahan eksplisit. |
+| Slot Ideal | Peran Agen | Model Default Coarena | Dimensi Tugas & Karakter Model |
+|---|---|---|---|
+| **Slot 1** | **Syllabus Architect** (`architect`) | `gemini-3-8-flash` | *Massive context window & low latency* untuk memetakan dokumen panjang menjadi silabus terstruktur (*Checklist Acuan*). |
+| **Slot 2** | **Question Builder** (`builder`) | `gpt-6-luna` | Menghasilkan studi kasus naratif yang luwes, instruksi terstruktur kaya, variasi stimulus, dan langkah awal. |
+| **Slot 3** | **Adversarial Substance Critic** (`substance_critic`) | `deepseek-v4-1-flash-1017` | *Berjalan paralel & buta.* Logika eksak kuat untuk memverifikasi hukum alam, rumus kimia/matematika, dan membela opsi pengecoh tanpa kompromi. |
+| **Slot 4** | **Bloom & Distractor Psychometrician** (`psychometric_critic`) | `gemini-3-8-flash` | *Berjalan paralel.* Kecepatan tinggi dalam mengaudit sisi pedagogis: kedalaman Likert 1–6, kebocoran petunjuk, dan validitas pengecoh. |
+| **Slot 5** | **Human-Eye Editorial & Layout Critic** (`editorial_critic`) | `deepseek-v4-1-flash-1017` | *Berjalan paralel.* Menerima pratinjau layar manusia, memoles jeda paragraf, merapikan tabel Markdown, dan KaTeX matematika. |
+| **Slot 6** | **Arbitrator & Final Reconciler** (`arbitrator`) | `gpt-6-luna` | Kematangan *instruction-following* untuk menimbang argumen dua pihak, mendamaikan sengketa, dan sinkronisasi kunci jawaban. |
 
-> **Catatan Distribusi Cerdas:** Jika seluruh 6 API key aktif, setiap peran terkunci di slot khususnya masing-masing (1–6). Jika hanya tersedia 2–5 key sehat, router `resolveSixRoleAssignments` mendistribusikan peran secara *round-robin* dan berusaha memisahkan slot **Builder** dari slot **Critic/Arbitrator** agar pengawasan tetap independen.
+> **Catatan Distribusi Cerdas:** Jika seluruh 6 API key aktif, setiap peran terkunci di slot khususnya masing-masing (1–6). Jika hanya tersedia 1–5 key sehat, router `resolveSixRoleAssignments` tetap menugaskan model default spesialis perannya masing-masing karena 1 key Coarena dapat memanggil model apa pun, sekaligus memisahkan slot **Builder** dari slot **Critic/Arbitrator** agar pengawasan tetap independen. Tombol **Formasi 3-Model Ideal** di modal API Keys memungkinkan pengguna mereset atau menerapkan formasi ini kapan saja dalam satu klik.
 
 ### 3.3 Pembersih Tata Letak Deterministik (`src/utils/questionLayoutLinter.ts` + `mathFormat.ts`)
 Sebelum menyentuh mata pengguna (dan juga diterapkan saat render soal lama di `SmartStudyView` & `TestView`), mesin linter lokal otomatis:
@@ -85,9 +88,23 @@ Sebelum menyentuh mata pengguna (dan juga diterapkan saat render soal lama di `S
 Pengguna dapat membuka drawer **Alur Reasoning** di pojok kanan bawah kapan saja untuk memantau:
 1. **Formasi 6 Agen Heterogen**: daftar langsung slot & model yang sedang memegang peran 1–6.
 2. **Stream Berpikir AI Langsung**: token penalaran `<think>` / streaming JSON real-time per slot.
-3. **Timeline Audit Multi-Agen**: jejak tiap tahap (`1. Arsitek` → `2. Builder` → `Pembersih Tata Letak` → `3–5. Kritikus Paralel` → `6. Arbitrator`) lengkap dengan badge putusan (`LULUS`, `REVISI`, `TOLAK`, `DIBERSIHKAN`) dan latensi.
-4. **Reasoning Soal Aktif (`auditSummary`)**: kartu rincian per soal yang menampilkan siapa Builder-nya, perbaikan tata letak otomatis apa yang dilakukan, catatan masing-masing dari 3 kritikus, hingga putusan akhir Arbitrator.
-5. **Skor Kesehatan & Latensi `(Slot, Model)`**: tabel performa tiap kombinasi key dan model.
+3. **Timeline Audit Multi-Agen**: jejak tiap tahap (`1. Arsitek` → `2. Builder` → `Pembersih Tata Letak` → `3–5. Kritikus Paralel` → `6. Arbitrator` → `Cek Buta Pasca-Rekonsiliasi`) lengkap dengan badge putusan (`LULUS`, `REVISI`, `DIREKONSILIASI`, `TOLAK`, `DIBERSIHKAN`) dan latensi.
+4. **Reasoning Soal Aktif (`auditSummary`)**: kartu rincian per soal yang menampilkan siapa Builder-nya, perbaikan tata letak otomatis apa yang dilakukan, catatan masing-masing dari 3 kritikus, putusan Arbitrator, dan hasil cek buta pasca-rekonsiliasi.
+5. **Skor Kesehatan & Latensi `(Slot, Model)`**: tabel performa tiap kombinasi key dan model, lengkap dengan kolom **Audit OK** yang menghitung reputasi kualitas soal builder `(passRate - 0.7) * 0.55 - rejectRate * 0.45`.
+
+### 3.5 Zero-Wait Streaming & Latensi Minimum (`coarenaService.ts` & `App.tsx`)
+Untuk mencegah kebosanan menunggu (*loading spinners*), pipeline pembuatan soal dirombak menjadi:
+- **Sub-Batch Cepat (TTQ Minimum):** Permintaan $\ge 3$ soal otomatis memecah 2 soal pertama ke worker awal. Begitu 2 soal ini selesai diaudit, callback `onBatchReady` langsung menyuntikkannya ke layar pengguna. Pengguna dapat langsung membaca dan menjawab soal #1 sementara sisa sub-batch diproses di latar belakang.
+- **Arsitek Silabus Paralel:** Jika acuan materi belum dibuat, `generateStudyGuide` dijalankan secara *asynchronous* bersamaan dengan pembuatan soal tanpa menghalangi batch pertama.
+- **Mode Ujian Streaming:** Pada tab **Test**, sesi ujian langsung berstatus *running* begitu batch awal siap, sementara soal lanjutan dialirkan langsung ke peta navigasi nomor (*Question Map*).
+- **Prefetch Spekulatif Agresif:** Ketika soal belum terjawab di Smart Study tersisa $< 5$, sistem secara diam-diam mem-prefetch sub-batch baru dari slot sehat. Tab sekitar (*Materials, Study Guide, Bank Salah*) juga melakukan *pre-warming* saat sisa $< 2$.
+- **Silent Background Auto-Reauditor:** Soal non-fallback yang berstatus `unverified` akibat *timeout* sementara akan diaudit ulang secara senyap saat pengguna sedang membaca atau menjawab soal.
+
+### 3.6 Integritas Fail-Closed & Verifikasi Buta Pasca-Rekonsiliasi
+Sistem audit dijamin **ketat fail-closed (anti fail-open)**:
+- **Sanitasi Kunci Total:** Kritikus Ilmu tidak pernah menerima `correctIndex`, `correctIndices`, `correctTokenId`, `acceptedAnswers`, `correctColumnIndex`, `expectedAnswer`, maupun pasangan kunci `matchingPairs`. Semua objek soal disanitasi menyeluruh sebelum dikirim ke kritikus.
+- **Status Kuartet Eksplisit:** Hanya ada status `pass`, `revise`, `reject`, dan `unverified`. Masalah jaringan, timeout, malformed JSON, atau hasil yang terpotong otomatis menghasilkan `unverified`, **bukan `pass`**.
+- **Anti-Monopoli Arbitrator:** Arbitrator tidak bisa sewenang-wenang mengubah kunci jawaban lalu menyatakan dirinya "approved". Jika Arbitrator mengubah teks soal, opsi, atau kunci jawaban (`reconcile`), soal tersebut wajib melewati **Verifikasi Buta Pasca-Rekonsiliasi** oleh Kritikus Ilmu. Jika hasil cek buta tidak sepakat atau gagal, soal tetap berstatus `unverified` dan tidak diluluskan.
 
 ---
 
@@ -123,6 +140,15 @@ Pengguna dapat membuka drawer **Alur Reasoning** di pojok kanan bawah kapan saja
 7. `active_passive_rewrite`: Transformasi kalimat Aktif ↔ Pasif dengan grader deterministik + rubrik AI fallback (`gradeActivePassiveRewriteWithAi`).
 - *Bonus:* Soal level tinggi atau Bahasa Inggris tertentu menyediakan **Mode Prosedural Bertahap (`proceduralSteps`)** dan **Evidence Lock** (pada soal Reading, siswa wajib menandai/memverifikasi bukti kutipan di teks sebelum membuka opsi jawaban).
 
+### 4.4 Siklus Tertutup Profil Adaptif Pelajar & Meso Auto-Pacing (`src/utils/learnerProfile.ts`)
+Model AI tidak lagi membuat soal secara buta atau terisolasi. Seluruh jejak interaksi pengguna dikumpulkan menjadi **Profil Adaptif Pelajar**:
+- **Target Checklist Cerdas (`selectDynamicChecklistTargets`):** Mengutamakan subtopik berstatus `needs_review` dan subtopik yang terdeteksi memiliki celah pemahaman pada evaluasi Feynman, lalu menyelingi subtopik `pending` secara merata antar-bagian materi.
+- **Deteksi Miskonsepsi Dominan:** Riwayat kesalahan dari Bank Salah dianalisis frekuensinya (mis. *causal reversal, formula confusion*) untuk dijadikan target pembuatan pengecoh yang menantang.
+- **Anti-Pattern dari Rating Negatif:** Teks soal yang pernah di-*downvote* oleh pengguna dicatat agar Builder tidak mengulang kalimat ambigu, jebakan negatif ganda, atau gaya bahasa serupa.
+- **Meso Auto-Pacing:**
+  - Jika pengguna mencatat $\ge 3$ jawaban benar beruntun: mode **`stretch_challenge`** aktif (mendorong soal transfer lintas-konsep, analisis mendalam, atau format non-MCQ).
+  - Jika pengguna mengalami $\ge 2$ kesalahan beruntun: mode **`reinforce_scaffold`** aktif (menyederhanakan bahasa soal, memperjelas stem, dan memperkaya langkah penyelesaian).
+
 ---
 
 ## 5. Ekosistem Fitur & Navigasi Aplikasi (8 Tab Utama + Komponen Pendamping)
@@ -139,9 +165,9 @@ Pengguna dapat membuka drawer **Alur Reasoning** di pojok kanan bawah kapan saja
 5. **Flashcards (`FlashcardsView.tsx`)**:
    - Kartu belajar 2 sisi (*depan/belakang + petunjuk*), pelacakan penguasaan (`Baru`, `Sedang Dipelajari`, `Dikuasai`), pembuatan kartu AI (8 kartu per batch), dan **Ekspor/Impor format Anki `.txt` maupun `.csv`**.
 6. **Test (`TestView.tsx`)**:
-   - Simulasi ujian dengan batas waktu, pilihan sumber soal (AI baru dengan Dewan 6 Agen atau bank soal yang ada), navigasi nomor soal dengan fitur **Tandai (Flag)**, serta halaman hasil analitik skor lengkap per **Indikator Kebervariasian** dan cara penyelesaian langkah demi langkah.
+   - Simulasi ujian dengan batas waktu, peluncuran instan berbasis *streaming batch*, navigasi nomor soal dengan fitur **Tandai (Flag)** dan placeholder dinamis, serta halaman hasil analitik skor lengkap per **Indikator Kebervariasian** dan cara penyelesaian langkah demi langkah.
 7. **Bank Salah (`MistakeNotebookView.tsx`)**:
-   - Otomatis mencatat semua jawaban salah dari Smart Study & Test beserta tag miskonsepsinya (`misconceptions.ts`). Menyediakan **Analisis Pola Kelemahan AI** dan tombol **Latihan Fokus Kelemahan (Weak-Spot Drill)**.
+   - Otomatis mencatat semua jawaban salah dari Smart Study & Test beserta tag miskonsepsinya (`misconceptions.ts`). Menyediakan **Analisis Pola Kelemahan AI** dan tombol **Latihan Fokus Kelemahan (Weak-Spot Drill)** yang kini diaudit penuh oleh Dewan 6 Agen.
 8. **Deep Research (`DeepResearchView.tsx` + `researchAgentService.ts`)**:
    - Mesin riset mendalam yang mengambil sumber nyata dari **Wikipedia, arXiv, OpenAlex, Pencarian Web, URL langsung, dan YouTube** (SSRF-safe).
    - Menjalankan tim agen multi-key dinamis (2–6 key, lengkap dengan peran *Orchestrator, Explorer, Critic, Analyst, Writer/Excalidraw Architect, QA + Deputy Watchdog*) untuk menghasilkan laporan bersitasi `[C#]`, matriks perbandingan, diagram alur, papan **Excalidraw** interaktif, dan tombol konversi menjadi Study Set baru.
@@ -169,38 +195,35 @@ Selain LLM, TheaLearn memiliki 2 mesin verifikasi kode murni (*deterministic eng
 Berikut adalah evaluasi objektif berdasarkan pemeriksaan langsung kode saat ini:
 
 ### A. Kekuatan Utama (Sudah Berjalan Baik)
-- **Ketahanan & Arsitektur Anti-Single-Point-of-Failure:** Kombinasi 6 API slot failover + 4 lapis fallback generasi soal membuat aplikasi hampir tidak pernah mati total meski ada key kena limit atau output JSON AI terpotong.
+- **Zero-Wait User Flow:** Soal batch pertama (2 soal) dapat langsung dijawab tanpa menunggu sisa batch atau checklist, mengeliminasi kebosanan menunggu (*loading fatigue*).
+- **Integritas Multi-Agen Fail-Closed:** Bebas kebocoran kunci jawaban, tidak ada kelulusan otomatis (*fail-open*), dan Arbitrator dibatasi oleh verifikasi buta ulang (*blind post-check*).
+- **Ketahanan & Arsitektur Anti-Single-Point-of-Failure:** Kombinasi 6 API slot failover + 4 lapis fallback generasi soal membuat aplikasi hampir tidak pernah mati total.
 - **Kualitas Soal Berbasis Check & Balance:** Dewan 6 Agen memastikan soal tidak langsung lolos mentah-mentah — ada uji buta, pembelaan pengecoh, audit psikometrik Bloom, polish tata letak, dan sinkronisasi Arbitrator.
 - **Hybrid AI + Kode Deterministik:** Grafik matematika (`safeMathParser.ts` tanpa `eval()`), kalkulasi kimia (`chemistryEngine.ts`), dan tata bahasa Inggris (`englishEngine.ts`) menjamin akurasi matematis dan tampilan visual kaya.
 - **Privasi & Keamanan Backend:** Proxy Coarena tidak membocorkan secret server, upload file diproses *in-memory*, dan fetcher URL Deep Research sudah dilindungi anti-SSRF.
 
 ### B. Kelemahan & Celah yang Perlu Diwaspadai (Hasil Audit Kode)
 1. **Batas Kuota `localStorage` (~5–10 MB):**
-   - Biner PDF/gambar sudah aman di `IndexedDB`, tetapi teks ekstrak materi (maks. 60.000 karakter per materi), daftar soal, riwayat ujian, Study Guide, dan proyek Deep Research masih disimpan dalam satu string JSON sinkron di `localStorage`.
-   - *Dampak:* Jika pengguna membuat banyak Study Set atau beberapa proyek Deep Research besar, `localStorage` berisiko penuh dan `safeWrite` akan gagal menyimpan perubahan baru secara diam-diam.
+   - Biner PDF/gambar sudah aman di `IndexedDB`, tetapi teks ekstrak materi, daftar soal, riwayat ujian, Study Guide, dan proyek Deep Research masih disimpan di `localStorage`.
 2. **Kinerja & Rate Limit Jika User Hanya Punya 1–2 API Key:**
-   - Saat semua 6 slot terisi, beban terbagi merata. Namun jika hanya 1 API key yang aktif, 1 sesi pembuatan soal memanggil Builder + 3 Kritikus paralel + Arbitrator pada key yang sama, yang bisa memicu antrean lambat atau rate limit lebih cepat.
-3. **Celah Konsistensi Audit di Jalur Sekunder:**
-   - Jalur utama **Smart Study** (`generateAdaptiveQuestions`) dan **Test** sudah memakai pipeline 6 Agen lengkap, tetapi hanya mengaudit maks. `6` soal AI pertama per pemanggilan (`slice(0, 6)`).
-   - Sementara itu, generator **Remedial Background** dan **Weak-Spot Drill** belum melewati 3 Kritikus paralel penuh (hanya melewati pembersih tata letak `sanitizeAndLintQuestion` saat disimpan/dirender).
-4. **Cakupan Mesin Deterministik Baru 2 Mata Pelajaran:**
+   - Saat semua 6 slot terisi, beban terbagi merata. Namun jika hanya 1 API key yang aktif, panggilan multi-peran pada key yang sama bisa memicu antrean atau laju konsumsi limit lebih cepat.
+3. **Cakupan Mesin Deterministik Baru 2 Mata Pelajaran:**
    - Baru **Kimia** dan **Bahasa Inggris** yang memiliki engine deterministik & Mini Lab interaktif. Mata pelajaran **Matematika**, **Fisika**, **Biologi**, dan **Ekonomi** belum memiliki validator hitungan khusus di luar grafik fungsi `ScientificGraphRenderer`.
-5. **Tidak Ada Sinkronisasi Lintas Perangkat (Ekspor JSON Tidak Membawa Biner PDF):**
+4. **Tidak Ada Sinkronisasi Lintas Perangkat (Ekspor JSON Tidak Membawa Biner PDF):**
    - Fitur Ekspor/Impor `.json` memindahkan teks dan progres belajar, namun berkas biner PDF asli di `IndexedDB` tidak ikut terbawa ke file ekspor karena ukurannya besar.
-6. **Ketergantungan Pencarian Web Publik di Deep Research:**
-   - Modul `/api/research/search` mengandalkan API terbuka (Wikipedia, arXiv, OpenAlex, RSS/HTML scraping) tanpa mesin pencari berbayar khusus, sehingga beberapa situs web komersial yang memblokir bot tidak selalu bisa diambil teks penuhnya.
+5. **Ketergantungan Pencarian Web Publik di Deep Research:**
+   - Modul `/api/research/search` mengandalkan API terbuka (Wikipedia, arXiv, OpenAlex, RSS/HTML scraping) tanpa mesin pencari berbayar khusus.
 
 ---
 
 ## 8. Roadmap Pengembangan yang Disarankan
 
 1. **Prioritas Tinggi — Migrasi Penyimpanan Teks Berat ke IndexedDB + Indikator Kapasitas:**
-   - Memindahkan penyimpanan `studySets`, `examHistory`, dan `researchProjects` ke `IndexedDB` (atau memisahkan teks `materials.content` ke IndexedDB) serta memberi peringatan jika kuota penyimpanan lokal hampir penuh.
-2. **Prioritas Menengah — Perluasan Dewan Pengawas & Engine Mapel:**
-   - Mengikutsertakan jalur **Weak-Spot Drill** dan **Remedial** minimal ke *Editorial Linter + Substance Check*, serta menghapus batas `slice(0, 6)` saat membuat batch besar (mis. ujian 10–20 soal).
+   - Memindahkan penyimpanan `studySets`, `examHistory`, dan `researchProjects` ke `IndexedDB` serta memberi peringatan jika kuota penyimpanan lokal hampir penuh.
+2. **Prioritas Menengah — Perluasan Engine Mapel Tambahan:**
    - Menambahkan mesin deterministik tahap berikutnya untuk **Fisika** (kinematika, hukum Newton, rangkaian listrik) dan **Matematika** (langkah aljabar/kalkulus simbolik dasar).
 3. **Prioritas Menengah — Optimasi Mode Hemat Key (1–2 Slot):**
-   - Jika hanya ada 1 slot sehat, menggabungkan 3 kritikus menjadi 1 panggilan terstruktur (*Unified 3-Lens Critique*) agar tetap mendapat audit 3 dimensi tanpa memicu 429 beruntun, sementara 3–6 slot tetap paralel penuh.
+   - Jika hanya ada 1 slot sehat, menggabungkan 3 kritikus menjadi 1 panggilan terstruktur (*Unified 3-Lens Critique*) agar tetap mendapat audit 3 dimensi tanpa memicu 429 beruntun.
 4. **Prioritas Tambahan — Paket Ekspor Lengkap (`.zip` / Bundling PDF):**
    - Opsional menyertakan file PDF asli dari `IndexedDB` saat ekspor backup Study Set.
 
@@ -210,7 +233,10 @@ Berikut adalah evaluasi objektif berdasarkan pemeriksaan langsung kode saat ini:
 
 | Tanggal | Versi / Tahap | Ringkasan Perubahan Utama |
 |---|---|---|
-| **29 Nov 2026** | **v1.3 — 6-Agent Check & Balance + Layout Linter** | (1) Perbaikan startup dev server di `server.ts` agar Vite dev middleware tetap aktif dan tidak bentrok port `8080`. (2) Penambahan `mathFormat.ts` & `RichStudyText.tsx` untuk tabel Markdown asli, proteksi satuan ilmiah `(M/s)`, dan pembersih `questionLayoutLinter.ts` (hapus tabel duplikat jika visual panel aktif, pisahkan paragraf perintah, render-time sanitization soal lama). (3) Arsitektur **6 Agen Heterogen** (`agentRoles.ts` + `coarenaService.ts`) lintas 6 slot API: Architect (1), Builder (2), Substance Critic (3), Psychometrician (4), Editorial Critic (5), Arbitrator (6). (4) Transparansi penuh formasi agen, verdict badge, dan `auditSummary` per soal di `ReasoningTraceDrawer.tsx` serta peran tiap slot di `ApiKeyManagerModal.tsx`. |
+| **1 Des 2026** | **v1.5 — Study Guide Mendalam & Dewan 4 Agen Check & Balance** | (1) **Anti-Oversimplification Textbook Mode**: Penulis Study Guide (`architect`, Slot 1) kini menghasilkan `deepExplanation` multi-paragraf dengan rumus LaTeX `$$...$$`, tabel perbandingan, alur mekanisme/derivasi (`mechanismOrDerivation`), contoh kasus bertahap (`workedExamples`), jebakan miskonsepsi (`commonPitfalls`), catatan sintesis, jembatan konsep lintas bagian, serta glosarium bab. (2) **Dewan Check & Balance Study Guide (`src/utils/studyGuideAudit.ts`)**: setiap Study Guide diaudit paralel oleh **Agen 2 Kritikus Kedalaman & Sumber** (Slot 3) dan **Agen 3 Kritikus Kejelasan & Pedagogi** (Slot 5); bagian yang dangkal otomatis diperdalam oleh **Agen 4 Editor Utama & Rekonsiliator** (Slot 6) dengan status **fail-closed** (`pass` / `reconciled` / `unverified`). (3) **UI Study Guide Baru (`StudyGuideView.tsx`)**: Daftar Isi lompat cepat, panel transparan Detail Dewan 4 Agen, toggle pembahasan contoh kasus, kartu komparasi Miskonsepsi vs Aturan Tepat, glosarium bab interaktif, serta ekspor `Copy Markdown` penuh. |
+| **30 Nov 2026** | **v1.4 — Zero-Wait Streaming, Cek Buta Pasca-Rekonsiliasi & Profil Adaptif** | (1) **Zero-Wait & Streaming Progresif**: pembuatan soal dipecah menjadi sub-batch cepat dengan callback `onBatchReady` (batch 1 = 2 soal langsung muncul untuk dijawab seketika); ujian (TestView) langsung mulai pada batch 1; Study Guide Architect berjalan paralel tanpa memblokir soal. (2) **Prefetch Agresif & Auto-Reauditor Senyap**: prefetch otomatis saat soal belum terjawab $< 5$, serta re-audit di latar belakang saat idle untuk soal `unverified`. (3) **Integritas Fail-Closed & Cek Buta**: sanitasi total kunci jawaban (zero leak pada semua 7 tipe soal & visual), status fail-closed (`pass`, `revise`, `reject`, `unverified`), dan verifikasi buta ulang (*blind post-check*) oleh Kritikus Ilmu untuk setiap rekonsiliasi Arbitrator. (4) **Rekonsiliasi Non-MCQ**: Arbitrator mendukung koreksi pilihan ganda kompleks, isian singkat, matriks klasifikasi, dan pencocokan. (5) **Siklus Tertutup Profil Adaptif**: integrasi tag miskonsepsi, sesi Feynman belum tuntas, flashcard bermasalah, anti-pattern rating jempol ke bawah, dan meso auto-pacing (`stretch_challenge` vs `reinforce_scaffold`). (6) **Reputasi Audit Builder di Model Health** + Weak-Spot Drill diaudit 6 agen. (7) **16 Unit Tests (11 Test Suites) 100% Lulus**. |
+| **29 Nov 2026** | **v1.3 — 6-Agent Check & Balance + Layout Linter** | (1) Perbaikan startup dev server di `server.ts` agar Vite dev middleware tetap aktif dan tidak bentrok port `8080`. (2) Penambahan `mathFormat.ts` & `RichStudyText.tsx` untuk tabel Markdown asli, proteksi satuan ilmiah `(M/s)`, dan pembersih `questionLayoutLinter.ts`. (3) Arsitektur **6 Agen Heterogen** lintas 6 slot API. (4) Transparansi formasi agen, stream berpikir, dan `auditSummary` di `ReasoningTraceDrawer.tsx`. |
 | **Sebelumnya** | **v1.2 — Grounding PDF, Mochi & Feynman** | Penyimpanan berkas PDF/gambar asli di `IndexedDB` (`nativeBinaryStore.ts`), `SourceGroundingSplitDrawer` berdampingan dengan highlight PDF, Mode Feynman AI, Mochi si Slime Lab berfisika 60fps, serta tombol tutup sidebar & drawer agar fokus ke tengah. |
 | **Sebelumnya** | **v1.1 — Deep Research, Engines & Exam Mode** | Penambahan tab Deep Research (2–6 agen + Excalidraw), `chemistryEngine.ts` + Mini Lab Kimia, `englishEngine.ts` + Mini Lab Inggris, Mistake Notebook, dan Test Mode analitik. |
 | **Awal** | **v1.0 — Fondasi TheaLearn** | Rotasi 6 API key Coarena otomatis, kalibrasi Likert 1–6 + 10 Indikator Kebervariasian, Study Guide Checklist, Progress Bar akselerasi non-linear, 7 tipe soal interaktif, dan Flashcards. |
+

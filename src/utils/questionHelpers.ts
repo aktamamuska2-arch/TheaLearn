@@ -579,7 +579,132 @@ export function resetQuestionAnswer(q: QuestionItem): QuestionItem {
     rewriteEvaluation: null,
     userIsCorrect: null,
     answeredAt: undefined,
+    isSkipped: false,
+    skippedAt: undefined,
   };
+}
+
+export type QuestionNavStatus = 'correct' | 'wrong' | 'skipped' | 'unanswered';
+
+export function isQuestionSkipped(q: QuestionItem): boolean {
+  return Boolean(q.isSkipped && !isQuestionAnswered(q));
+}
+
+export function getQuestionStatus(q: QuestionItem): QuestionNavStatus {
+  if (isQuestionAnswered(q)) {
+    return isQuestionCorrect(q) ? 'correct' : 'wrong';
+  }
+  if (q.isSkipped) {
+    return 'skipped';
+  }
+  return 'unanswered';
+}
+
+export function findNextPendingQuestionIndex(
+  questions: QuestionItem[],
+  currentIndex: number
+): number {
+  if (questions.length === 0) return -1;
+  const n = questions.length;
+
+  // 1. Prefer unanswered & unskipped forward from currentIndex
+  for (let offset = 1; offset < n; offset++) {
+    const idx = (currentIndex + offset) % n;
+    const q = questions[idx];
+    if (!isQuestionAnswered(q) && !q.isSkipped) return idx;
+  }
+
+  // 2. Otherwise jump to next skipped question forward
+  for (let offset = 1; offset < n; offset++) {
+    const idx = (currentIndex + offset) % n;
+    const q = questions[idx];
+    if (!isQuestionAnswered(q) && q.isSkipped) return idx;
+  }
+
+  return -1;
+}
+
+export interface QuizNavStats {
+  total: number;
+  correct: number;
+  wrong: number;
+  skipped: number;
+  unanswered: number;
+  answered: number;
+  accuracyPercent: number | null;
+}
+
+export function computeQuizNavStats(questions: QuestionItem[]): QuizNavStats {
+  let correct = 0;
+  let wrong = 0;
+  let skipped = 0;
+  let unanswered = 0;
+
+  for (const q of questions) {
+    const st = getQuestionStatus(q);
+    if (st === 'correct') correct++;
+    else if (st === 'wrong') wrong++;
+    else if (st === 'skipped') skipped++;
+    else unanswered++;
+  }
+
+  const answered = correct + wrong;
+  return {
+    total: questions.length,
+    correct,
+    wrong,
+    skipped,
+    unanswered,
+    answered,
+    accuracyPercent: answered > 0 ? Math.round((correct / answered) * 100) : null,
+  };
+}
+
+export type QuizNavBarSlot =
+  | {
+      kind: 'generated';
+      index: number;
+      question: QuestionItem;
+      status: QuestionNavStatus;
+    }
+  | {
+      kind: 'queued';
+      index: number;
+      status: 'queued';
+    };
+
+export function buildQuizNavBarSlots(
+  questions: QuestionItem[],
+  totalInBar: number
+): {
+  slots: QuizNavBarSlot[];
+  displayTotal: number;
+  queuedCount: number;
+} {
+  const normalizedTarget = Math.max(0, Math.round(totalInBar || 0));
+  const displayTotal = Math.max(questions.length, normalizedTarget);
+  const queuedCount = Math.max(0, normalizedTarget - questions.length);
+  const slots: QuizNavBarSlot[] = [];
+
+  for (let i = 0; i < displayTotal; i++) {
+    const q = questions[i];
+    if (q) {
+      slots.push({
+        kind: 'generated',
+        index: i,
+        question: q,
+        status: getQuestionStatus(q),
+      });
+    } else {
+      slots.push({
+        kind: 'queued',
+        index: i,
+        status: 'queued',
+      });
+    }
+  }
+
+  return { slots, displayTotal, queuedCount };
 }
 
 export function shuffleStringArrayDeterministic(items: string[], seedStr: string): string[] {

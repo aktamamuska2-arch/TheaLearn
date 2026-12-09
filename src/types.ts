@@ -161,6 +161,55 @@ export type ChemistryVisualSpec =
       }>;
     };
 
+export type MatrixOperationKind =
+  | 'add'
+  | 'subtract'
+  | 'scalar_multiply'
+  | 'multiply'
+  | 'transpose'
+  | 'determinant'
+  | 'inverse'
+  | 'cramer_2x2'
+  | 'cramer_3x3'
+  | 'equality';
+
+export type MatrixVisualSpec =
+  | {
+      kind: 'matrix_transform';
+      title?: string;
+      matrix: [[number, number], [number, number]];
+      secondMatrix?: [[number, number], [number, number]];
+      translation?: [number, number];
+      operationLabel?: string;
+      polygon?: Array<{ label: string; x: number; y: number }>;
+      determinant: number;
+      hideAnswerReadout?: boolean;
+    }
+  | {
+      kind: 'matrix_operation';
+      operation: MatrixOperationKind;
+      title?: string;
+      scalar?: number;
+      matrixA: number[][];
+      matrixB?: number[][];
+      labelA?: string;
+      labelB?: string;
+      labelResult?: string;
+      resultMatrix?: number[][];
+      resultMatrixLatex?: string[][];
+      scalarResult?: number;
+      scalarResultLatex?: string;
+      isSingular?: boolean;
+      vectorB?: number[];
+      cramerValues?: Array<{
+        variable: string;
+        detNum: number;
+        detMain: number;
+        valueLatex: string;
+      }>;
+      note?: string;
+    };
+
 export type VariabilityIndicatorId =
   | 'bloom_depth'
   | 'scenario_framing'
@@ -445,6 +494,7 @@ export interface QuestionItem {
   subjectFocus?: SubjectFocus;
   chemistryTopic?: ChemistryTopicKind;
   chemistryVisual?: ChemistryVisualSpec;
+  matrixVisual?: MatrixVisualSpec;
   englishSkill?: EnglishSkillKind;
   englishVisual?: EnglishVisualSpec;
   cueWords?: string[];
@@ -470,6 +520,8 @@ export interface QuestionItem {
   userIsCorrect?: boolean | null;
   userRating?: 'up' | 'down' | null;
   answeredAt?: number;
+  isSkipped?: boolean;
+  skippedAt?: number;
   isRemedial?: boolean;
   remedialOfId?: string;
   coveredChecklistIds?: string[];
@@ -513,6 +565,8 @@ export interface QuestionAuditSummary {
   arbitratorSlot?: number;
   arbitratorDecision?: ArbitratorDecision;
   arbitratorNote?: string;
+  reconciledPostCheckVerdict?: CriticVerdict;
+  lastAuditAttemptAt?: number;
   layoutAutoFixes?: string[];
 }
 
@@ -527,12 +581,52 @@ export interface FlashcardItem {
   isLocalFallback?: boolean;
 }
 
+export interface StudyGuideWorkedExample {
+  title: string;
+  problemOrCase: string;
+  stepByStepSolution: string[];
+  takeaway?: string;
+}
+
+export interface StudyGuidePitfall {
+  misconception: string;
+  correction: string;
+}
+
+export type StudyGuideAuditStatus = 'pass' | 'reconciled' | 'unverified';
+
+export interface StudyGuideAuditSummary {
+  overallStatus: StudyGuideAuditStatus;
+  authorSlot?: number;
+  authorModel?: string;
+  depthCriticSlot?: number;
+  depthCriticModel?: string;
+  depthVerdict?: CriticVerdict;
+  depthNote?: string;
+  pedagogyCriticSlot?: number;
+  pedagogyCriticModel?: string;
+  pedagogyVerdict?: CriticVerdict;
+  pedagogyNote?: string;
+  reconcilerSlot?: number;
+  reconcilerModel?: string;
+  reconcilerDecision?: 'not_required' | 'reconciled' | 'unverified';
+  reconcilerNote?: string;
+  revisedSectionIndices?: number[];
+  auditedAt?: number;
+}
+
 export interface StudyGuideSection {
   title: string;
   summary: string;
+  deepExplanation?: string;
+  mechanismOrDerivation?: string[];
   keyPoints: string[];
+  workedExamples?: StudyGuideWorkedExample[];
+  commonPitfalls?: StudyGuidePitfall[];
+  synthesisNote?: string;
   glossary: GlossaryTerm[];
   visualGraph?: ScientificGraphSpec;
+  matrixVisual?: MatrixVisualSpec;
   sourceMaterialId?: string;
   sourcePageNumber?: number;
   sourceExcerpt?: string;
@@ -561,11 +655,13 @@ export interface BarChecklistRecord {
 
 export interface StudyGuideData {
   overview: string;
+  conceptConnections?: string[];
   sections: StudyGuideSection[];
   checklist?: StudyGuideChecklistItem[];
   materialFingerprint?: string;
   architectSlot?: number;
   architectModelId?: string;
+  auditSummary?: StudyGuideAuditSummary;
   generatedAt: number;
   modelId?: string;
   coarenaRequestId?: string;
@@ -825,6 +921,10 @@ export interface SlotModelHealthMetric {
   lastFailureAt?: number;
   lastSuccessAt?: number;
   supportsJsonMode?: boolean;
+  auditEvaluatedCount?: number;
+  auditPassCount?: number;
+  auditReviseCount?: number;
+  auditRejectCount?: number;
 }
 
 export type AgentRoleId6 =
@@ -926,5 +1026,22 @@ export interface GroundingRequest {
   sourcePageNumber?: number;
   sourceExcerpt?: string;
   keywords?: string[];
+}
+
+export interface LearnerAdaptiveProfile {
+  weakChecklistIds: string[];
+  weakTopics: string[];
+  dominantMisconceptions: string[];
+  feynmanGaps: Array<{
+    topic: string;
+    status: FeynmanDiagnosisStatus;
+    issues: string[];
+  }>;
+  strugglingFlashcardFronts: string[];
+  downvotedQuestionPreviews: string[];
+  correctStreak: number;
+  wrongStreak: number;
+  pacingDirective: 'stretch_challenge' | 'reinforce_scaffold' | 'balanced';
+  pacingRationale: string;
 }
 

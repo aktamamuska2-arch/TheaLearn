@@ -4,7 +4,11 @@
  * - Uses bidirectional anchor-expansion so multi-term LHS equations (x² - y², logₐ b + logₐ c, √a, n/2[...]) are NEVER severed from = RHS.
  * - Separates introduced/substantive formulas onto dedicated Desmos-style display lines (with smart inline exceptions).
  * - Parses ==yellow stabilo highlights==, **bold**, *italic*, `code`, headings, lists, and stacked equation rows.
+ * - Provides a real KaTeX compiler gate (`validateAndRepairKatexInText`) with deterministic syntax auto-repair.
  */
+
+import katex from 'katex';
+import 'katex/contrib/mhchem';
 
 export type InlineToken =
   | { type: 'text'; value: string }
@@ -133,11 +137,34 @@ const SUB_CHAR_CLASS = '₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕ�
  * Recovers LaTeX commands accidentally converted to ASCII control characters by naive JSON.parse.
  */
 export function repairMangledLatexControlChars(raw: string): string {
-  return String(raw || '')
-    .replace(/\x0c(rac|orall|box)/g, '\\f$1')
-    .replace(/\x08(eta|egin|ar|inom|ig|matrix|mod|ot)/g, '\\b$1')
-    .replace(/\x09(o\b|imes\b|heta\b|an\b|anh\b|au\b|ext|ilde|op)/g, '\\t$1')
+  let out = String(raw || '')
+    .replace(/\x0c(rac|orall|box|ootnotesize)/g, '\\f$1')
+    .replace(/\x08(eta|egin|ar|inom|ig|igl|igr|matrix|mod|ot|oldsymbol|ottomrule)/g, '\\b$1')
+    .replace(/\x0b(matrix|dots|dash|ec|arphi|arepsilon)/g, '\\v$1')
+    .replace(/\x09(o\b|imes\b|heta\b|an\b|anh\b|au\b|ext|ilde|op|frac)/g, '\\t$1')
     .replace(/\x0d(ight|ho|angle|ceil|floor)/g, '\\r$1');
+
+  // Collapse over-escaped double backslashes before known LaTeX command names
+  // (e.g. JSON-over-escaped "2 \\times 3" -> "2 \times 3", "\\frac{1}{2}" -> "\frac{1}{2}")
+  // without touching matrix row breaks ("a & b \\ c & d" or "a & b \\\frac{1}{2}").
+  out = out.replace(
+    /(?<!\\)\\\\(?=(?:times|cdot|div|pm|mp|frac|dfrac|tfrac|sqrt|lim|sum|prod|int|le|leq|ge|geq|neq|approx|equiv|to|rightarrow|leftarrow|Rightarrow|infty|det|dim|rank|text|textrm|textbf|textit|mathrm|mathbf|mathbb|mathcal|operatorname|left|right|begin|end|ce|pu|alpha|beta|gamma|delta|Delta|theta|lambda|mu|sigma|omega|pi|phi|varphi|sin|cos|tan|cot|sec|csc|ln|log|exp|overline|underline|vec|hat|bar)\b)/g,
+    '\\'
+  );
+
+  // Recover single-backslash matrix row breaks accidentally emitted inside \begin{*matrix}...\end{*matrix}
+  out = out.replace(
+    /(\\begin\{[a-z*]*matrix\})([\s\S]*?)(\\end\{[a-z*]*matrix\})/g,
+    (_m, openTag: string, body: string, closeTag: string) => {
+      if (body.includes('\\\\') || !body.includes('&')) {
+        return `${openTag}${body}${closeTag}`;
+      }
+      const fixedBody = body.replace(/([^\\])\\[ \t\n]+(?=[-a-zA-Z0-9({\\])/g, '$1\\\\ ');
+      return `${openTag}${fixedBody}${closeTag}`;
+    }
+  );
+
+  return out;
 }
 
 function replaceBalancedPrefix(
@@ -225,6 +252,427 @@ function extractBalancedChemMacros(input: string): {
   }
 
   return { masked: out, macros };
+}
+
+function splitTopLevelDelimiter(input: string, delimiter: ',' | ';'): string[] {
+  const parts: string[] = [];
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let start = 0;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+    else if (ch === '[') bracketDepth++;
+    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}' && braceDepth > 0) braceDepth--;
+    else if (
+      ch === delimiter &&
+      parenDepth === 0 &&
+      bracketDepth === 0 &&
+      braceDepth === 0
+    ) {
+      parts.push(input.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(input.slice(start).trim());
+  return parts;
+}
+
+function isLikelyMatrixCell(cell: string): boolean {
+  const c = cell.trim();
+  if (!c || c.length > 48) return false;
+  // Reject multi-word prose sentences without operators/LaTeX (e.g. "halaman satu dua")
+  const bareWords = c.replace(/\\[a-zA-Z]+/g, '').trim().split(/\s+/).filter(Boolean);
+  if (
+    bareWords.length >= 3 &&
+    !/[+\-*/=^_{}()\\]/.test(c) &&
+    bareWords.every((w) => /^[a-zA-Z]{2,}$/.test(w))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function findMatchingSquareBracket(input: string, openIdx: number): number {
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+
+  for (let i = openIdx; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '[') bracketDepth++;
+    else if (ch === ']') {
+      bracketDepth--;
+      if (bracketDepth === 0 && parenDepth === 0 && braceDepth === 0) {
+        return i;
+      }
+      if (bracketDepth < 0) return -1;
+    } else if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}' && braceDepth > 0) braceDepth--;
+  }
+  return -1;
+}
+
+function tryParseBracketMatrixInner(innerRaw: string): string[][] | null {
+  const inner = innerRaw.trim();
+  if (!inner) return null;
+
+  // Case A: Nested 2D bracket array literal: [[r1c1, r1c2], [r2c1, r2c2]]
+  if (inner.startsWith('[')) {
+    const rawRows = splitTopLevelDelimiter(inner, ',');
+    if (rawRows.length === 0 || rawRows.length > 10) return null;
+    if (!rawRows.every((r) => r.startsWith('[') && r.endsWith(']'))) return null;
+
+    const matrixRows = rawRows.map((r) =>
+      splitTopLevelDelimiter(r.slice(1, -1), ',')
+    );
+    const colCount = matrixRows[0]?.length || 0;
+    if (colCount === 0 || colCount > 10) return null;
+    if (!matrixRows.every((r) => r.length === colCount && r.every(isLikelyMatrixCell))) {
+      return null;
+    }
+    // Single-row [[...]] is accepted only when at least 2 entries (row vector)
+    if (matrixRows.length === 1 && colCount < 2) return null;
+    return matrixRows;
+  }
+
+  // Case B: Semicolon matrix literal: [1, 2; 3, 4] or [1 2; 3 4]
+  if (inner.includes(';')) {
+    const rawRows = splitTopLevelDelimiter(inner, ';').filter(Boolean);
+    if (rawRows.length < 2 || rawRows.length > 10) return null;
+
+    const matrixRows = rawRows.map((rowStr) => {
+      if (rowStr.includes(',')) {
+        return splitTopLevelDelimiter(rowStr, ',');
+      }
+      // Split on whitespace outside braces/parens when no commas are used
+      const cols: string[] = [];
+      let cur = '';
+      let p = 0;
+      let b = 0;
+      for (let i = 0; i < rowStr.length; i++) {
+        const ch = rowStr[i];
+        if (ch === '(') p++;
+        else if (ch === ')' && p > 0) p--;
+        else if (ch === '{') b++;
+        else if (ch === '}' && b > 0) b--;
+        if (/\s/.test(ch) && p === 0 && b === 0) {
+          if (cur.trim()) {
+            cols.push(cur.trim());
+            cur = '';
+          }
+        } else {
+          cur += ch;
+        }
+      }
+      if (cur.trim()) cols.push(cur.trim());
+      return cols;
+    });
+
+    const colCount = matrixRows[0]?.length || 0;
+    if (colCount === 0 || colCount > 10) return null;
+    if (!matrixRows.every((r) => r.length === colCount && r.every(isLikelyMatrixCell))) {
+      return null;
+    }
+    return matrixRows;
+  }
+
+  return null;
+}
+
+/**
+ * Converts 2D bracket array matrix literals ([[2, 0, 1], [4, -1, 3]] or [1, 2; 3, 4])
+ * inside a math expression into proper KaTeX \begin{pmatrix} ... \end{pmatrix}.
+ */
+export function convertBracketMatricesToLatex(input: string): string {
+  if (!input || !input.includes('[')) return input;
+  let out = '';
+  let i = 0;
+
+  while (i < input.length) {
+    if (input[i] === '[') {
+      const prevPrefix = input.slice(Math.max(0, i - 10), i);
+      const isLatexOptionBracket = /(?:\\sqrt|\\left|\\right|\\[a-zA-Z]+)\s*$/.test(prevPrefix);
+      if (!isLatexOptionBracket) {
+        const closeIdx = findMatchingSquareBracket(input, i);
+        if (closeIdx !== -1) {
+          const rows = tryParseBracketMatrixInner(input.slice(i + 1, closeIdx));
+          if (rows) {
+            const latexRows = rows.map((row) => row.join(' & ')).join(' \\\\ ');
+            out += `\\begin{pmatrix} ${latexRows} \\end{pmatrix}`;
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+      }
+    }
+    out += input[i];
+    i++;
+  }
+
+  return out;
+}
+
+const MATH_PROSE_WORDS = new Set([
+  'dengan',
+  'dan',
+  'atau',
+  'serta',
+  'untuk',
+  'pada',
+  'dari',
+  'yang',
+  'jika',
+  'maka',
+  'bila',
+  'apabila',
+  'dimana',
+  'syarat',
+  'berlaku',
+  'memenuhi',
+  'sedangkan',
+  'sehingga',
+  'karena',
+  'selama',
+  'setiap',
+  'semua',
+  'antara',
+  'bilangan',
+  'real',
+  'bulat',
+  'asli',
+  'genap',
+  'ganjil',
+  'positif',
+  'negatif',
+  'ordo',
+  'baris',
+  'kolom',
+  'entri',
+  'matriks',
+  'skalar',
+  'kecuali',
+  'where',
+  'and',
+  'or',
+  'for',
+  'all',
+  'every',
+  'each',
+  'with',
+  'such',
+  'that',
+  'if',
+  'then',
+  'when',
+  'while',
+  'since',
+  'unless',
+  'given',
+  'integer',
+  'integers',
+  'positive',
+  'negative',
+  'nonzero',
+]);
+
+/**
+ * Wraps bare prose connectors left inside $...$/$$...$$ math expressions in \text{ ... }
+ * so KaTeX preserves spacing instead of gluing words onto variables/numbers (e.g. dengan1, mdan1).
+ */
+export function wrapProseConnectorsInLatex(expr: string): string {
+  if (!expr || !/[a-zA-Z]{2,}/.test(expr)) return expr;
+
+  // Quick bailout if none of the known prose words exist at word boundaries
+  let out = '';
+  let i = 0;
+  let braceDepth = 0;
+
+  while (i < expr.length) {
+    const ch = expr[i];
+
+    // Preserve __MHCHEM_N__ placeholders and balanced \text{...}/\mathrm{...}/\begin{...}/\end{...}
+    if (expr.startsWith('__MHCHEM_', i)) {
+      const endTok = expr.indexOf('__', i + 9);
+      if (endTok !== -1) {
+        out += expr.slice(i, endTok + 2);
+        i = endTok + 2;
+        continue;
+      }
+    }
+
+    if (ch === '\\') {
+      const cmdMatch = /^\\(?:text|textbf|textit|textrm|mathrm|mathbf|mathbb|mathcal|operatorname|begin|end)\s*\{/.exec(
+        expr.slice(i)
+      );
+      if (cmdMatch) {
+        const braceStart = i + cmdMatch[0].length - 1;
+        let d = 0;
+        let endBrace = -1;
+        for (let j = braceStart; j < expr.length; j++) {
+          if (expr[j] === '{') d++;
+          else if (expr[j] === '}') {
+            d--;
+            if (d === 0) {
+              endBrace = j;
+              break;
+            }
+          }
+        }
+        if (endBrace !== -1) {
+          out += expr.slice(i, endBrace + 1);
+          i = endBrace + 1;
+          continue;
+        }
+      }
+
+      // Regular LaTeX command like \le, \sin, \frac, \\
+      const singleCmd = /^\\(?:[a-zA-Z]+|.)/.exec(expr.slice(i));
+      if (singleCmd) {
+        out += singleCmd[0];
+        i += singleCmd[0].length;
+        continue;
+      }
+    }
+
+    if (ch === '{') {
+      braceDepth++;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth--;
+      out += ch;
+      i++;
+      continue;
+    }
+
+    // Only inspect bare alphabetic runs at top-level brace depth (depth === 0)
+    if (braceDepth === 0 && /[a-zA-Z]/.test(ch)) {
+      const prevChar = i > 0 ? expr[i - 1] : '';
+      // Never split mid-identifier (e.g. a_dan or 2x)
+      if (!/[a-zA-Z0-9_\\]/.test(prevChar)) {
+        // Check for multi-word phrase match starting here (e.g. "di mana", "dengan syarat", "untuk semua")
+        const slice = expr.slice(i);
+        const phraseMatch = /^(?:(di\s+mana)|(dengan\s+syarat)|(untuk\s+(?:semua|setiap))|(such\s+that)|(for\s+(?:all|every|each))|(bilangan\s+(?:real|bulat|asli)))/i.exec(
+          slice
+        );
+        if (phraseMatch && !/[a-zA-Z0-9_]/.test(slice[phraseMatch[0].length] || '')) {
+          const matchedPhrase = phraseMatch[0].replace(/\s+/g, ' ');
+          out += ` \\text{ ${matchedPhrase} } `;
+          i += phraseMatch[0].length;
+          continue;
+        }
+
+        const wordMatch = /^[a-zA-Z]+/.exec(slice);
+        if (wordMatch) {
+          const word = wordMatch[0];
+          const lower = word.toLowerCase();
+          if (MATH_PROSE_WORDS.has(lower)) {
+            // Try absorbing consecutive prose words (e.g. "dengan bilangan real")
+            let consumeEnd = i + word.length;
+            const wordsAcc = [word];
+            while (consumeEnd < expr.length) {
+              const wsAndNext = /^[ \t]+([a-zA-Z]+)/.exec(expr.slice(consumeEnd));
+              if (!wsAndNext) break;
+              const nextLower = wsAndNext[1].toLowerCase();
+              if (!MATH_PROSE_WORDS.has(nextLower)) break;
+              wordsAcc.push(wsAndNext[1]);
+              consumeEnd += wsAndNext[0].length;
+            }
+            out += ` \\text{ ${wordsAcc.join(' ')} } `;
+            i = consumeEnd;
+            continue;
+          }
+        }
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out.replace(/\s{2,}/g, ' ').trim();
+}
+
+/**
+ * Distinguishes literal monetary amounts like "$50", "$12.99", "$50 USD", or "$50 and $20"
+ * from genuine inline KaTeX formulas starting with digits like "$2 \times 3$", "$3 + 4 = 7$", "$10^{-4}$", or "$2 x 3$".
+ */
+export function isLikelyCurrencySpan(rawBody: string): boolean {
+  const trimmed = rawBody.trim();
+  if (!trimmed || !/^\d/.test(trimmed)) return false;
+
+  // Any LaTeX backslash command (e.g. \times, \frac, \le, \%), binary/relational operator,
+  // script brace, or Unicode math operator proves this span is mathematical, never plain currency.
+  if (/\\[a-zA-Z%]/.test(trimmed)) return false;
+  if (/[+\-*/=<>^_{}|&]/.test(trimmed)) return false;
+  if (/[×÷·±≠≤≥→≈∞√∫∑∏πθαβγΔλμσω]/.test(trimmed)) return false;
+  // Dimension shorthand like "2 x 3" or "3 x 2"
+  if (/^\d+\s+x\s+\d+\b/i.test(trimmed)) return false;
+  // Numeric coefficient before grouped algebraic expression e.g. "2(x)"
+  if (/^\d[\d.,]*\s*\(/.test(trimmed)) return false;
+
+  // Pure monetary figure with optional currency suffix / magnitude word
+  if (
+    /^\d[\d.,]*(?:\s*(?:USD|EUR|GBP|SGD|AUD|CAD|JPY|CNY|RM|IDR|k|K|M|B|bn|mn|rb|jt|ribu|juta|miliar|triliun|million|billion|percent|persen))?$/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+
+  // Span crossing prose between two currency amounts (e.g. "$50 and saves $20") with zero math symbols
+  if (/^\d[\d.,]*\s+[a-z]{2,}(?:\s+[a-z0-9.,'-]+)*\s*$/i.test(trimmed)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Upgrades standalone 2D bracket array matrices inside raw prose/JSON strings into $$ \begin{pmatrix}...\end{pmatrix} $$
+ * without altering citations, intervals, or existing LaTeX.
+ */
+export function normalizeBracketMatricesInText(rawText: string): string {
+  if (!rawText || !rawText.includes('[')) return rawText;
+
+  // Only convert inside $$...$$ / $...$ via unicodeMathToLatex OR standalone 2D `[[...], [...]]`
+  const segments = rawText.split(/(\$\$[\s\S]*?\$\$|\$[^$\n]+\$|`[^`\n]+`)/g);
+  return segments
+    .map((seg) => {
+      if (seg.startsWith('`') && seg.endsWith('`')) return seg;
+      if (seg.startsWith('$$') && seg.endsWith('$$')) {
+        const inner = seg.slice(2, -2);
+        const converted = wrapProseConnectorsInLatex(convertBracketMatricesToLatex(inner));
+        return `$$${converted}$$`;
+      }
+      if (seg.startsWith('$') && seg.endsWith('$')) {
+        const inner = seg.slice(1, -1);
+        if (isLikelyCurrencySpan(inner)) return seg;
+        const converted = wrapProseConnectorsInLatex(convertBracketMatricesToLatex(inner));
+        return `$${converted}$`;
+      }
+      // In plain text: upgrade any unambiguous [[...], [...]] or assigned M = [[...], [...]]
+      return convertBracketMatricesToLatex(seg);
+    })
+    .join('');
 }
 
 /**
@@ -362,6 +810,12 @@ export function unicodeMathToLatex(rawExpr: string): string {
     '\\$1'
   );
 
+  // Convert 2D bracket matrix literals ([[2, 0, 1], [4, -1, 3]] or [1, 2; 3, 4]) to KaTeX pmatrix
+  s = convertBracketMatricesToLatex(s);
+
+  // Wrap bare Indonesian/English prose connectors in \text{ ... } so KaTeX keeps spacing intact
+  s = wrapProseConnectorsInLatex(s);
+
   s = s.replace(/\s{2,}/g, ' ').trim();
 
   // Restore protected mhchem macros verbatim
@@ -408,8 +862,12 @@ export function shouldPromoteToDisplayMath(
       return false;
     }
 
+    if (/\\begin\{[a-z*]*matrix\}/i.test(latex)) {
+      return true;
+    }
+
     // Substantive standalone expression introduced explicitly
-    const hasHeavy = /\\(?:frac|lim|int|sum|prod|sqrt)/.test(latex);
+    const hasHeavy = /\\(?:frac|lim|int|sum|prod|sqrt|begin)/.test(latex);
     if (hasHeavy && INTRO_PHRASE_REGEX.test(trimmedBefore)) {
       return true;
     }
@@ -632,7 +1090,7 @@ function scanPlainTextForMath(
   const overlapsCaptured = (start: number, end: number) =>
     capturedRanges.some((r) => start < r.end && end > r.start);
 
-  // PASS 0: Capture explicit naked \ce{...} or \pu{...} chemical macros in plain prose
+  // PASS 0: Capture explicit naked \ce{...}, \pu{...}, and \begin{...matrix}...\end{...matrix} in plain prose
   for (let i = 0; i < plain.length; i++) {
     if (
       plain[i] === '\\' &&
@@ -657,6 +1115,23 @@ function scanPlainTextForMath(
         if (endIdx !== -1 && !overlapsProtected(i, endIdx + 1)) {
           capturedRanges.push({ start: i, end: endIdx + 1, isEquation: false });
           i = endIdx;
+          continue;
+        }
+      }
+    }
+
+    if (plain[i] === '\\' && plain.startsWith('\\begin{', i)) {
+      const envMatch = /^\\begin\{([a-zA-Z*]+)\}/.exec(plain.slice(i, i + 40));
+      if (envMatch) {
+        const endToken = `\\end{${envMatch[1]}}`;
+        const closePos = plain.indexOf(endToken, i + envMatch[0].length);
+        if (closePos !== -1) {
+          const endIdx = closePos + endToken.length;
+          if (!overlapsProtected(i, endIdx)) {
+            capturedRanges.push({ start: i, end: endIdx, isEquation: true });
+            i = endIdx - 1;
+            continue;
+          }
         }
       }
     }
@@ -785,6 +1260,25 @@ function scanPlainTextForMath(
     capturedRanges.push({ start: startOffset, end: endOffset, isEquation: true });
   }
 
+  // PASS 1.5: Capture standalone 2D bracket/semicolon matrix literals (even without '=')
+  for (let idx = 0; idx < plain.length; idx++) {
+    if (plain[idx] !== '[') continue;
+    if (overlapsProtected(idx, idx + 1) || overlapsCaptured(idx, idx + 1)) continue;
+    const prevPrefix = plain.slice(Math.max(0, idx - 8), idx);
+    if (/\\[a-zA-Z]+\s*$/.test(prevPrefix)) continue;
+
+    const closeIdx = findMatchingSquareBracket(plain, idx);
+    if (closeIdx === -1) continue;
+    const end = closeIdx + 1;
+    if (overlapsProtected(idx, end) || overlapsCaptured(idx, end)) continue;
+
+    const parsedMatrix = tryParseBracketMatrixInner(plain.slice(idx + 1, closeIdx));
+    if (parsedMatrix) {
+      capturedRanges.push({ start: idx, end, isEquation: true });
+      idx = closeIdx;
+    }
+  }
+
   // PASS 2: Scan remaining non-equation spans for limits, derivatives, binary math expressions (a - b, aⁿ - bⁿ), roots, powers, functions, and contextual math variables
   const secondaryRegex = new RegExp(
     [
@@ -794,10 +1288,14 @@ function scanPlainTextForMath(
       String.raw`(?:d\([^)\n]+(?:\([^)\n]*\)[^)\n]*)?\)\s*\/\s*d[a-zA-Z]|\bdy\s*\/\s*dx\b)`,
       // Binary/chained math expressions with +, -, ·, ×, / between valid math operands (e.g. a - b, aⁿ - bⁿ, a + b, n/2, (aᵇ)ᶜ, 1/aᵐ)
       String.raw`(?:(?:\([a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}+\-*/^· ]+\)(?:[${SUP_CHAR_CLASS}^']+[a-zA-Z0-9${SUP_CHAR_CLASS}{}]*)|\((?=[^()\n]*(?:\s[+\-*/·]\s|[${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}^_]))[a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}+\-*/^· ]+\)|\blog(?:_[a-zA-Z0-9]+|[${SUB_CHAR_CLASS}]+)\s+[a-zA-Z0-9]+|(?:[${SUP_CHAR_CLASS}]+)?√(?:\([^)\n]+\)|[a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}]+)|[a-zA-Z][${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}]+(?:\s*\/\s*[a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}]+)?|[a-zA-Z]\^(?:\{[^}]+\}|\([^)]+\)|[0-9a-zA-Z]+)|\b[a-zA-Z0-9]+\/[a-zA-Z0-9${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}]+|\b[a-zA-Z]\b(?=\s+[+\-·×÷]\s+[a-zA-Z](?![a-zA-Z])))(?:\s+[+\-·×÷]\s+(?:(?:\d+(?:\.\d+)?(?![a-zA-Z])|\d*[a-zA-Z](?![a-zA-Z]))[${SUP_CHAR_CLASS}${SUB_CHAR_CLASS}^_{}()]*|\([^)\n]+\)))*)`,
+      // Matrix order / explicit multiplication dimensions like 2 × 3, 2 \times 3, 2 \cdot 3
+      String.raw`(?:\b\d+\s*(?:×|\\times|\\cdot)\s*\d+\b)`,
+      // Naked balanced LaTeX fractions or roots if emitted without $ delimiters
+      String.raw`(?:\\frac\{[^{}]+\}\{[^{}]+\}|\\sqrt(?:\[[0-9a-zA-Z]+\])?\{[^{}]+\})`,
       // Standalone function calls f(x), g(x), f'(x)
       String.raw`(?:\b[fghpquvy](?:['′])?\([a-zA-Z0-9+\-*/^'()\s]{1,18}\))`,
-      // Standalone math variables surrounded by spaces/punctuation in clear math prose
-      String.raw`(?<=[\s(,])(?:x|y|z|c|b|r|n|L|K)(?=[,\s.);:])`,
+      // Standalone math variables surrounded by spaces/punctuation (or ke-i / ke-j) in clear math prose
+      String.raw`(?:(?:^|(?<=[\s(,]))(?:x|y|z|c|b|r|n|m|k|L|K|A|B|C|M|N|P|Q|R|X|Y)(?=[,\s.);:])|(?<=ke-)(?:i|j|m|n)\b)`,
     ].join('|'),
     'g'
   );
@@ -840,14 +1338,29 @@ function scanPlainTextForMath(
     }
 
     // Guard for bare single-letter variable match
-    if (/^[xyzcbrnLK]$/.test(raw)) {
-      const before = plain.slice(Math.max(0, start - 24), start);
-      const after = plain.slice(end, end + 24);
-      if (/\b(?:bab|bagian|poin|opsi|pilihan|huruf|vitamin|kelas|part|option|step)\s+$/i.test(before)) {
+    if (/^[xyzcbrnmkLKABCMPQRXYij]$/.test(raw)) {
+      const before = plain.slice(Math.max(0, start - 28), start);
+      const after = plain.slice(end, end + 28);
+      if (/\b(?:bab|bagian|poin|opsi|pilihan|huruf|vitamin|kelas|part|option|step|halaman|soal|gambar|tabel)\s+$/i.test(before)) {
         continue;
       }
-      if (
-        !/(=|≠|≤|≥|→|lim|fungsi|variabel|bilangan|titik|mendekati|turunan|integral|sumbu|nilai|sekitar|konstanta|pangkat|kurva|grafik|beda|rasio|suku|asli|ganjil|genap|basis|value|variable|approaches|function|point|derivative)/i.test(
+      // Never wrap English indefinite article "A" (e.g. "A matrix has...") or "m" in units like "2 m"
+      if (raw === 'A' && !/\b(?:matriks|ordo|determinan|det|invers|transpos|adjoint|adjoin|entri|pada|dari|matrix|determinant|inverse|transpose)\s+$/i.test(before)) {
+        continue;
+      }
+      if (raw === 'm' && /\d\s+$/.test(before) && !/^\s+(?:baris|kolom)/i.test(after)) {
+        continue;
+      }
+      if (raw === 'i' || raw === 'j') {
+        if (!/ke-$/.test(before)) continue;
+      } else if (/^[mkABCMPQRXY]$/.test(raw)) {
+        const hasMatrixContext =
+          /\b(?:matriks|ordo|baris|kolom|entri|determinan|invers|transpos|adjoint|adjoin|skalar|identitas|singular|matrix|order|row|column|entry|determinant|inverse|transpose|scalar)\b/i.test(
+            before + ' ' + after
+          );
+        if (!hasMatrixContext) continue;
+      } else if (
+        !/(=|≠|≤|≥|→|lim|fungsi|variabel|bilangan|titik|mendekati|turunan|integral|sumbu|nilai|sekitar|konstanta|pangkat|kurva|grafik|beda|rasio|suku|asli|ganjil|genap|basis|matriks|ordo|baris|kolom|entri|skalar|determinan|invers|value|variable|approaches|function|point|derivative|matrix|order|row|column)/i.test(
           before + ' ' + after
         )
       ) {
@@ -918,17 +1431,20 @@ export function segmentProseAndMath(rawInput: string): RawSegment[] {
         end: Math.min(sliceEnd - sliceStart, r.end - sliceStart),
       }));
 
-  // Split by explicit $$...$$ and $...$ (avoid matching currency like $50 or $12.99)
-  const explicitMathRegex = /\$\$([\s\S]+?)\$\$|\$([^\n$]{1,240}?)\$/g;
+  // Split by explicit $$...$$ and $...$ (skip literal currency like $50 without losing subsequent $...$ spans)
+  const explicitMathRegex = /\$\$([\s\S]+?)\$\$|\$([^\n$]{1,400}?)\$/g;
   const preliminary: RawSegment[] = [];
   let cursor = 0;
 
-  for (const m of text.matchAll(explicitMathRegex)) {
-    const start = m.index ?? 0;
+  let m: RegExpExecArray | null;
+  while ((m = explicitMathRegex.exec(text)) !== null) {
+    const start = m.index;
     const isDisplay = typeof m[1] === 'string';
     const rawBody = (isDisplay ? m[1] : m[2]) ?? '';
 
-    if (!isDisplay && /^\d[\d.,]*(?:\s|$)/.test(rawBody.trim())) {
+    if (!isDisplay && isLikelyCurrencySpan(rawBody)) {
+      // Rewind regex search right past the skipped '$' so any later "$x = 2$" in the same line still parses
+      explicitMathRegex.lastIndex = start + 1;
       continue;
     }
 
@@ -938,7 +1454,10 @@ export function segmentProseAndMath(rawInput: string): RawSegment[] {
       );
     }
 
-    const latex = unicodeMathToLatex(rawBody);
+    const normalizedRaw = !isDisplay
+      ? rawBody.replace(/(\d+)\s+x\s+(\d+)/gi, '$1 \\times $2')
+      : rawBody;
+    const latex = unicodeMathToLatex(normalizedRaw);
     const beforeCtx = text.slice(Math.max(0, start - 65), start);
     const afterCtx = text.slice(start + m[0].length, start + m[0].length + 65);
     const insideHighlight = !isDisplay && isInsideRanges(start, start + m[0].length, highlightRanges);
@@ -1491,4 +2010,249 @@ export function autoHighlightMaterialText(rawText: string): string {
         .join(' ');
     })
     .join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// KaTeX Compiler Validation & Deterministic Auto-Repair Gate
+// ---------------------------------------------------------------------------
+
+export interface KatexCompileError {
+  expression: string;
+  displayMode: boolean;
+  message: string;
+}
+
+export interface KatexTextValidationResult {
+  text: string;
+  autoRepaired: boolean;
+  errors: KatexCompileError[];
+  checkedCount: number;
+}
+
+/**
+ * Compiles a single LaTeX expression using KaTeX strict parser (`throwOnError: true`).
+ */
+export function compileCheckKatexExpression(
+  latex: string,
+  displayMode = false
+): { valid: boolean; error?: string } {
+  const clean = (latex || '').trim();
+  if (!clean) return { valid: true };
+  try {
+    katex.renderToString(clean, {
+      displayMode,
+      throwOnError: true,
+      strict: 'ignore',
+      output: 'htmlAndMathml',
+    });
+    return { valid: true };
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    return {
+      valid: false,
+      error: rawMsg.replace(/^ParseError:\s*KaTeX parse error:\s*/i, '').trim(),
+    };
+  }
+}
+
+function balanceCurlyBracesInLatex(expr: string): string {
+  let depth = 0;
+  let out = '';
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === '\\' && i + 1 < expr.length) {
+      out += ch + expr[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      depth++;
+      out += ch;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth--;
+        out += ch;
+      }
+      // Drop stray unmatched closing brace
+    } else {
+      out += ch;
+    }
+  }
+  while (depth > 0) {
+    out += '}';
+    depth--;
+  }
+  return out;
+}
+
+/**
+ * Attempts deterministic syntax repairs on broken LaTeX expressions:
+ * - Recovers ASCII-mangled control characters (\t -> \times, \f -> \frac, \b -> \begin)
+ * - Escapes bare '%' inside math
+ * - Repairs single-backslash matrix row separators inside \begin{*matrix}
+ * - Balances curly braces { } and \left...\right delimiters
+ * - Converts double superscript/subscript chains (x^a^b -> x^{a \cdot b}, A_1_2 -> A_{1,2})
+ * - Closes unclosed \begin{*matrix} environments
+ */
+export function repairLatexExpression(rawExpr: string): string {
+  let s = repairMangledLatexControlChars(String(rawExpr || '')).trim();
+  if (!s) return s;
+
+  s = s.replace(/(?<!\\)%/g, '\\%');
+  s = unicodeMathToLatex(s);
+
+  // Repair double subscripts / superscripts like x_1_2 or a^2^3
+  s = s.replace(/_([a-zA-Z0-9])_([a-zA-Z0-9])/g, '_{$1,$2}');
+  s = s.replace(/\^([a-zA-Z0-9])\^([a-zA-Z0-9])/g, '^{$1^{$2}}');
+
+  // Ensure \begin{*matrix} has matching \end{*matrix} if truncated
+  const beginMatrixMatch = /\\begin\{([a-z*]*matrix)\}/.exec(s);
+  if (beginMatrixMatch && !s.includes(`\\end{${beginMatrixMatch[1]}}`)) {
+    s = `${s} \\end{${beginMatrixMatch[1]}}`;
+  }
+
+  // Balance \left ... \right counts if a trailing \right. is missing
+  const leftCount = (s.match(/\\left(?![a-zA-Z])/g) || []).length;
+  const rightCount = (s.match(/\\right(?![a-zA-Z])/g) || []).length;
+  if (leftCount > rightCount) {
+    s = `${s}${' \\right.'.repeat(leftCount - rightCount)}`;
+  }
+
+  s = balanceCurlyBracesInLatex(s);
+  return s.replace(/\s{2,}/g, ' ').trim();
+}
+
+function collectMathExpressionsFromBlocks(
+  blocks: RichBlock[],
+  acc: Array<{ latex: string; displayMode: boolean }>
+): void {
+  const walkTokens = (tokens: InlineToken[]) => {
+    for (const tok of tokens) {
+      if (tok.type === 'inline-math') {
+        acc.push({ latex: tok.latex, displayMode: false });
+      } else if (tok.type === 'highlight' || tok.type === 'bold' || tok.type === 'italic') {
+        walkTokens(tok.children);
+      }
+    }
+  };
+
+  for (const block of blocks) {
+    if (block.type === 'math-group') {
+      for (const eq of block.equations) {
+        acc.push({ latex: eq, displayMode: true });
+      }
+    } else if (block.type === 'paragraph' || block.type === 'heading') {
+      walkTokens(block.tokens);
+    } else if (block.type === 'quote') {
+      collectMathExpressionsFromBlocks(block.blocks, acc);
+    } else if (block.type === 'ul' || block.type === 'ol') {
+      for (const itemBlocks of block.items) {
+        collectMathExpressionsFromBlocks(itemBlocks, acc);
+      }
+    } else if (block.type === 'table') {
+      for (const h of block.headers) walkTokens(h);
+      for (const row of block.rows) {
+        for (const cell of row) walkTokens(cell);
+      }
+    }
+  }
+}
+
+/**
+ * Scans raw study text, deterministically repairs broken KaTeX expressions when possible,
+ * compiles EVERY inline & display math expression via KaTeX strict parser (`throwOnError: true`),
+ * and returns any surviving KaTeX syntax errors so linter/council agents can rewrite them.
+ */
+export function validateAndRepairKatexInText(
+  rawText: string,
+  options?: { inlineOnly?: boolean }
+): KatexTextValidationResult {
+  if (!rawText || !rawText.trim()) {
+    return { text: rawText || '', autoRepaired: false, errors: [], checkedCount: 0 };
+  }
+
+  let text = repairMangledLatexControlChars(String(rawText));
+  text = normalizeBracketMatricesInText(text);
+  let autoRepaired = text !== rawText;
+
+  // Normalize \[ ... \] and \( ... \) to $$ ... $$ and $ ... $ when validating
+  const normalizedDelims = text
+    .replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner) => `$$${inner.trim()}$$`)
+    .replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner) => `$${inner.trim()}$`);
+  if (normalizedDelims !== text) {
+    text = normalizedDelims;
+    autoRepaired = true;
+  }
+
+  // Repair explicit $$...$$ and $...$ spans individually if KaTeX fails to compile them
+  const explicitRegex = /\$\$([\s\S]+?)\$\$|\$([^\n$]{1,400}?)\$/g;
+  let rebuilt = '';
+  let lastCursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = explicitRegex.exec(text)) !== null) {
+    const start = match.index;
+    const isDisplay = typeof match[1] === 'string';
+    const rawInner = (isDisplay ? match[1] : match[2]) ?? '';
+
+    if (!isDisplay && isLikelyCurrencySpan(rawInner)) {
+      explicitRegex.lastIndex = start + 1;
+      continue;
+    }
+
+    rebuilt += text.slice(lastCursor, start);
+
+    const candidateLatex = unicodeMathToLatex(
+      !isDisplay ? rawInner.replace(/(\d+)\s+x\s+(\d+)/gi, '$1 \\times $2') : rawInner
+    );
+    const firstCheck = compileCheckKatexExpression(candidateLatex, isDisplay);
+
+    if (firstCheck.valid) {
+      rebuilt += match[0];
+    } else {
+      const repaired = repairLatexExpression(rawInner);
+      const secondCheck = compileCheckKatexExpression(repaired, isDisplay);
+      if (secondCheck.valid) {
+        rebuilt += isDisplay ? `$$${repaired}$$` : `$${repaired}$`;
+        autoRepaired = true;
+      } else {
+        rebuilt += match[0];
+      }
+    }
+
+    lastCursor = start + match[0].length;
+  }
+  rebuilt += text.slice(lastCursor);
+  text = rebuilt;
+
+  // Final full-document compile check via parseRichStudyContent so plain-text math upgrades
+  // AND any remaining unrepairable explicit formulas are both validated with the real KaTeX parser.
+  const blocks = parseRichStudyContent(text, { inlineOnly: Boolean(options?.inlineOnly) });
+  const extracted: Array<{ latex: string; displayMode: boolean }> = [];
+  collectMathExpressionsFromBlocks(blocks, extracted);
+
+  const seenErrors = new Set<string>();
+  const errors: KatexCompileError[] = [];
+
+  for (const item of extracted) {
+    const check = compileCheckKatexExpression(item.latex, item.displayMode);
+    if (!check.valid) {
+      const sig = `${item.displayMode ? 'D' : 'I'}:${item.latex}`;
+      if (!seenErrors.has(sig)) {
+        seenErrors.add(sig);
+        errors.push({
+          expression: item.latex,
+          displayMode: item.displayMode,
+          message: check.error || 'Sintaks KaTeX tidak valid',
+        });
+      }
+    }
+  }
+
+  return {
+    text,
+    autoRepaired,
+    errors,
+    checkedCount: extracted.length,
+  };
 }

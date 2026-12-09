@@ -18,6 +18,8 @@ import { computeMaterialFingerprint } from '../utils/storage';
 import { computeOverallAuditStatus } from '../utils/questionAudit';
 import { sanitizeAndLintQuestion } from '../utils/questionLayoutLinter';
 import {
+  computeQuizNavStats,
+  getQuestionStatus,
   getQuestionType,
   getQuestionTypeLabel,
   isQuestionAnswered,
@@ -28,10 +30,12 @@ import { RichStudyText } from './RichStudyText';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
 import { ChemistryVisualPanel } from './ChemistryVisualPanel';
 import { ChemistryMiniLabModal } from './ChemistryMiniLabModal';
+import { MatrixVisualPanel } from './MatrixVisualPanel';
 import { EnglishVisualPanel } from './EnglishVisualPanel';
 import { EnglishMiniLabModal } from './EnglishMiniLabModal';
 import { InteractiveQuestionBody } from './InteractiveQuestionBody';
 import { FeynmanCoachPanel } from './FeynmanCoachPanel';
+import { QuizNavigationPanel } from './QuizNavigationPanel';
 import { askLearnMoreTutor } from '../services/coarenaService';
 import {
   Award,
@@ -40,6 +44,7 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardList,
+  Compass,
   FileSearch,
   FlaskConical,
   GraduationCap,
@@ -54,6 +59,7 @@ import {
   Send,
   Settings,
   Shuffle,
+  SkipForward,
   Star,
   ThumbsDown,
   ThumbsUp,
@@ -82,6 +88,7 @@ interface SmartStudyViewProps {
   onRotationNotice: (msg: string) => void;
   onSelectIndex: (idx: number) => void;
   onAnswerQuestion: (questionId: string, answer: number | QuestionSubmissionPayload) => void;
+  onSkipQuestion?: (questionId: string) => void;
   onRateQuestion: (questionId: string, rating: 'up' | 'down') => Promise<void>;
   onGenerateMoreQuestions: (count?: number) => Promise<void>;
   onGenerateStudyGuide: () => Promise<void>;
@@ -114,6 +121,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   onRotationNotice,
   onSelectIndex,
   onAnswerQuestion,
+  onSkipQuestion,
   onRateQuestion,
   onGenerateMoreQuestions,
   onGenerateStudyGuide,
@@ -144,9 +152,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   const [showEnglishLab, setShowEnglishLab] = useState(false);
   const [evidenceUnlockedByQId, setEvidenceUnlockedByQId] = useState<Record<string, boolean>>({});
   const [showFeynmanByQId, setShowFeynmanByQId] = useState<Record<string, boolean>>({});
+  const [showDesktopNav, setShowDesktopNav] = useState(true);
+  const [showMobileNav, setShowMobileNav] = useState(false);
 
   const isId = uiLang === 'id';
   const questions = studySet.questions;
+  const navStats = useMemo(() => computeQuizNavStats(questions), [questions]);
   const rawActiveQuestion: QuestionItem | undefined = questions[currentIndex];
   const activeQuestion: QuestionItem | undefined = useMemo(
     () => (rawActiveQuestion ? sanitizeAndLintQuestion(rawActiveQuestion).question : undefined),
@@ -486,8 +497,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                 ) : (
                   <span className="text-[11px] text-[#FBBF24]">
                     {isId
-                      ? 'Acuan belum disusun (otomatis disusun sebelum buat soal)'
-                      : 'Checklist not built yet'}
+                      ? 'Acuan belum disusun (berjalan paralel saat buat soal)'
+                      : 'Checklist not built yet (runs in parallel during generation)'}
                   </span>
                 )}
                 {isGuideStale && (
@@ -774,15 +785,77 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
         )}
       </AnimatePresence>
 
-      <div className="max-w-4xl mx-auto">
-        <AnimatePresence mode="wait">
-          <motion.div
-            key={activeQuestion.id}
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+      <div className="max-w-6xl mx-auto">
+        {/* Compact Responsive Navigasi Quiz Toggle Bar */}
+        <div className={`mb-4 ${showDesktopNav ? 'lg:hidden' : 'flex justify-end'}`}>
+          <button
+            type="button"
+            onClick={() => {
+              if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+                setShowDesktopNav(true);
+              } else {
+                setShowMobileNav((v) => !v);
+              }
+            }}
+            aria-expanded={showMobileNav}
+            className="w-full lg:w-auto inline-flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs transition-colors"
           >
+            <span className="inline-flex items-center gap-2 font-semibold text-[#F4F3EF]">
+              <Compass className="w-4 h-4 text-[#E8A838]" />
+              <span>{isId ? 'Navigasi Quiz' : 'Quiz Navigation'}</span>
+            </span>
+            <span className="inline-flex items-center gap-2 font-mono tabular-nums text-[11px]">
+              <span className="text-[#34D399]">{navStats.correct}✓</span>
+              <span className="text-[#F87171]">{navStats.wrong}✕</span>
+              <span className="text-[#E8A838]">{navStats.skipped}↷</span>
+              <span className="text-[#94969C]">{navStats.unanswered}○</span>
+              <span className="lg:hidden text-[#94969C]">
+                {showMobileNav ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+              </span>
+            </span>
+          </button>
+
+          {showMobileNav && (
+            <div className="mt-2.5 lg:hidden">
+              <QuizNavigationPanel
+                questions={questions}
+                currentIndex={currentIndex}
+                level={studySet.level}
+                masteryStars={studySet.masteryStars}
+                xpPercent={studySet.xpPercent}
+                completedInBar={completedInBar}
+                totalInBar={totalInBar}
+                barRemedial={barRemedial}
+                uiLang={uiLang}
+                isGenerating={isGenerating}
+                onSelectIndex={(idx) => {
+                  setShowTutorDrawer(false);
+                  onSelectIndex(idx);
+                  setShowMobileNav(false);
+                }}
+                onGenerateMoreQuestions={onGenerateMoreQuestions}
+                onClose={() => setShowMobileNav(false)}
+              />
+            </div>
+          )}
+        </div>
+
+        <div
+          className={
+            showDesktopNav
+              ? 'lg:grid lg:grid-cols-[minmax(0,1fr)_300px] lg:items-start lg:gap-6'
+              : 'max-w-4xl mx-auto'
+          }
+        >
+          <div className="min-w-0">
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={activeQuestion.id}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+              >
             {/* Clean Two-Row Editorial Question Metadata */}
             {(() => {
               const rawAcuan = activeQuestion.coveredChecklistLabels?.[0] || '';
@@ -828,6 +901,16 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                         <span className="text-[#94969C]">
                           Likert {activeQuestion.difficultyLikert}/6
                         </span>
+                        {!isAnswered && activeQuestion.isSkipped && (
+                          <>
+                            <span aria-hidden="true" className="text-[#686B73]">
+                              ·
+                            </span>
+                            <span className="text-[#E8A838]">
+                              {isId ? 'Dilewati' : 'Skipped'}
+                            </span>
+                          </>
+                        )}
                         {activeQuestion.isRemedial && (
                           <>
                             <span aria-hidden="true" className="text-[#686B73]">
@@ -887,9 +970,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                             </span>
                           );
                         })()}
-                        <span aria-hidden="true" className="text-[#686B73]">
-                          ·
-                        </span>
+                        {(activeQuestion.isLocalFallback || activeQuestion.generatedBySlot) && (
+                          <span aria-hidden="true" className="text-[#686B73]">
+                            ·
+                          </span>
+                        )}
                         {activeQuestion.isLocalFallback ? (
                           <span className="text-[#FBBF24]">
                             {isId ? 'Mode Lokal' : 'Local Mode'}
@@ -977,6 +1062,16 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
               <div className="mb-6">
                 <ChemistryVisualPanel
                   spec={activeQuestion.chemistryVisual}
+                  isAnswered={isAnswered}
+                  uiLang={uiLang}
+                />
+              </div>
+            )}
+
+            {activeQuestion.matrixVisual && (
+              <div className="mb-6">
+                <MatrixVisualPanel
+                  spec={activeQuestion.matrixVisual}
                   isAnswered={isAnswered}
                   uiLang={uiLang}
                 />
@@ -1233,8 +1328,23 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
               </div>
             </div>
 
-            {/* Single Centered Primary CTA */}
-            <div className="flex justify-center mb-8">
+            {/* Action CTA Row: Optional Skip + Primary Next Question */}
+            <div className="flex flex-wrap items-center justify-center gap-3 mb-8">
+              {!isAnswered && onSkipQuestion && (
+                <button
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={() => {
+                    setShowTutorDrawer(false);
+                    onSkipQuestion(activeQuestion.id);
+                  }}
+                  className="px-4 py-2.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[#D4D3CE] hover:text-[#F4F3EF] text-sm font-medium transition-colors disabled:opacity-50 inline-flex items-center gap-2"
+                >
+                  <SkipForward className="w-4 h-4 text-[#E8A838]" />
+                  <span>{isId ? 'Lewati Soal' : 'Skip Question'}</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 disabled={isGenerating}
@@ -1242,7 +1352,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                 className="px-6 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-sm font-semibold transition-colors disabled:opacity-60 inline-flex items-center gap-2"
               >
                 {isGenerating && <Loader2 className="w-4 h-4 animate-spin" />}
-                Next question
+                {isId ? 'Soal Berikutnya' : 'Next question'}
               </button>
             </div>
 
@@ -1407,8 +1517,33 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                 </motion.div>
               )}
             </AnimatePresence>
-          </motion.div>
-        </AnimatePresence>
+              </motion.div>
+            </AnimatePresence>
+          </div>
+
+          {showDesktopNav && (
+            <div className="hidden lg:block lg:sticky lg:top-6">
+              <QuizNavigationPanel
+                questions={questions}
+                currentIndex={currentIndex}
+                level={studySet.level}
+                masteryStars={studySet.masteryStars}
+                xpPercent={studySet.xpPercent}
+                completedInBar={completedInBar}
+                totalInBar={totalInBar}
+                barRemedial={barRemedial}
+                uiLang={uiLang}
+                isGenerating={isGenerating}
+                onSelectIndex={(idx) => {
+                  setShowTutorDrawer(false);
+                  onSelectIndex(idx);
+                }}
+                onGenerateMoreQuestions={onGenerateMoreQuestions}
+                onClose={() => setShowDesktopNav(false)}
+              />
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Question History Modal */}
@@ -1483,8 +1618,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
             <div className="overflow-y-auto p-4">
               <div className="divide-y divide-[#272A30] border border-[#272A30] rounded-lg bg-[#0E0F11]">
                 {questions.map((q, idx) => {
-                  const answered = isQuestionAnswered(q);
-                  const correct = answered && isQuestionCorrect(q);
+                  const navStatus = getQuestionStatus(q);
                   const qItemType = getQuestionType(q);
                   return (
                     <button
@@ -1507,24 +1641,30 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                         </span>
                         <span
                           className={
-                            !answered
-                              ? 'text-[#686B73]'
-                              : correct
+                            navStatus === 'correct'
                               ? 'text-[#34D399]'
-                              : 'text-[#F87171]'
+                              : navStatus === 'wrong'
+                              ? 'text-[#F87171]'
+                              : navStatus === 'skipped'
+                              ? 'text-[#E8A838]'
+                              : 'text-[#686B73]'
                           }
                         >
-                          {!answered
-                            ? isId
-                              ? 'Belum dijawab'
-                              : 'Unanswered'
-                            : correct
+                          {navStatus === 'correct'
                             ? isId
                               ? 'Benar'
                               : 'Correct'
+                            : navStatus === 'wrong'
+                            ? isId
+                              ? 'Salah'
+                              : 'Incorrect'
+                            : navStatus === 'skipped'
+                            ? isId
+                              ? 'Dilewati'
+                              : 'Skipped'
                             : isId
-                            ? 'Salah'
-                            : 'Incorrect'}
+                            ? 'Belum dijawab'
+                            : 'Unanswered'}
                         </span>
                       </div>
                       <div className="text-sm text-[#F4F3EF] line-clamp-2">

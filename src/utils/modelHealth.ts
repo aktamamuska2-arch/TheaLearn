@@ -81,6 +81,44 @@ export function recordSlotModelCall(params: {
       typeof params.supportsJsonMode === 'boolean'
         ? params.supportsJsonMode
         : prev?.supportsJsonMode,
+    auditEvaluatedCount: prev?.auditEvaluatedCount,
+    auditPassCount: prev?.auditPassCount,
+    auditReviseCount: prev?.auditReviseCount,
+    auditRejectCount: prev?.auditRejectCount,
+  };
+
+  writeStore(store);
+}
+
+/**
+ * Records multi-agent audit outcome produced by a Builder (slotIndex, modelId).
+ * Low pass rates or frequent rejections lower slot priority in computeHealthScore().
+ */
+export function recordSlotModelAuditOutcome(params: {
+  slotIndex: number;
+  modelId: string;
+  outcome: 'pass' | 'revise' | 'reject';
+}): void {
+  if (!params.slotIndex || !params.modelId) return;
+  const key = `${params.slotIndex}::${params.modelId}`;
+  const store = { ...readStore() };
+  const prev = store[key];
+
+  store[key] = {
+    key,
+    slotIndex: params.slotIndex,
+    modelId: params.modelId,
+    successCount: prev?.successCount || 0,
+    failureCount: prev?.failureCount || 0,
+    avgLatencyMs: prev?.avgLatencyMs || 0,
+    lastLatencyMs: prev?.lastLatencyMs || 0,
+    lastSuccessAt: prev?.lastSuccessAt,
+    lastFailureAt: prev?.lastFailureAt,
+    supportsJsonMode: prev?.supportsJsonMode,
+    auditEvaluatedCount: (prev?.auditEvaluatedCount || 0) + 1,
+    auditPassCount: (prev?.auditPassCount || 0) + (params.outcome === 'pass' ? 1 : 0),
+    auditReviseCount: (prev?.auditReviseCount || 0) + (params.outcome === 'revise' ? 1 : 0),
+    auditRejectCount: (prev?.auditRejectCount || 0) + (params.outcome === 'reject' ? 1 : 0),
   };
 
   writeStore(store);
@@ -118,20 +156,31 @@ export function isJsonModeKnownUnsupported(modelId: string): boolean {
 }
 
 /**
- * Higher score = healthier & faster (slot, model) combination.
+ * Higher score = healthier, faster, AND higher-audit-quality (slot, model) combination.
  */
 export function computeHealthScore(metric?: SlotModelHealthMetric): number {
   if (!metric) return 0; // Neutral baseline for untested pairs
   const total = metric.successCount + metric.failureCount;
-  if (total === 0) return 0;
+  const evaluated = metric.auditEvaluatedCount || 0;
+  if (total === 0 && evaluated === 0) return 0;
 
-  const successRate = metric.successCount / total;
+  const successRate = total > 0 ? metric.successCount / total : 0.75;
   const recentFailurePenalty =
     metric.lastFailureAt && Date.now() - metric.lastFailureAt < 120_000 ? 0.35 : 0;
   const latencyPenalty =
     metric.avgLatencyMs > 0 ? Math.min(0.45, metric.avgLatencyMs / 60_000) : 0;
 
-  return Number((successRate * 1.2 - recentFailurePenalty - latencyPenalty).toFixed(3));
+  let auditAdjustment = 0;
+  if (evaluated >= 2) {
+    const passRate = (metric.auditPassCount || 0) / evaluated;
+    const rejectRate = (metric.auditRejectCount || 0) / evaluated;
+    // Reward clean pass rates (>=75%), penalize chronic rejections/revisions
+    auditAdjustment = (passRate - 0.7) * 0.55 - rejectRate * 0.45;
+  }
+
+  return Number(
+    (successRate * 1.2 - recentFailurePenalty - latencyPenalty + auditAdjustment).toFixed(3)
+  );
 }
 
 export function getSlotHealthBonus(slotIndex: number, modelId: string): number {

@@ -520,7 +520,7 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
                           )}
 
                         {activeQuestion.auditSummary.arbitratorNote && (
-                          <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3 text-xs space-y-1">
+                          <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] p-3 text-xs space-y-1.5">
                             <div className="flex items-center justify-between gap-2">
                               <span className="font-mono text-[11px] text-[#E8A838]">
                                 6. {isId ? 'Putusan Arbitrator' : 'Arbitrator Decision'}
@@ -533,6 +533,16 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
                             <p className="text-[#D4D3CE] leading-relaxed">
                               {activeQuestion.auditSummary.arbitratorNote}
                             </p>
+                            {activeQuestion.auditSummary.reconciledPostCheckVerdict && (
+                              <div className="pt-1.5 border-t border-[#272A30]/70 flex items-center justify-between gap-2">
+                                <span className="font-mono text-[11px] text-[#94969C]">
+                                  {isId
+                                    ? 'Cek Buta Pasca-Rekonsiliasi (Kritikus Ilmu)'
+                                    : 'Post-Reconciliation Blind Check'}
+                                </span>
+                                {verdictBadge(activeQuestion.auditSummary.reconciledPostCheckVerdict)}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -739,6 +749,7 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
                           <th className="py-2 pr-3 font-medium">Model</th>
                           <th className="py-2 pr-3 font-medium">{isId ? 'Sukses' : 'OK'}</th>
                           <th className="py-2 pr-3 font-medium">{isId ? 'Gagal' : 'Fail'}</th>
+                          <th className="py-2 pr-3 font-medium">Audit OK</th>
                           <th className="py-2 pr-3 font-medium">{isId ? 'Latensi Rata²' : 'Avg Latency'}</th>
                           <th className="py-2 font-medium">JSON Mode</th>
                         </tr>
@@ -754,6 +765,11 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
                             </td>
                             <td className="py-2 pr-3 text-[#34D399]">{m.successCount}</td>
                             <td className="py-2 pr-3 text-[#F87171]">{m.failureCount}</td>
+                            <td className="py-2 pr-3">
+                              {(m.auditEvaluatedCount || 0) > 0
+                                ? `${Math.round(((m.auditPassCount || 0) / m.auditEvaluatedCount!) * 100)}% (${m.auditPassCount || 0}/${m.auditEvaluatedCount})`
+                                : '-'}
+                            </td>
                             <td className="py-2 pr-3">
                               {m.avgLatencyMs > 0 ? `${(m.avgLatencyMs / 1000).toFixed(1)}s` : '-'}
                             </td>

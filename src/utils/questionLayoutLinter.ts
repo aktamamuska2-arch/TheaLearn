@@ -1,8 +1,10 @@
 import { QuestionItem } from '../types';
 import {
   expandCollapsedMarkdownTables,
+  normalizeBracketMatricesInText,
   parseRichStudyContent,
   repairMangledLatexControlChars,
+  validateAndRepairKatexInText,
 } from './mathFormat';
 import { normalizeAuditSummary } from './questionAudit';
 
@@ -18,6 +20,7 @@ function cleanEscapeNoise(raw: string): string {
   let s = repairMangledLatexControlChars(String(raw || ''));
   // Recover literal "\n" sequences leaked inside JSON strings
   s = s.replace(/\\n(?![a-zA-Z])/g, '\n');
+  s = normalizeBracketMatricesInText(s);
   // Trim trailing whitespace per line and collapse excessive blank lines
   s = s
     .split('\n')
@@ -133,6 +136,24 @@ export function sanitizeAndLintQuestion(q: QuestionItem): QuestionLintResult {
   const autoFixes: string[] = [];
   const layoutWarnings: string[] = [];
   const criticalDefects: string[] = [];
+  let katexAutoRepaired = false;
+
+  const runKatexGate = (
+    raw: string,
+    fieldLabel: string,
+    inlineOnly: boolean
+  ): string => {
+    const res = validateAndRepairKatexInText(raw, { inlineOnly });
+    if (res.autoRepaired) {
+      katexAutoRepaired = true;
+    }
+    for (const err of res.errors) {
+      layoutWarnings.push(
+        `Kesalahan kompilasi KaTeX pada ${fieldLabel} ("${err.expression.slice(0, 48)}"): ${err.message}`
+      );
+    }
+    return res.text;
+  };
 
   let stem = cleanEscapeNoise(q.question || '');
 
@@ -177,11 +198,15 @@ export function sanitizeAndLintQuestion(q: QuestionItem): QuestionLintResult {
     autoFixes.push('Memisahkan kalimat perintah ke paragraf baru agar nyaman dibaca');
   }
 
-  // 5. Clean options & detect structural defects
-  const cleanedOptions = (q.options || []).map((opt) => {
+  // 4b. Real KaTeX Compiler Gate on stem
+  stem = runKatexGate(stem, 'teks soal', false);
+
+  // 5. Clean options & detect structural defects + KaTeX compiler gate on options
+  const cleanedOptions = (q.options || []).map((opt, idx) => {
     let o = cleanEscapeNoise(opt);
     o = polishChemicalArrows(o).text;
     o = balanceDollarDelimiters(o).text;
+    o = runKatexGate(o, `opsi ${String.fromCharCode(65 + idx)}`, true);
     return o;
   });
 
@@ -200,15 +225,21 @@ export function sanitizeAndLintQuestion(q: QuestionItem): QuestionLintResult {
     }
   }
 
-  // 6. Clean explanationBullets & solutionSteps
-  const cleanedSteps = q.solutionSteps?.map((s) =>
-    balanceDollarDelimiters(polishChemicalArrows(cleanEscapeNoise(s)).text).text
-  );
-  const cleanedBullets = (q.explanationBullets || []).map((b) =>
-    balanceDollarDelimiters(
+  // 6. Clean explanationBullets & solutionSteps (+ KaTeX compiler gate)
+  const cleanedSteps = q.solutionSteps?.map((s, idx) => {
+    const cleaned = balanceDollarDelimiters(polishChemicalArrows(cleanEscapeNoise(s)).text).text;
+    return runKatexGate(cleaned, `langkah penyelesaian #${idx + 1}`, false);
+  });
+  const cleanedBullets = (q.explanationBullets || []).map((b, idx) => {
+    const cleaned = balanceDollarDelimiters(
       polishChemicalArrows(expandCollapsedMarkdownTables(cleanEscapeNoise(b))).text
-    ).text
-  );
+    ).text;
+    return runKatexGate(cleaned, `poin penjelasan #${idx + 1}`, false);
+  });
+
+  if (katexAutoRepaired) {
+    autoFixes.push('Memperbaiki sintaks KaTeX otomatis agar seluruh rumus terkompilasi bersih');
+  }
 
   // 7. Prune orphan glossaryTerms that do not appear anywhere in the question
   const fullSearchable = [
@@ -256,8 +287,19 @@ export function sanitizeAndLintQuestion(q: QuestionItem): QuestionLintResult {
     layoutWarnings.push('Paragraf soal terlalu padat (>320 karakter tanpa jeda)');
   }
 
-  if (/\\\\[a-zA-Z]+/.test(stem) && !stem.includes('$')) {
-    layoutWarnings.push('Terdapat sintaks LaTeX mentah di luar tanda $');
+  // Check if any leftover text token (already missed by scanPlainTextForMath) still carries naked LaTeX commands
+  const hasNakedLatexCommand = parsedBlocks.some((b) => {
+    if (b.type !== 'paragraph') return false;
+    return b.tokens.some(
+      (t) =>
+        t.type === 'text' &&
+        /\\(?:frac|times|cdot|sqrt|begin|end|sum|int|lim|le|ge|neq|approx|alpha|beta|gamma|Delta|theta|lambda|sigma|omega|det|ce|pu)\b/.test(
+          t.value
+        )
+    );
+  });
+  if (hasNakedLatexCommand) {
+    layoutWarnings.push('Masih terdapat sintaks LaTeX mentah yang tidak terbungkus delimiter $');
   }
 
   // Length skew check on single_choice options (test-wiseness cue leakage)
@@ -317,6 +359,9 @@ export function buildHumanScreenPreview(q: QuestionItem): string {
   parts.push(`TEKS SOAL:\n${q.question}`);
   if (q.chemistryVisual) {
     parts.push(`[PANEL VISUAL KIMIA AKTIF: ${q.chemistryVisual.kind}]`);
+  }
+  if (q.matrixVisual) {
+    parts.push(`[PANEL VISUAL MATRIKS AKTIF: ${q.matrixVisual.kind}]`);
   }
   if (q.visualGraph) {
     parts.push(`[GRAFIK ILMIAH AKTIF: ${q.visualGraph.title}]`);

@@ -16,6 +16,7 @@ import {
   StudyLanguage,
 } from '../types';
 import { getDefaultIndicatorsForLikert } from '../constants/variability';
+import { DEFAULT_SLOT_MODEL_OVERRIDES } from '../constants/agentRoles';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 import { parseJsonResilient } from '../utils/jsonResilient';
 
@@ -36,7 +37,9 @@ export function buildHeterogeneousRoster(
   }
 
   const pickModel = (slot: ApiKeySlot) =>
-    slotModelOverrides[slot.slotIndex]?.trim() || defaultModel;
+    slotModelOverrides[slot.slotIndex]?.trim() ||
+    DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ||
+    defaultModel;
 
   const assignments: ResearchRoleAssignment[] = [];
 

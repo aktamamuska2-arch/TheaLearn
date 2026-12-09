@@ -169,7 +169,7 @@ export function sanitizeJsonCandidate(input: string): string {
         // Detect LaTeX keywords accidentally parsed as control escapes (e.g. \frac, \theta, \rho, \beta, \neq, \times, \tau, \right, \to, \tan, \begin)
         const ahead = input.slice(i + 1, i + 14);
         if (
-          /^(frac|forall|fbox|theta|times|tau|text|textbf|textit|triangle|tan|tanh|to|tilde|top|beta|begin|bar|binom|big|bmatrix|bmod|bot|rho|right|rightarrow|Rightarrow|rangle|rceil|rfloor|neq|nabla|nu|not|nexists|natural)\b/.test(
+          /^(frac|forall|fbox|footnotesize|theta|times|tau|text|textbf|textit|textrm|tfrac|triangle|tan|tanh|to|tilde|top|beta|begin|bar|binom|big|bigl|bigr|boldsymbol|bmatrix|bmod|bot|bottomrule|rho|right|rightarrow|Rightarrow|rangle|rceil|rfloor|neq|nabla|nu|not|nexists|nleq|ngeq|natural)\b/.test(
             ahead
           )
         ) {

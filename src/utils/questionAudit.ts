@@ -1,6 +1,7 @@
 import {
   ArbitratorDecision,
   CriticVerdict,
+  MatchingPair,
   OverallAuditStatus,
   QuestionAuditSummary,
   QuestionItem,
@@ -458,6 +459,10 @@ export interface ArbitratorDecisionItem {
   question?: string;
   options?: string[];
   correctIndex?: number;
+  correctIndices?: number[];
+  shortAnswerAcceptedAnswers?: string[];
+  matrixCorrectColumnIndices?: Array<{ rowId: string; correctColumnIndex: 0 | 1 }>;
+  matchingPairs?: MatchingPair[];
   solutionSteps?: string[];
   explanationBullets?: string[];
   arbitratorNote?: string;
@@ -620,6 +625,15 @@ export function computeOverallAuditStatus(
     return 'unverified';
   }
 
+  // If Arbitrator modified a question/key and post-reconcile blind verification ran,
+  // a failed/unverified/rejected post-check MUST fail-closed to 'unverified'.
+  if (
+    summary.reconciledPostCheckVerdict &&
+    summary.reconciledPostCheckVerdict !== 'pass'
+  ) {
+    return 'unverified';
+  }
+
   if (arb === 'not_required' || arb === 'approved' || arb === 'reconciled') {
     return 'pass';
   }
@@ -661,10 +675,14 @@ export interface MultiAgentAuditDependencies {
   editorialSlot: number;
   arbitratorSlot: number;
   arbitratorModelId: string;
+  materialSummary?: string;
   lintWarningsByQId?: Map<string, string[]>;
   sanitizeStemFn?: (q: QuestionItem, polishedStem: string) => string;
   sanitizeQuestionFn?: (q: QuestionItem) => QuestionItem;
   invokeSubstanceCritic: (
+    payload: SubstanceCriticPayload[]
+  ) => Promise<AgentInvokeResponse>;
+  invokePostReconcileCheck?: (
     payload: SubstanceCriticPayload[]
   ) => Promise<AgentInvokeResponse>;
   invokePsychometricCritic: (
@@ -719,6 +737,20 @@ export interface MultiAgentAuditDependencies {
     unverifiedCount: number;
     rejectedReasons: string[];
   }) => void;
+  onPostReconcileDone?: (info: {
+    usedSlotIndex: number;
+    modelId: string;
+    latencyMs?: number;
+    checkedCount: number;
+    passedCount: number;
+    failedCount: number;
+    notes: string[];
+  }) => void;
+  onRecordAgentQuality?: (entry: {
+    slotIndex: number;
+    modelId: string;
+    outcome: 'pass' | 'revise' | 'reject';
+  }) => void;
 }
 
 export interface MultiAgentAuditResult {
@@ -732,6 +764,7 @@ export interface MultiAgentAuditResult {
  * Guaranteed fail-closed:
  * - Missing, incomplete, malformed, or failed critic outputs become 'unverified'.
  * - Failed, malformed, or omitted Arbitrator decisions become 'unverified' (never 'approved').
+ * - Reconciled items whose stem/options/key were modified undergo a blind post-reconcile Substance re-check when configured.
  * - 'not_required' is ONLY assigned when all 3 critics explicitly returned 'pass' with zero key conflicts.
  */
 export async function runMultiAgentAuditEngine(
@@ -742,6 +775,7 @@ export async function runMultiAgentAuditEngine(
     return { auditedQuestions: [], rejectedQuestions: [], rejectedReasons: [] };
   }
 
+  const auditTimestamp = Date.now();
   const substancePayload = candidates.map((q, idx) =>
     sanitizeQuestionForSubstanceCritic(q, idx)
   );
@@ -750,6 +784,12 @@ export async function runMultiAgentAuditEngine(
     index: idx,
     targetLikert: q.difficultyLikert,
     questionType: q.questionType || 'single_choice',
+    syllabusAnchor:
+      q.coveredChecklistLabels?.slice(0, 2).join(' · ') ||
+      q.auditSummary?.architectTopic ||
+      undefined,
+    materialExcerpt:
+      (q.sourceExcerpt || deps.materialSummary || '').slice(0, 500) || undefined,
     question: q.question,
     options: q.options,
     correctIndex: q.correctIndex,
@@ -1010,6 +1050,10 @@ export async function runMultiAgentAuditEngine(
       sub.blindCorrectIndex < q.options.length &&
       sub.blindCorrectIndex !== q.correctIndex;
 
+    const hasKatexLintWarning = (deps.lintWarningsByQId?.get(q.id) || []).some((w) =>
+      /KaTeX|LaTeX/i.test(w)
+    );
+
     if (
       hasKeyConflict ||
       sub?.verdict === 'reject' ||
@@ -1017,7 +1061,8 @@ export async function runMultiAgentAuditEngine(
       ed?.verdict === 'reject' ||
       sub?.verdict === 'revise' ||
       psy?.verdict === 'revise' ||
-      ed?.verdict === 'revise'
+      ed?.verdict === 'revise' ||
+      hasKatexLintWarning
     ) {
       needsArbitrationIds.add(q.id);
     }
@@ -1073,6 +1118,8 @@ export async function runMultiAgentAuditEngine(
       arbitratorSlot: isDisputed ? deps.arbitratorSlot : undefined,
       arbitratorDecision: initialArbDecision,
       arbitratorNote: initialArbNote,
+      reconciledPostCheckVerdict: undefined,
+      lastAuditAttemptAt: auditTimestamp,
     };
     draftAudit.overallStatus = computeOverallAuditStatus(draftAudit);
 
@@ -1086,6 +1133,7 @@ export async function runMultiAgentAuditEngine(
 
   const rejectedQuestions: QuestionItem[] = [];
   const rejectedReasons: string[] = [];
+  const reconciledModifiedIds = new Set<string>();
 
   if (needsArbitrationIds.size > 0) {
     const disputed = workingQuestions.filter((q) => needsArbitrationIds.has(q.id));
@@ -1096,11 +1144,16 @@ export async function runMultiAgentAuditEngine(
       question: q.question,
       options: q.options,
       builderCorrectIndex: q.correctIndex,
+      correctIndices: q.correctIndices,
+      shortAnswerConfig: q.shortAnswerConfig,
+      matrixConfig: q.matrixConfig,
+      matchingPairs: q.matchingPairs,
       solutionSteps: q.solutionSteps,
       explanationBullets: q.explanationBullets,
       substanceCritique: substanceMap.get(q.id),
       psychometricCritique: psychometricMap.get(q.id),
       editorialCritique: editorialMap.get(q.id),
+      linterWarnings: deps.lintWarningsByQId?.get(q.id) || undefined,
     }));
 
     try {
@@ -1145,6 +1198,7 @@ export async function runMultiAgentAuditEngine(
             arbitratorNote:
               parseError ||
               'Output Arbitrator tidak memuat keputusan valid untuk soal ini — ditandai belum terverifikasi.',
+            lastAuditAttemptAt: auditTimestamp,
           };
           audit.overallStatus = computeOverallAuditStatus(audit);
           nextWorking.push({ ...q, auditSummary: audit });
@@ -1164,6 +1218,7 @@ export async function runMultiAgentAuditEngine(
             arbitratorSlot: arbRes.usedSlotIndex,
             arbitratorDecision: 'rejected',
             arbitratorNote: note,
+            lastAuditAttemptAt: auditTimestamp,
             overallStatus: 'rejected',
           };
           rejectedQuestions.push({ ...q, auditSummary: audit });
@@ -1183,6 +1238,96 @@ export async function runMultiAgentAuditEngine(
             d.correctIndex < safeOpts.length
               ? Math.round(d.correctIndex)
               : q.correctIndex;
+
+          // Non-MCQ structural reconcile support
+          let nextCorrectIndices = q.correctIndices;
+          if (q.questionType === 'multiple_choice' && Array.isArray(d.correctIndices)) {
+            const validMulti = Array.from(
+              new Set(
+                d.correctIndices
+                  .map((n) => Math.round(Number(n)))
+                  .filter((n) => Number.isFinite(n) && n >= 0 && n < safeOpts.length)
+              )
+            );
+            if (validMulti.length >= 1) {
+              nextCorrectIndices = validMulti;
+            }
+          }
+
+          let nextShortAnswerConfig = q.shortAnswerConfig;
+          if (
+            q.questionType === 'short_answer' &&
+            q.shortAnswerConfig &&
+            Array.isArray(d.shortAnswerAcceptedAnswers)
+          ) {
+            const cleanAcc = d.shortAnswerAcceptedAnswers
+              .map((a) => String(a ?? '').trim())
+              .filter(Boolean);
+            if (cleanAcc.length >= 1) {
+              nextShortAnswerConfig = {
+                ...q.shortAnswerConfig,
+                acceptedAnswers: cleanAcc,
+              };
+            }
+          }
+
+          let nextMatrixConfig = q.matrixConfig;
+          if (
+            q.questionType === 'categorical_matrix' &&
+            q.matrixConfig &&
+            Array.isArray(d.matrixCorrectColumnIndices)
+          ) {
+            const overrideByRow = new Map<string, 0 | 1>();
+            for (const entry of d.matrixCorrectColumnIndices) {
+              if (entry && typeof entry.rowId === 'string') {
+                overrideByRow.set(entry.rowId, Number(entry.correctColumnIndex) === 1 ? 1 : 0);
+              }
+            }
+            if (overrideByRow.size > 0) {
+              nextMatrixConfig = {
+                ...q.matrixConfig,
+                rows: q.matrixConfig.rows.map((r) =>
+                  overrideByRow.has(r.id)
+                    ? { ...r, correctColumnIndex: overrideByRow.get(r.id)! }
+                    : r
+                ),
+              };
+            }
+          }
+
+          let nextMatchingPairs = q.matchingPairs;
+          let nextMatchingRights = q.matchingRightOptions;
+          if (q.questionType === 'matching' && Array.isArray(d.matchingPairs)) {
+            const cleanPairs = d.matchingPairs
+              .filter((p) => p && String(p.left || '').trim() && String(p.right || '').trim())
+              .map((p, pIdx) => ({
+                id: String(p.id || `mp-${pIdx + 1}`),
+                left: String(p.left).trim(),
+                right: String(p.right).trim(),
+              }));
+            if (cleanPairs.length >= 2) {
+              nextMatchingPairs = cleanPairs;
+              nextMatchingRights = shuffleStringArrayDeterministic(
+                cleanPairs.map((p) => p.right),
+                `${q.id}-arb-reconcile`
+              );
+            }
+          }
+
+          const nextQuestionText = d.question?.trim() ? d.question.trim() : q.question;
+          const stemOrKeyChanged =
+            nextQuestionText !== q.question ||
+            nextCorrectIdx !== q.correctIndex ||
+            JSON.stringify(safeOpts) !== JSON.stringify(q.options) ||
+            JSON.stringify(nextCorrectIndices) !== JSON.stringify(q.correctIndices) ||
+            JSON.stringify(nextShortAnswerConfig) !== JSON.stringify(q.shortAnswerConfig) ||
+            JSON.stringify(nextMatrixConfig) !== JSON.stringify(q.matrixConfig) ||
+            JSON.stringify(nextMatchingPairs) !== JSON.stringify(q.matchingPairs);
+
+          if (stemOrKeyChanged) {
+            reconciledModifiedIds.add(q.id);
+          }
+
           const nextSteps =
             Array.isArray(d.solutionSteps) && d.solutionSteps.length > 0
               ? d.solutionSteps.map(String)
@@ -1199,15 +1344,21 @@ export async function runMultiAgentAuditEngine(
             arbitratorNote: hasMissingCritic
               ? `${d.arbitratorNote || 'Direkonsiliasi Arbitrator.'} [Catatan: masih ada kritikus yang gagal/belum lengkap sehingga status akhir tetap belum terverifikasi]`
               : d.arbitratorNote || 'Kunci, opsi, dan pembahasan disinkronkan oleh Arbitrator.',
+            lastAuditAttemptAt: auditTimestamp,
           };
           audit.overallStatus = computeOverallAuditStatus(audit);
           if (audit.overallStatus === 'unverified') unverifiedCount++;
 
           const updated: QuestionItem = {
             ...q,
-            question: d.question?.trim() ? d.question.trim() : q.question,
+            question: nextQuestionText,
             options: safeOpts,
             correctIndex: nextCorrectIdx,
+            correctIndices: nextCorrectIndices,
+            shortAnswerConfig: nextShortAnswerConfig,
+            matrixConfig: nextMatrixConfig,
+            matchingPairs: nextMatchingPairs,
+            matchingRightOptions: nextMatchingRights,
             solutionSteps: nextSteps,
             explanationBullets: nextBullets,
             auditSummary: audit,
@@ -1224,6 +1375,7 @@ export async function runMultiAgentAuditEngine(
           arbitratorNote: hasMissingCritic
             ? `${d.arbitratorNote || 'Disetujui Arbitrator.'} [Catatan: ada kritikus wajib yang gagal sehingga status akhir tetap belum terverifikasi]`
             : d.arbitratorNote || 'Disetujui Arbitrator setelah meninjau catatan kritikus.',
+          lastAuditAttemptAt: auditTimestamp,
         };
         audit.overallStatus = computeOverallAuditStatus(audit);
         if (audit.overallStatus === 'pass') approvedCount++;
@@ -1234,12 +1386,137 @@ export async function runMultiAgentAuditEngine(
 
       workingQuestions = nextWorking;
 
+      // =========================================================================
+      // POST-RECONCILIATION BLIND VERIFICATION (Ends Arbitrator Monopoly)
+      // Any question whose stem, options, or answer key was modified by Arbitrator
+      // is verified blindly by Substance Critic WITHOUT leaking the Arbitrator's key.
+      // =========================================================================
+      if (reconciledModifiedIds.size > 0 && deps.invokePostReconcileCheck) {
+        const recheckTargets = workingQuestions.filter((q) => reconciledModifiedIds.has(q.id));
+        if (recheckTargets.length > 0) {
+          const recheckPayload = recheckTargets.map((q, idx) =>
+            sanitizeQuestionForSubstanceCritic(q, idx)
+          );
+          try {
+            const recheckRes = await deps.invokePostReconcileCheck(recheckPayload);
+            const { findingsByIndex, parseError: recheckParseError } =
+              parseStrictCriticFindings<SubstanceFinding>(
+                recheckRes.content,
+                recheckTargets.length,
+                'Verifikasi Ulang Pasca-Rekonsiliasi',
+                ['pass', 'revise', 'reject']
+              );
+
+            let passedCount = 0;
+            let failedCount = 0;
+            const recheckNotes: string[] = [];
+            const recheckMap = new Map<string, SubstanceFinding>();
+            recheckTargets.forEach((t, idx) => {
+              const f = findingsByIndex.get(idx);
+              if (f) recheckMap.set(t.id, f);
+            });
+
+            workingQuestions = workingQuestions.map((q) => {
+              if (!reconciledModifiedIds.has(q.id)) return q;
+              const f = recheckMap.get(q.id);
+              const singleChoiceDisagrees =
+                f &&
+                (!q.questionType || q.questionType === 'single_choice') &&
+                typeof f.blindCorrectIndex === 'number' &&
+                f.blindCorrectIndex >= 0 &&
+                f.blindCorrectIndex < q.options.length &&
+                f.blindCorrectIndex !== q.correctIndex;
+
+              if (!f || f.verdict !== 'pass' || singleChoiceDisagrees) {
+                failedCount++;
+                const failReason = !f
+                  ? recheckParseError || 'Hasil verifikasi ulang buta tidak tersedia.'
+                  : singleChoiceDisagrees
+                  ? `Kunci hasil rekonsiliasi Arbitrator (${q.correctIndex}) tidak sepakat dengan verifikasi ulang buta (${f.blindCorrectIndex}).`
+                  : f.reason || `Verifikasi ulang menilai ${f.verdict}.`;
+                recheckNotes.push(failReason);
+                const postVerdict: CriticVerdict = !f
+                  ? 'unverified'
+                  : f.verdict === 'pass'
+                  ? 'revise'
+                  : f.verdict;
+                const nextAudit: QuestionAuditSummary = {
+                  ...(q.auditSummary || {}),
+                  substanceSlot: recheckRes.usedSlotIndex,
+                  substanceVerdict: postVerdict,
+                  substanceNote: failReason,
+                  reconciledPostCheckVerdict: postVerdict,
+                  arbitratorDecision: 'unverified',
+                  arbitratorNote: `${q.auditSummary?.arbitratorNote || ''} [Verifikasi ulang pasca-rekonsiliasi gagal: ${failReason}]`.trim(),
+                  lastAuditAttemptAt: auditTimestamp,
+                };
+                nextAudit.overallStatus = computeOverallAuditStatus(nextAudit);
+                return { ...q, auditSummary: nextAudit };
+              }
+
+              passedCount++;
+              const nextAudit: QuestionAuditSummary = {
+                ...(q.auditSummary || {}),
+                substanceSlot: recheckRes.usedSlotIndex,
+                substanceVerdict: 'pass',
+                substanceNote: f.reason || q.auditSummary?.substanceNote,
+                reconciledPostCheckVerdict: 'pass',
+                arbitratorNote: `${q.auditSummary?.arbitratorNote || 'Direkonsiliasi Arbitrator.'} [Terverifikasi ulang secara buta]`.trim(),
+                lastAuditAttemptAt: auditTimestamp,
+              };
+              nextAudit.overallStatus = computeOverallAuditStatus(nextAudit);
+              return { ...q, auditSummary: nextAudit };
+            });
+
+            deps.onPostReconcileDone?.({
+              usedSlotIndex: recheckRes.usedSlotIndex,
+              modelId: recheckRes.modelId,
+              latencyMs: recheckRes.latencyMs,
+              checkedCount: recheckTargets.length,
+              passedCount,
+              failedCount,
+              notes: recheckNotes,
+            });
+          } catch (err) {
+            const msg =
+              err instanceof Error
+                ? err.message
+                : 'Verifikasi ulang pasca-rekonsiliasi gagal atau timeout.';
+            workingQuestions = workingQuestions.map((q) => {
+              if (!reconciledModifiedIds.has(q.id)) return q;
+              const nextAudit: QuestionAuditSummary = {
+                ...(q.auditSummary || {}),
+                reconciledPostCheckVerdict: 'unverified',
+                arbitratorDecision: 'unverified',
+                arbitratorNote: `${q.auditSummary?.arbitratorNote || ''} [Verifikasi ulang pasca-rekonsiliasi gagal: ${msg}]`.trim(),
+                lastAuditAttemptAt: auditTimestamp,
+              };
+              nextAudit.overallStatus = computeOverallAuditStatus(nextAudit);
+              return { ...q, auditSummary: nextAudit };
+            });
+
+            deps.onPostReconcileDone?.({
+              usedSlotIndex: deps.substanceSlot,
+              modelId: deps.arbitratorModelId,
+              checkedCount: recheckTargets.length,
+              passedCount: 0,
+              failedCount: recheckTargets.length,
+              notes: [msg],
+            });
+          }
+        }
+      }
+
+      const finalUnverifiedCount = workingQuestions.filter(
+        (q) => q.auditSummary?.overallStatus === 'unverified'
+      ).length;
+
       deps.onArbitratorDone?.({
         usedSlotIndex: arbRes.usedSlotIndex,
         modelId: arbRes.modelId,
         latencyMs: arbRes.latencyMs,
         decisionSummaryVerdict:
-          unverifiedCount > 0
+          finalUnverifiedCount > 0
             ? 'unverified'
             : rejectedCount > 0
             ? 'reject'
@@ -1252,7 +1529,7 @@ export async function runMultiAgentAuditEngine(
         approvedCount,
         reconciledCount,
         rejectedCount,
-        unverifiedCount,
+        unverifiedCount: finalUnverifiedCount,
         rejectedReasons,
       });
     } catch (err) {
@@ -1265,6 +1542,7 @@ export async function runMultiAgentAuditEngine(
           arbitratorSlot: deps.arbitratorSlot,
           arbitratorDecision: 'unverified',
           arbitratorNote: `Arbitrase gagal/timeout (${msg}) — soal ditandai belum terverifikasi dan tidak diluluskan.`,
+          lastAuditAttemptAt: auditTimestamp,
         };
         audit.overallStatus = computeOverallAuditStatus(audit);
         return { ...q, auditSummary: audit };
@@ -1306,6 +1584,35 @@ export async function runMultiAgentAuditEngine(
       unverifiedCount,
       rejectedReasons: [],
     });
+  }
+
+  // Feed Builder quality reputation back to health telemetry
+  if (deps.onRecordAgentQuality) {
+    for (const q of workingQuestions) {
+      if (q.generatedBySlot && q.modelId) {
+        const st = computeOverallAuditStatus(q.auditSummary);
+        if (st === 'pass') {
+          const wasRevised =
+            q.auditSummary?.arbitratorDecision === 'reconciled' ||
+            q.auditSummary?.substanceVerdict === 'revise' ||
+            q.auditSummary?.psychometricVerdict === 'revise';
+          deps.onRecordAgentQuality({
+            slotIndex: q.generatedBySlot,
+            modelId: q.modelId,
+            outcome: wasRevised ? 'revise' : 'pass',
+          });
+        }
+      }
+    }
+    for (const rq of rejectedQuestions) {
+      if (rq.generatedBySlot && rq.modelId) {
+        deps.onRecordAgentQuality({
+          slotIndex: rq.generatedBySlot,
+          modelId: rq.modelId,
+          outcome: 'reject',
+        });
+      }
+    }
   }
 
   return {
