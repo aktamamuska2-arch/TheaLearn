@@ -9,7 +9,7 @@ export interface ExtractedDocumentResult {
   extractedVia: 'server' | 'client';
 }
 
-const MAX_EXTRACTED_CHARS = 60000;
+const MAX_EXTRACTED_CHARS = 1200000;
 const TEXT_EXTENSIONS = new Set([
   '.txt',
   '.md',
@@ -90,8 +90,8 @@ async function extractPdfInBrowser(file: File): Promise<string> {
 
         const cleanedPage = pageLine.trim();
         if (cleanedPage) {
-          pageTexts.push(cleanedPage);
-          totalChars += cleanedPage.length + 2;
+          pageTexts.push(`=== HALAMAN ${pageNum} ===\n${cleanedPage}`);
+          totalChars += cleanedPage.length + 30;
         }
       } finally {
         page.cleanup();

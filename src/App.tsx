@@ -41,6 +41,7 @@ import {
 } from './utils/barProgress';
 import {
   computeMaterialFingerprint,
+  initAppStorage,
   loadActiveSetId,
   loadActiveSlotIndex,
   DEFAULT_SLOT_MODEL_OVERRIDES,
@@ -53,6 +54,7 @@ import {
   loadSlotModelOverrides,
   loadStudySets,
   loadUiLanguage,
+  onStorageHydrated,
   saveActiveSetId,
   saveActiveSlotIndex,
   saveApiKeySlots,
@@ -212,6 +214,16 @@ export default function App() {
       }
       return next;
     });
+  }, []);
+
+  useEffect(() => {
+    initAppStorage();
+    const unsub = onStorageHydrated(() => {
+      setStudySets(loadStudySets());
+      setExamHistory(loadExamHistory());
+      setResearchProjects(loadResearchProjects());
+    });
+    return unsub;
   }, []);
 
   useEffect(() => {
@@ -2219,10 +2231,28 @@ export default function App() {
               {activeTab === 'materials' && activeSet && (
                 <MaterialsView
                   studySet={activeSet}
+                  allStudySets={studySets}
                   uiLang={uiLang}
                   isGenerating={isGenerating}
                   generationTarget={generationTarget}
                   onUpdateStudySet={updateActiveSet}
+                  onMaterialsBinaryRemoved={(removedIds) => {
+                    if (removedIds.length === 0) return;
+                    const idSet = new Set(removedIds);
+                    setStudySets((prev) =>
+                      prev.map((s) =>
+                        s.materials.some((m) => idSet.has(m.id))
+                          ? {
+                              ...s,
+                              materials: s.materials.map((m) =>
+                                idSet.has(m.id) ? { ...m, hasNativeBinary: false } : m
+                              ),
+                              updatedAt: Date.now(),
+                            }
+                          : s
+                      )
+                    );
+                  }}
                   onOpenProvideModal={() => setIsProvideModalOpen(true)}
                   onGenerateQuestions={() => handleGenerateQuestions(4)}
                   onGenerateStudyGuide={handleGenerateStudyGuide}

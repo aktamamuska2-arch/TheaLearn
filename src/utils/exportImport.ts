@@ -1,6 +1,21 @@
+import * as fflate from 'fflate';
 import { FlashcardItem, LikertLevel, MistakeRecord, QuestionItem, StudySet } from '../types';
 import { getDefaultIndicatorsForLikert } from '../constants/variability';
 import { normalizeAuditSummary } from './questionAudit';
+import {
+  getMaterialBinaryWithStatus,
+  requestMaterialHandlePermission,
+  saveMaterialBinary,
+} from './nativeBinaryStore';
+import { buildDocumentHierarchy, saveDocumentHierarchy } from './documentHierarchy';
+
+interface ZipBinaryManifestEntry {
+  materialId: string;
+  entryPath: string;
+  title: string;
+  mimeType: string;
+  size: number;
+}
 
 function downloadTextFile(filename: string, content: string, mimeType: string) {
   const blob = new Blob([content], { type: mimeType });
@@ -24,6 +39,16 @@ export function sanitizeSlug(name: string): string {
   );
 }
 
+function getExtensionFromMime(mimeType?: string): string {
+  if (!mimeType) return 'pdf';
+  const lower = mimeType.toLowerCase();
+  if (lower.includes('pdf')) return 'pdf';
+  if (lower.includes('png')) return 'png';
+  if (lower.includes('jpeg') || lower.includes('jpg')) return 'jpg';
+  if (lower.includes('webp')) return 'webp';
+  return 'bin';
+}
+
 export function exportStudySetJson(studySet: StudySet): void {
   const payload = {
     schema: 'thealearn-studyset-v1',
@@ -35,6 +60,259 @@ export function exportStudySetJson(studySet: StudySet): void {
     JSON.stringify(payload, null, 2),
     'application/json'
   );
+}
+
+export async function exportStudySetZip(
+  studySet: StudySet,
+  onProgress?: (msg: string) => void
+): Promise<void> {
+  const filename = `${sanitizeSlug(studySet.title)}.thealearn.zip`;
+
+  // Acquire showSaveFilePicker immediately while transient user gesture is still valid
+  let writable: FileSystemWritableFileStream | null = null;
+  if (typeof window !== 'undefined' && 'showSaveFilePicker' in window) {
+    try {
+      const handle = await (window as unknown as {
+        showSaveFilePicker: (opts: unknown) => Promise<FileSystemFileHandle>;
+      }).showSaveFilePicker({
+        suggestedName: filename,
+        types: [{ description: 'TheaLearn Study Package', accept: { 'application/zip': ['.zip'] } }],
+      });
+      writable = await handle.createWritable();
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        onProgress?.('');
+        return;
+      }
+      // Fall back to streamed Blob download if picker fails for another reason
+      writable = null;
+    }
+  }
+
+  onProgress?.('Menyiapkan paket arsip ZIP...');
+
+  const fallbackChunks: Uint8Array<ArrayBuffer>[] = [];
+  let writeChain = Promise.resolve();
+  let streamError: Error | null = null;
+
+  const zip = new fflate.Zip((err, chunk, final) => {
+    if (err) {
+      streamError = err;
+      return;
+    }
+    if (chunk && chunk.byteLength > 0) {
+      const ownedChunk = new Uint8Array(chunk);
+      if (writable) {
+        writeChain = writeChain.then(() => writable!.write(ownedChunk));
+      } else {
+        fallbackChunks.push(ownedChunk);
+      }
+    }
+    if (final && writable) {
+      writeChain = writeChain.then(() => writable!.close());
+    }
+  });
+
+  // Pre-build entry descriptors for materials with native binaries
+  const binaryManifest: ZipBinaryManifestEntry[] = [];
+  const materialTargets: Array<{
+    materialId: string;
+    title: string;
+    entryPath: string;
+    mimeType: string;
+  }> = [];
+
+  for (const m of studySet.materials) {
+    if (!m.hasNativeBinary) continue;
+    const cleanName = sanitizeSlug(m.title);
+    const ext = getExtensionFromMime(m.nativeMimeType);
+    const entryPath = `materials/${m.id}_${cleanName}.${ext}`;
+    const mimeType = m.nativeMimeType || 'application/pdf';
+    materialTargets.push({
+      materialId: m.id,
+      title: m.title,
+      entryPath,
+      mimeType,
+    });
+    binaryManifest.push({
+      materialId: m.id,
+      entryPath,
+      title: m.title,
+      mimeType,
+      size: m.nativeFileSize || 0,
+    });
+  }
+
+  // Stream each binary one-by-one using ZipPassThrough (PDFs are already compressed; avoids multi-GB RAM spikes)
+  let addedCount = 0;
+  let skippedZeroCopy = 0;
+  const confirmedManifest: ZipBinaryManifestEntry[] = [];
+  const CHUNK_SIZE = 1024 * 1024; // 1 MB chunks
+
+  for (let i = 0; i < materialTargets.length; i++) {
+    const target = materialTargets[i];
+    onProgress?.(`Mengemas berkas asli (${i + 1}/${materialTargets.length}): ${target.title}...`);
+
+    let lookup = await getMaterialBinaryWithStatus(target.materialId);
+    if (!lookup.binary && lookup.needsPermission) {
+      const granted = await requestMaterialHandlePermission(target.materialId);
+      if (granted) {
+        lookup = await getMaterialBinaryWithStatus(target.materialId);
+      }
+    }
+
+    if (!lookup.binary?.data) {
+      skippedZeroCopy++;
+      continue;
+    }
+
+    const bytes = new Uint8Array(lookup.binary.data);
+    confirmedManifest.push({
+      ...binaryManifest[i],
+      mimeType: lookup.binary.mimeType || target.mimeType,
+      size: bytes.byteLength,
+    });
+
+    const passEntry = new fflate.ZipPassThrough(target.entryPath);
+    zip.add(passEntry);
+
+    if (bytes.byteLength === 0) {
+      passEntry.push(new Uint8Array(0), true);
+    } else {
+      for (let offset = 0; offset < bytes.byteLength; offset += CHUNK_SIZE) {
+        const end = Math.min(offset + CHUNK_SIZE, bytes.byteLength);
+        const slice = bytes.subarray(offset, end);
+        const isLast = end >= bytes.byteLength;
+        passEntry.push(slice, isLast);
+      }
+    }
+
+    addedCount++;
+    // Yield periodically to keep UI responsive & flush writable queue
+    await writeChain;
+  }
+
+  // Write studyset.json manifest (with confirmed binaryManifest) via ZipDeflate level 6
+  const manifestPayload = {
+    schema: 'thealearn-studyset-package-v2',
+    exportedAt: new Date().toISOString(),
+    binaryManifest: confirmedManifest,
+    studySet,
+  };
+  const jsonEntry = new fflate.ZipDeflate('studyset.json', { level: 6 });
+  zip.add(jsonEntry);
+  jsonEntry.push(fflate.strToU8(JSON.stringify(manifestPayload, null, 2)), true);
+
+  onProgress?.(`Menyelesaikan arsip ZIP (${addedCount} berkas)...`);
+  zip.end();
+
+  await writeChain;
+  if (streamError) {
+    if (writable) {
+      await writable.abort().catch(() => {});
+    }
+    throw streamError;
+  }
+
+  if (!writable) {
+    const blob = new Blob(fallbackChunks, { type: 'application/zip' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  if (skippedZeroCopy > 0) {
+    onProgress?.(
+      `Arsip ZIP selesai (${addedCount} berkas dikemas, ${skippedZeroCopy} file Zero-Copy belum diberi izin akses).`
+    );
+  } else {
+    onProgress?.(`Arsip ZIP selesai (${addedCount} berkas PDF/dokumen ikut terkemas).`);
+  }
+}
+
+export async function importStudySetZip(
+  file: File,
+  onProgress?: (msg: string) => void
+): Promise<StudySet> {
+  onProgress?.('Membuka arsip ZIP...');
+  const buffer = await file.arrayBuffer();
+  const unzipped = fflate.unzipSync(new Uint8Array(buffer));
+
+  const manifestBytes = unzipped['studyset.json'];
+  if (!manifestBytes) {
+    throw new Error('Berkas .zip tidak memiliki studyset.json yang valid.');
+  }
+
+  const manifestStr = fflate.strFromU8(manifestBytes);
+  const parsedRaw = JSON.parse(manifestStr) as {
+    binaryManifest?: ZipBinaryManifestEntry[];
+  };
+  const manifestByPath = new Map<string, ZipBinaryManifestEntry>();
+  if (Array.isArray(parsedRaw?.binaryManifest)) {
+    for (const entry of parsedRaw.binaryManifest) {
+      if (entry?.entryPath && entry?.materialId) {
+        manifestByPath.set(entry.entryPath, entry);
+      }
+    }
+  }
+
+  const studySet = parseImportedStudySetJson(manifestStr);
+
+  onProgress?.('Memulihkan berkas asli ke brankas lokal...');
+  for (const [path, bytes] of Object.entries(unzipped)) {
+    if (!path.startsWith('materials/') || bytes.byteLength === 0) continue;
+
+    const manifestEntry = manifestByPath.get(path);
+    let targetMatId = manifestEntry?.materialId ?? null;
+    let mimeType = manifestEntry?.mimeType || 'application/pdf';
+
+    if (!targetMatId) {
+      // Fallback for legacy v1 packages without binaryManifest
+      const filename = path.slice('materials/'.length);
+      const knownMatch = studySet.materials.find((m) => filename.startsWith(`${m.id}_`));
+      if (knownMatch) {
+        targetMatId = knownMatch.id;
+      } else {
+        const matIdMatch = filename.match(/^(mat-[a-z0-9-]+)_/i);
+        targetMatId = matIdMatch ? matIdMatch[1] : null;
+      }
+      if (filename.endsWith('.png')) mimeType = 'image/png';
+      else if (filename.endsWith('.jpg') || filename.endsWith('.jpeg')) mimeType = 'image/jpeg';
+      else if (filename.endsWith('.webp')) mimeType = 'image/webp';
+    }
+
+    if (targetMatId) {
+      const matchingMat = studySet.materials.find((m) => m.id === targetMatId);
+      const ownedBytes = new Uint8Array(bytes);
+      const blob = new Blob([ownedBytes], { type: mimeType });
+      await saveMaterialBinary(targetMatId, blob, {
+        filename: manifestEntry?.title || matchingMat?.title || path.slice('materials/'.length),
+        mimeType,
+      });
+      if (matchingMat) {
+        matchingMat.hasNativeBinary = true;
+        matchingMat.nativeMimeType = mimeType;
+        matchingMat.nativeFileSize = bytes.byteLength;
+      }
+    }
+  }
+
+  onProgress?.('Membangun indeks peta bab untuk AI...');
+  for (const mat of studySet.materials) {
+    if (mat.content || (mat.pageNotes && mat.pageNotes.length > 0)) {
+      await saveDocumentHierarchy(
+        buildDocumentHierarchy(mat.id, mat.title, mat.content || '', mat.pageNotes)
+      );
+    }
+  }
+
+  onProgress?.('Study Set dan semua berkas asli berhasil dipulihkan!');
+  return studySet;
 }
 
 export function parseImportedStudySetJson(rawJson: string): StudySet {

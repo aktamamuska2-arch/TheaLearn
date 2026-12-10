@@ -11,6 +11,7 @@ import {
 } from '../types';
 import { CATALOG_STUDY_SETS } from '../data/catalogSets';
 import { normalizeAuditSummary } from './questionAudit';
+import { compressGzip, decompressGzip } from './compression';
 
 function normalizeQuestionListAudit(items: unknown): QuestionItem[] {
   if (!Array.isArray(items)) return [];
@@ -37,6 +38,152 @@ const KEYS = {
   SLOT_MODEL_OVERRIDES: 'thealearn_slot_model_overrides_v1',
 };
 
+const IDB_STORE_NAME = 'thealearn_compressed_store_v1';
+const IDB_STORE_TABLE = 'compressed_records';
+
+function openAppStoreDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB tidak tersedia.'));
+      return;
+    }
+    const req = indexedDB.open(IDB_STORE_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE_TABLE)) {
+        db.createObjectStore(IDB_STORE_TABLE, { keyPath: 'key' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Gagal membuka IndexedDB.'));
+  });
+}
+
+async function writeCompressedIdb(key: string, data: unknown): Promise<void> {
+  try {
+    const compressed = await compressGzip(data);
+    const db = await openAppStoreDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE_TABLE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE_TABLE);
+      store.put({ key, data: compressed, updatedAt: Date.now() });
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error);
+      };
+    });
+  } catch (err) {
+    console.warn(`Gagal menulis compressed IndexedDB untuk ${key}:`, err);
+  }
+}
+
+async function readCompressedIdb<T>(key: string): Promise<T | null> {
+  try {
+    const db = await openAppStoreDb();
+    const record = await new Promise<{ key: string; data: Uint8Array } | null>((resolve) => {
+      const tx = db.transaction(IDB_STORE_TABLE, 'readonly');
+      const store = tx.objectStore(IDB_STORE_TABLE);
+      const req = store.get(key);
+      req.onsuccess = () => resolve((req.result as { key: string; data: Uint8Array } | undefined) ?? null);
+      req.onerror = () => resolve(null);
+    });
+    db.close();
+    if (!record || !record.data) return null;
+    return await decompressGzip<T>(record.data);
+  } catch {
+    return null;
+  }
+}
+
+// In-memory cache for ultra-fast zero-latency reads
+let cachedStudySets: StudySet[] | null = null;
+let cachedExamHistory: ExamSession[] | null = null;
+let cachedResearchProjects: ResearchProject[] | null = null;
+const hydrationListeners: Set<() => void> = new Set();
+let isStorageHydrated = false;
+
+export function onStorageHydrated(cb: () => void): () => void {
+  hydrationListeners.add(cb);
+  if (isStorageHydrated) {
+    cb();
+  }
+  return () => {
+    hydrationListeners.delete(cb);
+  };
+}
+
+/**
+ * Initialize high-capacity storage:
+ * Loads compressed data from IndexedDB, migrates legacy localStorage data,
+ * and notifies subscribers once hydrated.
+ */
+export async function initAppStorage(): Promise<void> {
+  try {
+    // 1. Study sets
+    const idbSets = await readCompressedIdb<StudySet[]>(KEYS.STUDY_SETS);
+    if (idbSets && Array.isArray(idbSets) && idbSets.length > 0) {
+      cachedStudySets = sanitizeLoadedStudySets(idbSets);
+    } else {
+      // Check legacy localStorage
+      const legacy = safeRead<StudySet[] | null>(KEYS.STUDY_SETS, null);
+      if (legacy && Array.isArray(legacy) && legacy.length > 0) {
+        cachedStudySets = sanitizeLoadedStudySets(legacy);
+        // Migrate to compressed IndexedDB
+        await writeCompressedIdb(KEYS.STUDY_SETS, cachedStudySets);
+      } else {
+        cachedStudySets = [...CATALOG_STUDY_SETS];
+        await writeCompressedIdb(KEYS.STUDY_SETS, cachedStudySets);
+      }
+    }
+
+    // 2. Exam history
+    const idbExams = await readCompressedIdb<ExamSession[]>(KEYS.EXAM_HISTORY);
+    if (idbExams && Array.isArray(idbExams)) {
+      cachedExamHistory = idbExams.map((ex) => ({
+        ...ex,
+        questions: normalizeQuestionListAudit(ex.questions),
+      }));
+    } else {
+      const legacy = safeRead<ExamSession[]>(KEYS.EXAM_HISTORY, []);
+      cachedExamHistory = legacy.map((ex) => ({
+        ...ex,
+        questions: normalizeQuestionListAudit(ex.questions),
+      }));
+      if (cachedExamHistory.length > 0) {
+        await writeCompressedIdb(KEYS.EXAM_HISTORY, cachedExamHistory);
+      }
+    }
+
+    // 3. Research projects
+    const idbProjects = await readCompressedIdb<ResearchProject[]>(KEYS.RESEARCH_PROJECTS);
+    if (idbProjects && Array.isArray(idbProjects)) {
+      cachedResearchProjects = idbProjects;
+    } else {
+      const legacy = safeRead<ResearchProject[]>(KEYS.RESEARCH_PROJECTS, []);
+      cachedResearchProjects = legacy;
+      if (cachedResearchProjects.length > 0) {
+        await writeCompressedIdb(KEYS.RESEARCH_PROJECTS, cachedResearchProjects);
+      }
+    }
+
+    isStorageHydrated = true;
+    for (const listener of hydrationListeners) {
+      try {
+        listener();
+      } catch (err) {
+        console.error('Error in storage hydration listener:', err);
+      }
+    }
+  } catch (err) {
+    console.error('initAppStorage error:', err);
+    isStorageHydrated = true;
+  }
+}
+
 export function createInitialSlots(): ApiKeySlot[] {
   return Array.from({ length: 6 }, (_, idx) => ({
     slotIndex: idx + 1,
@@ -57,11 +204,31 @@ function safeRead<T>(key: string, fallback: T): T {
   }
 }
 
+const MAX_LOCAL_CACHE_BYTES = 800_000;
+
 function safeWrite(key: string, value: unknown): void {
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch {
     // Ignore quota errors gracefully
+  }
+}
+
+function safeWriteBoundedCache(key: string, value: unknown): void {
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized.length <= MAX_LOCAL_CACHE_BYTES) {
+      localStorage.setItem(key, serialized);
+    } else {
+      // Data lives in compressed IndexedDB; keep localStorage uncluttered
+      localStorage.removeItem(key);
+    }
+  } catch {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // Ignore
+    }
   }
 }
 
@@ -78,11 +245,7 @@ const VALID_SUBJECT_FOCUSES = new Set([
   'upcoming',
 ]);
 
-export function loadStudySets(): StudySet[] {
-  const saved = safeRead<StudySet[] | null>(KEYS.STUDY_SETS, null);
-  if (!saved || !Array.isArray(saved) || saved.length === 0) {
-    return CATALOG_STUDY_SETS;
-  }
+function sanitizeLoadedStudySets(saved: StudySet[]): StudySet[] {
   return saved.map((s) => ({
     ...s,
     subjectFocus:
@@ -119,6 +282,19 @@ export function loadStudySets(): StudySet[] {
   }));
 }
 
+export function loadStudySets(): StudySet[] {
+  if (cachedStudySets && cachedStudySets.length > 0) {
+    return cachedStudySets;
+  }
+  const saved = safeRead<StudySet[] | null>(KEYS.STUDY_SETS, null);
+  if (!saved || !Array.isArray(saved) || saved.length === 0) {
+    cachedStudySets = [...CATALOG_STUDY_SETS];
+    return cachedStudySets;
+  }
+  cachedStudySets = sanitizeLoadedStudySets(saved);
+  return cachedStudySets;
+}
+
 export function computeMaterialFingerprint(studySet: Pick<StudySet, 'title' | 'promptTopic' | 'materials'>): string {
   const matSig = (studySet.materials || [])
     .map((m) => `${m.id}:${m.charCount}`)
@@ -127,7 +303,11 @@ export function computeMaterialFingerprint(studySet: Pick<StudySet, 'title' | 'p
 }
 
 export function saveStudySets(sets: StudySet[]): void {
-  safeWrite(KEYS.STUDY_SETS, sets);
+  cachedStudySets = sets;
+  // Primary persistence: gzip-compressed IndexedDB (handles gigabytes safely)
+  void writeCompressedIdb(KEYS.STUDY_SETS, sets);
+  // Bounded cache in localStorage only when small (<800 KB) for instant boot
+  safeWriteBoundedCache(KEYS.STUDY_SETS, sets);
 }
 
 export function loadActiveSetId(sets: StudySet[]): string {
@@ -224,22 +404,28 @@ export function saveFeedbackLogs(logs: FeedbackLogEntry[]): void {
 }
 
 export function loadExamHistory(): ExamSession[] {
+  if (cachedExamHistory) return cachedExamHistory;
   const exams = safeRead<ExamSession[]>(KEYS.EXAM_HISTORY, []);
   if (!Array.isArray(exams)) return [];
-  return exams.map((ex) => ({
+  cachedExamHistory = exams.map((ex) => ({
     ...ex,
     questions: normalizeQuestionListAudit(ex.questions),
   }));
+  return cachedExamHistory;
 }
 
 export function saveExamHistory(exams: ExamSession[]): void {
-  safeWrite(KEYS.EXAM_HISTORY, exams.slice(0, 30));
+  const trimmed = exams.slice(0, 30);
+  cachedExamHistory = trimmed;
+  void writeCompressedIdb(KEYS.EXAM_HISTORY, trimmed);
+  safeWriteBoundedCache(KEYS.EXAM_HISTORY, trimmed);
 }
 
 export function loadResearchProjects(): ResearchProject[] {
+  if (cachedResearchProjects) return cachedResearchProjects;
   const saved = safeRead<ResearchProject[] | null>(KEYS.RESEARCH_PROJECTS, null);
   if (!saved || !Array.isArray(saved)) return [];
-  return saved.map((p) => ({
+  cachedResearchProjects = saved.map((p) => ({
     ...p,
     sources: Array.isArray(p.sources) ? p.sources : [],
     reportSections: Array.isArray(p.reportSections) ? p.reportSections : [],
@@ -248,10 +434,14 @@ export function loadResearchProjects(): ResearchProject[] {
     agentTrace: Array.isArray(p.agentTrace) ? p.agentTrace : [],
     roleAssignments: Array.isArray(p.roleAssignments) ? p.roleAssignments : [],
   }));
+  return cachedResearchProjects;
 }
 
 export function saveResearchProjects(projects: ResearchProject[]): void {
-  safeWrite(KEYS.RESEARCH_PROJECTS, projects.slice(0, 20));
+  const trimmed = projects.slice(0, 20);
+  cachedResearchProjects = trimmed;
+  void writeCompressedIdb(KEYS.RESEARCH_PROJECTS, trimmed);
+  safeWriteBoundedCache(KEYS.RESEARCH_PROJECTS, trimmed);
 }
 
 export const DEFAULT_SLOT_MODEL_OVERRIDES: SlotModelOverrides = {
@@ -274,4 +464,3 @@ export function loadSlotModelOverrides(): SlotModelOverrides {
 export function saveSlotModelOverrides(overrides: SlotModelOverrides): void {
   safeWrite(KEYS.SLOT_MODEL_OVERRIDES, overrides);
 }
-

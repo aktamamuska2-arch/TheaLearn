@@ -15,7 +15,12 @@ import {
   scanPdfWithTransparency,
 } from '../utils/pdfVisionScanner';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
-import { cloneMaterialBinary, saveMaterialBinary } from '../utils/nativeBinaryStore';
+import {
+  cloneMaterialBinary,
+  saveMaterialBinary,
+  saveMaterialExternalHandle,
+} from '../utils/nativeBinaryStore';
+import { buildDocumentHierarchy, saveDocumentHierarchy } from '../utils/documentHierarchy';
 import {
   BookOpen,
   CheckCircle2,
@@ -27,6 +32,7 @@ import {
   FileVideo,
   GitMerge,
   GraduationCap,
+  HardDrive,
   Info,
   Loader2,
   Maximize2,
@@ -79,8 +85,9 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Transparent PDF Scanning state
+  // Transparent PDF Scanning & Storage Mode state
   const [pdfScanMode, setPdfScanMode] = useState<PdfScanMode>('native_fast');
+  const [storageMode, setStorageMode] = useState<'opfs' | 'handle'>('opfs');
   const [scanSession, setScanSession] = useState<PdfScanSession | null>(null);
   const [isProcessExpanded, setIsProcessExpanded] = useState(false);
   const [pendingMaterials, setPendingMaterials] = useState<MaterialItem[] | null>(null);
@@ -98,6 +105,8 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
   const [selectedCombineIds, setSelectedCombineIds] = useState<string[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const supportsFileSystemAccess =
+    typeof window !== 'undefined' && 'showOpenFilePicker' in window;
 
   if (!isOpen) return null;
   const isId = uiLang === 'id';
@@ -133,8 +142,11 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
     onClose();
   };
 
-  const handleFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const processIncomingEntries = async (
+    entries: Array<{ file: File; handle?: FileSystemFileHandle }>,
+    forceHandleMode = false
+  ) => {
+    if (!entries || entries.length === 0) return;
     setErrorMsg(null);
     setStatusMsg(null);
     setPendingMaterials(null);
@@ -146,10 +158,36 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
 
     const added: MaterialItem[] = [];
     let hadPdf = false;
+    const useHandleMode = forceHandleMode || storageMode === 'handle';
+
+    const persistBinaryForMaterial = async (
+      matId: string,
+      file: File,
+      handle?: FileSystemFileHandle,
+      defaultMime?: string
+    ): Promise<boolean> => {
+      try {
+        if (useHandleMode && handle) {
+          await saveMaterialExternalHandle(matId, handle, {
+            filename: file.name,
+            mimeType: file.type || defaultMime,
+          });
+          return true;
+        }
+        await saveMaterialBinary(matId, file, {
+          filename: file.name,
+          mimeType: file.type || defaultMime,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
 
     try {
-      for (const file of Array.from(files)) {
+      for (const entry of entries) {
         if (controller.signal.aborted) break;
+        const { file, handle } = entry;
         const lower = file.name.toLowerCase();
 
         // Image files -> Coarena Vision extraction
@@ -183,15 +221,14 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
           });
 
           const imgMatId = `mat-img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-          let savedImgBinary = false;
-          try {
-            await saveMaterialBinary(imgMatId, file);
-            savedImgBinary = true;
-          } catch {
-            savedImgBinary = false;
-          }
+          const savedImgBinary = await persistBinaryForMaterial(
+            imgMatId,
+            file,
+            handle,
+            file.type || 'image/png'
+          );
 
-          added.push({
+          const imgItem: MaterialItem = {
             id: imgMatId,
             sourceType: 'image',
             title: file.name,
@@ -201,11 +238,13 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
             nativeMimeType: file.type || 'image/png',
             nativeFileSize: file.size,
             createdAt: Date.now(),
-          });
+          };
+          void saveDocumentHierarchy(buildDocumentHierarchy(imgItem.id, imgItem.title, imgItem.content));
+          added.push(imgItem);
           continue;
         }
 
-        // PDF files -> Preserve native PDF in IndexedDB + transparent page indexing
+        // PDF files -> Preserve native PDF in OPFS/Zero-Copy Handle + transparent page indexing
         if (file.type === 'application/pdf' || lower.endsWith('.pdf')) {
           hadPdf = true;
           setStatusMsg(
@@ -215,13 +254,12 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
           );
 
           const pdfMatId = `mat-pdf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-          let savedPdfBinary = false;
-          try {
-            await saveMaterialBinary(pdfMatId, file);
-            savedPdfBinary = true;
-          } catch {
-            savedPdfBinary = false;
-          }
+          const savedPdfBinary = await persistBinaryForMaterial(
+            pdfMatId,
+            file,
+            handle,
+            'application/pdf'
+          );
 
           const pdfResult = await scanPdfWithTransparency({
             file,
@@ -240,7 +278,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
             },
           });
 
-          added.push({
+          const pdfItem: MaterialItem = {
             id: pdfMatId,
             sourceType: 'upload',
             title: pdfResult.filename,
@@ -252,7 +290,11 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
             nativeFileSize: file.size,
             nativePageCount: pdfResult.totalPages,
             createdAt: Date.now(),
-          });
+          };
+          void saveDocumentHierarchy(
+            buildDocumentHierarchy(pdfItem.id, pdfItem.title, pdfItem.content, pdfItem.pageNotes)
+          );
+          added.push(pdfItem);
           continue;
         }
 
@@ -264,20 +306,21 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
         );
 
         const data = await extractDocumentText(file);
-
-        added.push({
-          id: `mat-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        const docMatId = `mat-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const docItem: MaterialItem = {
+          id: docMatId,
           sourceType: 'upload',
           title: data.filename || file.name,
           content: data.extractedText,
           charCount: data.charCount || data.extractedText.length,
           createdAt: Date.now(),
-        });
+        };
+        void saveDocumentHierarchy(buildDocumentHierarchy(docItem.id, docItem.title, docItem.content));
+        added.push(docItem);
       }
 
       if (added.length > 0) {
         if (hadPdf) {
-          // Keep inspector visible so user can inspect AI page notes & scribbles before saving!
           setPendingMaterials(added);
           setStatusMsg(null);
         } else {
@@ -294,6 +337,44 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
       if (!hadPdf) {
         setStatusMsg(null);
       }
+    }
+  };
+
+  const handleFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    await processIncomingEntries(Array.from(files).map((file) => ({ file })));
+  };
+
+  const handlePickExternalFile = async (forceZeroCopy = true) => {
+    if (typeof window !== 'undefined' && 'showOpenFilePicker' in window) {
+      try {
+        const handles: FileSystemFileHandle[] = await (window as any).showOpenFilePicker({
+          multiple: true,
+          types: [
+            {
+              description: 'Dokumen & PDF',
+              accept: {
+                'application/pdf': ['.pdf'],
+                'text/*': ['.txt', '.md', '.csv', '.json'],
+                'image/*': ['.png', '.jpg', '.jpeg', '.webp'],
+              },
+            },
+          ],
+        });
+        if (!handles || handles.length === 0) return;
+        const entries: Array<{ file: File; handle: FileSystemFileHandle }> = [];
+        for (const h of handles) {
+          const f = await h.getFile();
+          entries.push({ file: f, handle: h });
+        }
+        await processIncomingEntries(entries, forceZeroCopy);
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          setErrorMsg(err instanceof Error ? err.message : 'Gagal membuka berkas lokal.');
+        }
+      }
+    } else {
+      fileInputRef.current?.click();
     }
   };
 
@@ -349,17 +430,17 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
         return;
       }
 
-      onAddMaterials([
-        {
-          id: `mat-yt-${Date.now()}`,
-          sourceType: 'youtube',
-          title: `YouTube: ${data.title}`,
-          sourceUrl: data.canonicalUrl,
-          content: data.extractedText,
-          charCount: data.charCount || data.extractedText.length,
-          createdAt: Date.now(),
-        },
-      ]);
+      const ytMat: MaterialItem = {
+        id: `mat-yt-${Date.now()}`,
+        sourceType: 'youtube',
+        title: `YouTube: ${data.title}`,
+        sourceUrl: data.canonicalUrl,
+        content: data.extractedText,
+        charCount: data.charCount || data.extractedText.length,
+        createdAt: Date.now(),
+      };
+      void saveDocumentHierarchy(buildDocumentHierarchy(ytMat.id, ytMat.title, ytMat.content));
+      onAddMaterials([ytMat]);
       setYoutubeUrl('');
       onClose();
     } catch (err) {
@@ -377,16 +458,16 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
       return;
     }
 
-    onAddMaterials([
-      {
-        id: `mat-paste-${Date.now()}`,
-        sourceType: 'paste',
-        title: pasteTitle.trim() || (isId ? 'Catatan Materi' : 'Pasted Study Notes'),
-        content: pasteContent.trim(),
-        charCount: pasteContent.trim().length,
-        createdAt: Date.now(),
-      },
-    ]);
+    const pasteMat: MaterialItem = {
+      id: `mat-paste-${Date.now()}`,
+      sourceType: 'paste',
+      title: pasteTitle.trim() || (isId ? 'Catatan Materi' : 'Pasted Study Notes'),
+      content: pasteContent.trim(),
+      charCount: pasteContent.trim().length,
+      createdAt: Date.now(),
+    };
+    void saveDocumentHierarchy(buildDocumentHierarchy(pasteMat.id, pasteMat.title, pasteMat.content));
+    onAddMaterials([pasteMat]);
     setPasteTitle('');
     setPasteContent('');
     onClose();
@@ -831,18 +912,121 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
                 </div>
               </div>
 
+              {/* Storage Mode Toggle (Chrome/Edge OPFS vs Zero-Copy Handle) */}
+              <div className="space-y-2 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-[#94969C]">
+                    {isId ? 'Mode Simpan PDF Asli:' : 'Native PDF Storage Mode:'}
+                  </span>
+                  {supportsFileSystemAccess && (
+                    <button
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => void handlePickExternalFile(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#1E2025] hover:bg-[#272A30] border border-[#343840] text-[11px] font-medium text-[#E8A838] transition-colors"
+                    >
+                      <HardDrive className="w-3.5 h-3.5" />
+                      {isId ? 'Pilih File (Zero-Copy)' : 'Pick File (Zero-Copy)'}
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => setStorageMode('opfs')}
+                    className={`text-left rounded-lg px-3 py-2 border transition-colors ${
+                      storageMode === 'opfs'
+                        ? 'bg-[#1E2025] border-[#E8A838] text-[#F4F3EF]'
+                        : 'bg-[#0E0F11] border-[#272A30] text-[#D4D3CE] hover:border-[#343840]'
+                    }`}
+                  >
+                    <p className="text-[11px] font-semibold">
+                      {isId ? 'Simpan ke Brankas OPFS (Aman)' : 'Copy to OPFS Vault (Safe)'}
+                    </p>
+                    <p className="text-[10px] text-[#94969C] mt-0.5">
+                      {isId
+                        ? 'Tersimpan permanen di brankas Chrome/Edge + deduplikasi SHA-256'
+                        : 'Saved in Chrome/Edge OPFS with SHA-256 deduplication'}
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isProcessing || !supportsFileSystemAccess}
+                    onClick={() => setStorageMode('handle')}
+                    className={`text-left rounded-lg px-3 py-2 border transition-colors disabled:opacity-45 ${
+                      storageMode === 'handle'
+                        ? 'bg-[#1E2025] border-[#E8A838] text-[#F4F3EF]'
+                        : 'bg-[#0E0F11] border-[#272A30] text-[#D4D3CE] hover:border-[#343840]'
+                    }`}
+                  >
+                    <p className="text-[11px] font-semibold">
+                      {isId ? 'Tautkan Zero-Copy (0 MB Browser)' : 'Link Zero-Copy (0 MB Browser)'}
+                    </p>
+                    <p className="text-[10px] text-[#94969C] mt-0.5">
+                      {isId
+                        ? 'Baca langsung dari disk komputer tanpa menyalin PDF ke browser'
+                        : 'Reads directly from local disk without copying PDF bytes'}
+                    </p>
+                  </button>
+                </div>
+              </div>
+
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
                   setIsDragging(true);
                 }}
                 onDragLeave={() => setIsDragging(false)}
-                onDrop={(e) => {
+                onDrop={async (e) => {
                   e.preventDefault();
                   setIsDragging(false);
-                  if (!isProcessing) handleFiles(e.dataTransfer.files);
+                  if (isProcessing) return;
+
+                  // Synchronously capture FileSystemFileHandles and Files on tick 1 before any await
+                  const fallbackFiles = Array.from(e.dataTransfer.files);
+                  const items = Array.from(e.dataTransfer.items || []);
+                  const handlePromises = items.map(async (item) => {
+                    const anyItem = item as DataTransferItem & {
+                      getAsFileSystemHandle?: () => Promise<FileSystemHandle | null>;
+                    };
+                    if (
+                      item.kind === 'file' &&
+                      typeof anyItem.getAsFileSystemHandle === 'function'
+                    ) {
+                      try {
+                        const h = await anyItem.getAsFileSystemHandle();
+                        if (h && h.kind === 'file') {
+                          return h as FileSystemFileHandle;
+                        }
+                      } catch {
+                        // Ignore
+                      }
+                    }
+                    return undefined;
+                  });
+
+                  const resolvedHandles = await Promise.all(handlePromises);
+                  const entries: Array<{ file: File; handle?: FileSystemFileHandle }> = [];
+                  for (let i = 0; i < fallbackFiles.length; i++) {
+                    entries.push({
+                      file: fallbackFiles[i],
+                      handle: resolvedHandles[i],
+                    });
+                  }
+                  if (entries.length > 0) {
+                    await processIncomingEntries(entries, false);
+                  }
                 }}
-                onClick={() => !isProcessing && fileInputRef.current?.click()}
+                onClick={() => {
+                  if (isProcessing) return;
+                  if (storageMode === 'handle' && supportsFileSystemAccess) {
+                    void handlePickExternalFile(true);
+                  } else {
+                    fileInputRef.current?.click();
+                  }
+                }}
                 className={`cursor-pointer rounded-xl border-2 border-dashed px-6 py-9 text-center transition-colors ${
                   isProcessing
                     ? 'border-[#272A30] bg-[#0E0F11] opacity-60 cursor-wait'

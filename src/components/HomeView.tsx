@@ -3,10 +3,13 @@ import { motion } from 'motion/react';
 import { NavTab, StudySet, SubjectFocus, UiLanguage } from '../types';
 import {
   exportStudySetJson,
+  exportStudySetZip,
+  importStudySetZip,
   parseImportedStudySetJson,
 } from '../utils/exportImport';
 import {
   AlertCircle,
+  Archive,
   ArrowRight,
   BookOpen,
   Download,
@@ -16,6 +19,7 @@ import {
   GraduationCap,
   KeyRound,
   Layers,
+  Loader2,
   Star,
   Trash2,
   Upload,
@@ -48,6 +52,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenApiKeyModal,
 }) => {
   const [importError, setImportError] = useState<string | null>(null);
+  const [isExportingZip, setIsExportingZip] = useState<string | null>(null);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const isId = uiLang === 'id';
 
@@ -81,16 +87,47 @@ export const HomeView: React.FC<HomeViewProps> = ({
     };
   }, [studySets]);
 
-  const handleImportJson = async (files: FileList | null) => {
+  const handleExportZip = async (set: StudySet) => {
+    if (isExportingZip) return;
+    setImportError(null);
+    setIsExportingZip(set.id);
+    try {
+      await exportStudySetZip(set, (msg) => {
+        setExportNotice(msg ? msg : null);
+      });
+    } catch (err) {
+      setExportNotice(null);
+      setImportError(
+        err instanceof Error
+          ? err.message
+          : isId
+          ? 'Gagal mengekspor arsip ZIP Study Set.'
+          : 'Failed to export Study Set ZIP archive.'
+      );
+    } finally {
+      setIsExportingZip(null);
+      setTimeout(() => setExportNotice(null), 4500);
+    }
+  };
+
+  const handleImportFile = async (files: FileList | null) => {
     const file = files?.[0];
     if (!file) return;
     setImportError(null);
     try {
-      const text = await file.text();
-      const setObj = parseImportedStudySetJson(text);
-      onImportStudySet(setObj);
+      if (file.name.toLowerCase().endsWith('.zip')) {
+        setExportNotice(isId ? 'Membuka dan memulihkan berkas ZIP...' : 'Unpacking and restoring ZIP...');
+        const setObj = await importStudySetZip(file, (msg) => setExportNotice(msg));
+        onImportStudySet(setObj);
+        setTimeout(() => setExportNotice(null), 3500);
+      } else {
+        const text = await file.text();
+        const setObj = parseImportedStudySetJson(text);
+        onImportStudySet(setObj);
+      }
     } catch (err) {
-      setImportError(err instanceof Error ? err.message : 'Gagal membaca JSON Study Set.');
+      setExportNotice(null);
+      setImportError(err instanceof Error ? err.message : 'Gagal membaca berkas Study Set.');
     }
   };
 
@@ -175,9 +212,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
               <input
                 ref={fileRef}
                 type="file"
-                accept=".json"
+                accept=".json,.zip"
                 className="hidden"
-                onChange={(e) => handleImportJson(e.target.files)}
+                onChange={(e) => handleImportFile(e.target.files)}
               />
               <button
                 type="button"
@@ -185,7 +222,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
               >
                 <Upload className="w-3.5 h-3.5" />
-                {isId ? 'Impor JSON' : 'Import JSON'}
+                {isId ? 'Impor JSON / ZIP' : 'Import JSON / ZIP'}
               </button>
             </div>
           </div>
@@ -311,6 +348,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
       )}
 
+      {exportNotice && (
+        <div className="rounded-xl bg-[#17191C] border border-[#E8A838]/40 px-4 py-3 flex items-center gap-2.5 text-xs text-[#F4F3EF]">
+          {isExportingZip ? (
+            <Loader2 className="w-4 h-4 text-[#E8A838] animate-spin shrink-0" />
+          ) : (
+            <Archive className="w-4 h-4 text-[#34D399] shrink-0" />
+          )}
+          <span>{exportNotice}</span>
+        </div>
+      )}
+
       {importError && (
         <div className="rounded-xl bg-[#261214] border border-[#F87171]/40 px-4 py-3 text-xs text-[#FCA5A5]">
           {importError}
@@ -357,9 +405,27 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
+                        onClick={() => handleExportZip(set)}
+                        disabled={Boolean(isExportingZip)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-mono text-[#E8A838] hover:text-[#F0B954] hover:bg-[#1E2025] disabled:opacity-50 transition-colors"
+                        title={
+                          isId
+                            ? 'Ekspor Arsip ZIP (JSON + Semua PDF Asli)'
+                            : 'Export ZIP Archive (JSON + Original PDFs)'
+                        }
+                      >
+                        {isExportingZip === set.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Archive className="w-3.5 h-3.5" />
+                        )}
+                        <span>ZIP</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => exportStudySetJson(set)}
                         className="p-1.5 rounded-lg text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#1E2025] transition-colors"
-                        title={isId ? 'Ekspor JSON' : 'Export JSON'}
+                        title={isId ? 'Ekspor JSON Saja' : 'Export JSON Only'}
                       >
                         <Download className="w-4 h-4" />
                       </button>

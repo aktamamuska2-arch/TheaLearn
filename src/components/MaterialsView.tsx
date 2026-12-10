@@ -13,6 +13,8 @@ import {
   autoHighlightMaterialText,
   stripStabiloHighlights,
 } from '../utils/mathFormat';
+import { StorageManagerModal } from './StorageManagerModal';
+import { formatBytes, getStorageQuotaEstimate, StorageEstimateResult } from '../utils/storageQuota';
 import {
   BookOpenCheck,
   ChevronDown,
@@ -21,6 +23,7 @@ import {
   ExternalLink,
   FileText,
   Globe2,
+  HardDrive,
   Highlighter,
   Image as ImageIcon,
   Layers,
@@ -34,10 +37,12 @@ import {
 
 interface MaterialsViewProps {
   studySet: StudySet;
+  allStudySets?: StudySet[];
   uiLang: UiLanguage;
   isGenerating: boolean;
   generationTarget: 'questions' | 'guide' | 'flashcards' | null;
   onUpdateStudySet: (patch: Partial<StudySet>) => void;
+  onMaterialsBinaryRemoved?: (removedMaterialIds: string[]) => void;
   onOpenProvideModal: () => void;
   onGenerateQuestions: () => void;
   onGenerateStudyGuide: () => void;
@@ -47,10 +52,12 @@ interface MaterialsViewProps {
 
 export const MaterialsView: React.FC<MaterialsViewProps> = ({
   studySet,
+  allStudySets,
   uiLang,
   isGenerating,
   generationTarget,
   onUpdateStudySet,
+  onMaterialsBinaryRemoved,
   onOpenProvideModal,
   onGenerateQuestions,
   onGenerateStudyGuide,
@@ -60,7 +67,17 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [pageViewById, setPageViewById] = useState<Record<string, 'notes' | 'raw'>>({});
   const [selectedSnippet, setSelectedSnippet] = useState<string>('');
+  const [isStorageModalOpen, setIsStorageModalOpen] = useState(false);
+  const [quota, setQuota] = useState<StorageEstimateResult | null>(null);
   const isId = uiLang === 'id';
+
+  const refreshQuota = () => {
+    getStorageQuotaEstimate().then(setQuota).catch(() => {});
+  };
+
+  React.useEffect(() => {
+    refreshQuota();
+  }, [studySet.materials.length]);
 
   const getSourceIcon = (type: string) => {
     switch (type) {
@@ -282,21 +299,38 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
 
       {/* Materials Ledger */}
       <section className="border-t border-[#272A30] pt-6 space-y-4">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <h2 className="text-sm font-display font-semibold text-[#F4F3EF]">
               {studySet.materials.length}{' '}
               {studySet.materials.length === 1 ? 'Material' : 'Materials'}
             </h2>
+            {quota && (
+              <span className="text-[11px] font-mono text-[#94969C] hidden sm:inline">
+                · Disk: {formatBytes(quota.usageBytes)} / {quota.quotaBytes > 0 ? formatBytes(quota.quotaBytes) : '...'}
+                {quota.persisted ? ' (Anti-Hapus)' : ''}
+              </span>
+            )}
           </div>
-          <button
-            type="button"
-            onClick={onOpenProvideModal}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5 text-[#E8A838]" />
-            {isId ? 'Tambah Materi' : 'Add Material'}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setIsStorageModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
+              title={isId ? 'Kelola Kuota & Brankas File' : 'Manage Storage Quota & Files'}
+            >
+              <HardDrive className="w-3.5 h-3.5 text-[#E8A838]" />
+              {isId ? 'Kelola Brankas & Kuota' : 'Storage Vault'}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenProvideModal}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {isId ? 'Tambah Materi' : 'Add Material'}
+            </button>
+          </div>
         </div>
 
         {studySet.materials.length === 0 ? (
@@ -566,6 +600,18 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
           </div>
         )}
       </section>
+
+      <StorageManagerModal
+        isOpen={isStorageModalOpen}
+        onClose={() => {
+          setIsStorageModalOpen(false);
+          refreshQuota();
+        }}
+        uiLang={uiLang}
+        allStudySets={allStudySets || [studySet]}
+        onStorageChanged={refreshQuota}
+        onMaterialsBinaryRemoved={onMaterialsBinaryRemoved}
+      />
     </div>
   );
 };

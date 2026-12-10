@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import { GroundingRequest, MaterialItem, StudySet, UiLanguage } from '../types';
-import { getMaterialBinary } from '../utils/nativeBinaryStore';
+import {
+  getMaterialBinaryWithStatus,
+  requestMaterialHandlePermission,
+} from '../utils/nativeBinaryStore';
 import { resolveSourceGrounding } from '../utils/sourceGrounding';
 import { RichStudyText } from './RichStudyText';
 import {
@@ -60,6 +63,8 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
   const [isLoadingBinary, setIsLoadingBinary] = useState(false);
   const [isRenderingPage, setIsRenderingPage] = useState(false);
   const [binaryMissingNotice, setBinaryMissingNotice] = useState<string | null>(null);
+  const [needsHandlePermission, setNeedsHandlePermission] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [highlightBoxes, setHighlightBoxes] = useState<PdfHighlightBox[]>([]);
   const [localSearch, setLocalSearch] = useState('');
 
@@ -101,6 +106,7 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
     setBinaryMime(null);
     setImageObjectUrl(null);
     setBinaryMissingNotice(null);
+    setNeedsHandlePermission(false);
     setHighlightBoxes([]);
 
     if (!activeMaterial) return;
@@ -108,15 +114,27 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
     const loadBinary = async () => {
       setIsLoadingBinary(true);
       try {
-        const stored = await getMaterialBinary(activeMaterial.id);
+        const lookup = await getMaterialBinaryWithStatus(activeMaterial.id);
         if (cancelled) return;
 
+        if (lookup.needsPermission) {
+          setNeedsHandlePermission(true);
+          setBinaryMissingNotice(
+            isId
+              ? `File "${lookup.handleFilename || activeMaterial.title}" ditautkan secara Zero-Copy dari komputer Anda. Klik tombol di bawah untuk mengizinkan akses baca di sesi ini.`
+              : `File "${lookup.handleFilename || activeMaterial.title}" is linked via Zero-Copy from your disk. Click below to grant read access for this session.`
+          );
+          setViewMode('text');
+          return;
+        }
+
+        const stored = lookup.binary;
         if (!stored) {
           setBinaryMissingNotice(
             activeMaterial.hasNativeBinary
               ? isId
-                ? 'Berkas asli belum tersimpan di IndexedDB sesi ini — menampilkan teks & catatan halaman.'
-                : 'Native file not found in local IndexedDB — displaying extracted text & page notes.'
+                ? 'Berkas asli belum tersimpan di brankas lokal sesi ini — menampilkan teks & catatan halaman.'
+                : 'Native file not found in local vault — displaying extracted text & page notes.'
               : null
           );
           if (!activeMaterial.hasNativeBinary) {
@@ -182,7 +200,7 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
         loadedPdf.destroy().catch(() => {});
       }
     };
-  }, [activeMaterial?.id, activeMaterial?.title, activeMaterial?.hasNativeBinary, isId]);
+  }, [activeMaterial?.id, activeMaterial?.title, activeMaterial?.hasNativeBinary, isId, reloadNonce]);
 
   const activeKeywords = useMemo(() => {
     const manual = localSearch
@@ -512,8 +530,24 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
         ) : (
           <>
             {binaryMissingNotice && (
-              <div className="rounded-lg bg-[#241D0F] border border-[#E8A838]/40 px-3.5 py-2 text-xs text-[#FDE68A]">
-                {binaryMissingNotice}
+              <div className="rounded-lg bg-[#241D0F] border border-[#E8A838]/40 px-3.5 py-2.5 text-xs text-[#FDE68A] flex flex-wrap items-center justify-between gap-2">
+                <span>{binaryMissingNotice}</span>
+                {needsHandlePermission && activeMaterial && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const ok = await requestMaterialHandlePermission(activeMaterial.id);
+                      if (ok) {
+                        setNeedsHandlePermission(false);
+                        setBinaryMissingNotice(null);
+                        setReloadNonce((n) => n + 1);
+                      }
+                    }}
+                    className="px-3 py-1 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] font-semibold text-[11px] whitespace-nowrap shrink-0"
+                  >
+                    {isId ? 'Izinkan Akses File Lokal' : 'Grant Local File Access'}
+                  </button>
+                )}
               </div>
             )}
 

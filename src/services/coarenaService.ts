@@ -71,6 +71,11 @@ import {
 } from '../utils/questionHelpers';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 import {
+  buildDocumentHierarchy,
+  buildEvidenceBoundAuditContext,
+  buildHierarchicalContextForPrompt,
+} from '../utils/documentHierarchy';
+import {
   extractThinkingFromRaw,
   parseJsonResilient,
   salvageArrayItems,
@@ -867,20 +872,10 @@ async function repairJsonWithAi<T>(params: {
 }
 
 function buildMaterialContext(studySet: StudySet): string {
-  const parts: string[] = [];
-  if (studySet.title.trim()) {
-    parts.push(`Judul Study Set: ${studySet.title}`);
-  }
-  if (studySet.promptTopic.trim()) {
-    parts.push(`Fokus Topik/Prompt Pengguna: ${studySet.promptTopic}`);
-  }
-  if (studySet.materials.length > 0) {
-    const joined = studySet.materials
-      .map((m, idx) => `[Materi ${idx + 1}: ${m.title} (${m.sourceType})]\n${m.content}`)
-      .join('\n\n---\n\n');
-    parts.push(joined.slice(0, 26000));
-  }
-  return parts.join('\n\n');
+  return buildHierarchicalContextForPrompt(studySet, {
+    maxTotalChars: 28000,
+    includeGlobalOutline: true,
+  });
 }
 
 export function selectNextUncoveredChecklistItems(
@@ -900,81 +895,25 @@ export function selectNextUncoveredChecklistItems(
   return ordered.slice(0, Math.max(1, count));
 }
 
-function splitMaterialIntoSearchableChunks(
-  studySet: StudySet,
-  chunkSize = 1400
-): Array<{ label: string; text: string }> {
-  const chunks: Array<{ label: string; text: string }> = [];
-  for (const m of studySet.materials) {
-    const content = (m.content || '').trim();
-    if (!content) continue;
-    const pageBlocks = content.split(/(?====\s*HALAMAN\s+\d+)/i);
-    for (const block of pageBlocks) {
-      if (block.length <= chunkSize) {
-        chunks.push({ label: m.title, text: block.trim() });
-      } else {
-        for (let offset = 0; offset < block.length; offset += chunkSize - 150) {
-          chunks.push({
-            label: m.title,
-            text: block.slice(offset, offset + chunkSize).trim(),
-          });
-        }
-      }
-    }
-  }
-  return chunks;
-}
-
 function retrieveMaterialContextForChecklist(
   studySet: StudySet,
   targetItems: StudyGuideChecklistItem[]
 ): string {
-  const headerParts: string[] = [];
-  if (studySet.title.trim()) headerParts.push(`Judul Study Set: ${studySet.title}`);
-  if (studySet.promptTopic.trim()) headerParts.push(`Fokus Topik/Prompt: ${studySet.promptTopic}`);
-
   if (targetItems.length === 0 || studySet.materials.length === 0) {
     return buildMaterialContext(studySet);
   }
 
-  const allChunks = splitMaterialIntoSearchableChunks(studySet, 1500);
-  if (allChunks.length === 0) {
-    return buildMaterialContext(studySet);
-  }
-
-  const terms = new Set<string>();
+  const terms: string[] = [];
   for (const item of targetItems) {
-    for (const raw of [
-      item.sectionTitle,
-      item.topic,
-      ...item.keyConcepts,
-      ...item.sourceKeywords,
-    ]) {
-      for (const word of raw.toLowerCase().split(/[\s,;:/()[\]-]+/)) {
-        if (word.length >= 3) terms.add(word);
-      }
-    }
+    terms.push(`${item.sectionTitle} ${item.topic} ${(item.keyConcepts || []).join(' ')} ${(item.sourceKeywords || []).join(' ')}`);
   }
 
-  const scored = allChunks.map((chunk, idx) => {
-    const lower = chunk.text.toLowerCase();
-    let score = 0;
-    for (const t of terms) {
-      if (lower.includes(t)) score += 1;
-    }
-    return { idx, chunk, score };
+  const hierarchicalText = buildHierarchicalContextForPrompt(studySet, {
+    queryTerms: terms,
+    targetChecklistLabels: terms,
+    maxTotalChars: 26000,
+    includeGlobalOutline: true,
   });
-
-  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
-
-  const selectedTexts: string[] = [];
-  let charBudget = 0;
-  for (const entry of scored) {
-    if (charBudget >= 17500) break;
-    const formatted = `[Sumber: ${entry.chunk.label}]\n${entry.chunk.text}`;
-    selectedTexts.push(formatted);
-    charBudget += formatted.length;
-  }
 
   const sectionRefs = Array.from(new Set(targetItems.map((t) => t.sectionIndex)))
     .map((secIdx) => {
@@ -986,9 +925,8 @@ function retrieveMaterialContextForChecklist(
     .join('\n\n');
 
   return [
-    ...headerParts,
     sectionRefs ? `ACUAN STUDY GUIDE TERKAIT:\n${sectionRefs}` : '',
-    `CUPLIKAN MATERI RELEVAN:\n${selectedTexts.join('\n\n---\n\n')}`,
+    hierarchicalText,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -2062,6 +2000,7 @@ function stampLocalFallbackAudit(q: QuestionItem, reason?: string): QuestionItem
 }
 
 async function auditQuestionsWithSixAgentCouncil(params: {
+  studySet?: StudySet;
   candidates: QuestionItem[];
   context: string;
   likertLevel: LikertLevel;
@@ -2077,6 +2016,7 @@ async function auditQuestionsWithSixAgentCouncil(params: {
   onTraceEvent?: (evt: GenerationTraceEvent) => void;
 }) {
   const {
+    studySet,
     candidates,
     context,
     likertLevel,
@@ -2086,6 +2026,11 @@ async function auditQuestionsWithSixAgentCouncil(params: {
     labelPrefix,
     syncSlots,
   } = params;
+
+  const evidenceContext =
+    studySet && studySet.materials.length > 0
+      ? buildEvidenceBoundAuditContext(studySet, candidates, context, 22000)
+      : context;
 
   const subSlot = roleMap.substance_critic.assignedSlotIndex;
   const psySlot = roleMap.psychometric_critic.assignedSlotIndex;
@@ -2143,7 +2088,7 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${substancePay
         },
         {
           role: 'user',
-          content: `STUDY CONTEXT EXCERPT:\n${context.slice(0, 6500)}\n\nQUESTIONS TO AUDIT:\n${JSON.stringify(
+          content: `STUDY CONTEXT EXCERPT:\n${evidenceContext.slice(0, 20000)}\n\nQUESTIONS TO AUDIT:\n${JSON.stringify(
             substancePayload
           )}`,
         },
@@ -2314,7 +2259,7 @@ Return ONLY valid JSON with one entry for EVERY disputed index:
           },
           {
             role: 'user',
-            content: `STUDY CONTEXT:\n${context.slice(0, 5000)}\n\nDISPUTED QUESTIONS & CRITIC REPORTS:\n${JSON.stringify(
+            content: `STUDY CONTEXT:\n${evidenceContext.slice(0, 16000)}\n\nDISPUTED QUESTIONS & CRITIC REPORTS:\n${JSON.stringify(
               arbPayload
             )}`,
           },
@@ -3088,6 +3033,7 @@ export async function generateAdaptiveQuestions(params: {
       );
     } else if (aiCandidates.length > 0) {
       const auditRes = await auditQuestionsWithSixAgentCouncil({
+        studySet,
         candidates: aiCandidates,
         context: chunkContext,
         likertLevel,
@@ -3149,6 +3095,7 @@ export async function generateAdaptiveQuestions(params: {
           const lintedRebuilt = rebuildRes.questions.map((rq) => sanitizeAndLintQuestion(rq).question);
           if (lintedRebuilt.length > 0) {
             const rebuiltAudit = await auditQuestionsWithSixAgentCouncil({
+              studySet,
               candidates: lintedRebuilt,
               context: chunkContext,
               likertLevel,
@@ -3311,6 +3258,7 @@ export async function reauditUnverifiedQuestions(params: {
   const context = buildMaterialContext(params.studySet);
 
   const auditRes = await auditQuestionsWithSixAgentCouncil({
+    studySet: params.studySet,
     candidates: aiOnly,
     context,
     likertLevel: params.studySet.likertLevel,
@@ -3555,20 +3503,57 @@ function segmentAllMaterialsForArchitect(
     return header ? [header] : [];
   }
 
+  // Build global chapter map so Architect sees the complete book table of contents even on 500+ page PDFs
+  const outlineLines: string[] = [];
+  for (const m of studySet.materials) {
+    const h = buildDocumentHierarchy(m.id, m.title, m.content, m.pageNotes);
+    outlineLines.push(`• ${h.docMap.materialTitle} (${h.docMap.totalPages} hal):`);
+    for (const ch of h.docMap.outlines.slice(0, 24)) {
+      outlineLines.push(`  - ${ch.title} (Hal. ${ch.pageStart}-${ch.pageEnd})`);
+    }
+  }
+  const globalMapHeader =
+    outlineLines.length > 0
+      ? `[PETA BAB GLOBAL SELURUH MATERI]\n${outlineLines.join('\n')}\n`
+      : '';
+
   const allText = studySet.materials
     .map((m, idx) => `[Materi ${idx + 1}: ${m.title} (${m.sourceType})]\n${m.content}`)
     .join('\n\n---\n\n');
 
   if (allText.length <= maxCharsPerSegment) {
-    return [`${header}\n\n${allText}`.trim()];
+    return [`${header}\n${globalMapHeader}\n${allText}`.trim()];
   }
 
+  const maxSegments = 8;
+  const stepSpan = maxCharsPerSegment - 300;
+  const totalEstimatedSegments = Math.ceil(allText.length / stepSpan);
+
+  // If document fits within 8 sequential segments, cover 100% sequentially
+  if (totalEstimatedSegments <= maxSegments) {
+    const segments: string[] = [];
+    let cursor = 0;
+    while (cursor < allText.length && segments.length < maxSegments) {
+      const slice = allText.slice(cursor, cursor + maxCharsPerSegment);
+      segments.push(
+        `${header}\n${segments.length === 0 ? globalMapHeader : ''}[Segmen Materi ${segments.length + 1}]\n${slice}`.trim()
+      );
+      cursor += stepSpan;
+    }
+    return segments;
+  }
+
+  // For massive multi-hundred-page textbooks, distribute 8 windows uniformly across 0%..100%
+  // so Chapters 1..Final are all represented instead of cutting off after page ~35.
   const segments: string[] = [];
-  let cursor = 0;
-  while (cursor < allText.length && segments.length < 8) {
-    const slice = allText.slice(cursor, cursor + maxCharsPerSegment);
-    segments.push(`${header}\n[Segmen Materi ${segments.length + 1}]\n${slice}`.trim());
-    cursor += maxCharsPerSegment - 300;
+  const maxStart = Math.max(0, allText.length - maxCharsPerSegment);
+  for (let i = 0; i < maxSegments; i++) {
+    const startOffset = Math.round((i * maxStart) / (maxSegments - 1));
+    const slice = allText.slice(startOffset, startOffset + maxCharsPerSegment);
+    const pct = Math.round((startOffset / Math.max(1, allText.length)) * 100);
+    segments.push(
+      `${header}\n${i === 0 ? globalMapHeader : ''}[Segmen Merata ${i + 1}/${maxSegments} (~posisi ${pct}% dokumen)]\n${slice}`.trim()
+    );
   }
   return segments;
 }
@@ -4365,7 +4350,7 @@ Return ONLY valid JSON:
           role: 'user',
           content: `Generate ${params.count} diverse active-recall flashcards from:\n\n${context.slice(
             0,
-            18000
+            24000
           )}`,
         },
       ],
@@ -4635,7 +4620,7 @@ Rules:
       },
       {
         role: 'user',
-        content: `Build an interactive Concept Mind Map from:\n\n${context.slice(0, 18000)}`,
+        content: `Build an interactive Concept Mind Map from:\n\n${context.slice(0, 24000)}`,
       },
     ],
     onSlotsChange: params.onSlotsChange,
@@ -4883,6 +4868,7 @@ Return ONLY valid JSON:
   const drillContext = `${buildMaterialContext(params.studySet)}\n\nMISTAKES TARGETED:\n${weakPrompt}`;
 
   const auditRes = await auditQuestionsWithSixAgentCouncil({
+    studySet: params.studySet,
     candidates: normalized,
     context: drillContext,
     likertLevel,
