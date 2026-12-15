@@ -30,6 +30,8 @@ import {
 import { GlossaryText } from './GlossaryText';
 import { RichStudyText } from './RichStudyText';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
+import { Calculus3DVisualPanel } from './Calculus3DVisualPanel';
+import { CalculusMiniLabModal } from './CalculusMiniLabModal';
 import { ChemistryVisualPanel } from './ChemistryVisualPanel';
 import { ChemistryMiniLabModal } from './ChemistryMiniLabModal';
 import { MatrixVisualPanel } from './MatrixVisualPanel';
@@ -157,6 +159,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   const [selectedChecklistTab, setSelectedChecklistTab] = useState<string>('active');
   const [showChemistryLab, setShowChemistryLab] = useState(false);
   const [showEnglishLab, setShowEnglishLab] = useState(false);
+  const [showCalculusLab, setShowCalculusLab] = useState(false);
   const [evidenceUnlockedByQId, setEvidenceUnlockedByQId] = useState<Record<string, boolean>>({});
   const [showFeynmanByQId, setShowFeynmanByQId] = useState<Record<string, boolean>>({});
   const [showDesktopNav, setShowDesktopNav] = useState(true);
@@ -243,6 +246,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
               role: 'assistant',
               content: res.reply,
               visualGraph: res.visualGraph,
+              calculus3D: res.calculus3D,
               coarenaRequestId: res.requestId,
               rating: null,
               createdAt: Date.now(),
@@ -307,6 +311,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
             role: 'assistant',
             content: res.reply,
             visualGraph: res.visualGraph,
+            calculus3D: res.calculus3D,
             coarenaRequestId: res.requestId,
             rating: null,
             createdAt: Date.now(),
@@ -1090,7 +1095,21 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
 
             {activeQuestion.visualGraph && (
               <div className="mb-6">
-                <ScientificGraphRenderer spec={activeQuestion.visualGraph} uiLang={uiLang} />
+                <ScientificGraphRenderer
+                  spec={activeQuestion.visualGraph}
+                  uiLang={uiLang}
+                  isAnswered={isAnswered}
+                />
+              </div>
+            )}
+
+            {activeQuestion.calculus3D && (
+              <div className="mb-6">
+                <Calculus3DVisualPanel
+                  spec={activeQuestion.calculus3D}
+                  uiLang={uiLang}
+                  isAnswered={isAnswered}
+                />
               </div>
             )}
 
@@ -1182,6 +1201,18 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                   >
                     <Languages className="w-3.5 h-3.5" />
                     {isId ? 'Studio Bahasa Inggris' : 'English Lab'}
+                  </button>
+                )}
+
+                {(studySet.subjectFocus === 'mathematics' ||
+                  Boolean(activeQuestion.visualGraph || activeQuestion.calculus3D)) && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCalculusLab(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#60A5FA]/45 text-[#60A5FA] hover:text-[#93C5FD] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Compass className="w-3.5 h-3.5" />
+                    {isId ? 'Lab Kalkulus 2D/3D' : '2D/3D Calculus Lab'}
                   </button>
                 )}
 
@@ -1800,6 +1831,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                       <ScientificGraphRenderer spec={msg.visualGraph} uiLang={uiLang} />
                     </div>
                   )}
+                  {msg.calculus3D && (
+                    <div className="mt-3">
+                      <Calculus3DVisualPanel spec={msg.calculus3D} uiLang={uiLang} />
+                    </div>
+                  )}
                   {msg.role === 'assistant' && msg.coarenaRequestId && (
                     <div className="mt-3 pt-2 border-t border-[#272A30] flex items-center justify-between text-[11px] text-[#94969C]">
                       <span>Coarena Feedback:</span>
@@ -1865,7 +1901,21 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                 }
                 className="px-3 py-1 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[11px] text-[#E8A838] transition-colors disabled:opacity-45"
               >
-                {isId ? '+ Buatkan Grafik / Diagram Kartesius' : '+ Plot Graph / Cartesian Plane'}
+                {isId ? '+ Buatkan Grafik / Kurva 2D' : '+ Plot 2D Graph / Field'}
+              </button>
+              <button
+                type="button"
+                disabled={isTutorLoading}
+                onClick={() =>
+                  sendTutorPromptText(
+                    isId
+                      ? 'Buatkan visualisasi 3D WebGL dalam blok calculus-3d (permukaan, benda putar, atau medan vektor 3D) untuk memperjelas konsep soal ini.'
+                      : 'Create an interactive 3D calculus visualization (in a calculus-3d block) to illustrate this concept.'
+                  )
+                }
+                className="px-3 py-1 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[11px] text-[#60A5FA] transition-colors disabled:opacity-45"
+              >
+                {isId ? '+ Visualisasi Kalkulus 3D' : '+ Plot 3D Calculus'}
               </button>
             </div>
 
@@ -1907,6 +1957,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
         isOpen={showEnglishLab}
         uiLang={uiLang}
         onClose={() => setShowEnglishLab(false)}
+      />
+
+      <CalculusMiniLabModal
+        isOpen={showCalculusLab}
+        uiLang={uiLang}
+        onClose={() => setShowCalculusLab(false)}
       />
 
       <QuestionFlagModal

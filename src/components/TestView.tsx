@@ -36,6 +36,7 @@ import { inferMisconceptionTagsForMistake } from '../constants/misconceptions';
 import { InteractiveQuestionBody } from './InteractiveQuestionBody';
 import { RichStudyText } from './RichStudyText';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
+import { Calculus3DVisualPanel } from './Calculus3DVisualPanel';
 import { ChemistryVisualPanel } from './ChemistryVisualPanel';
 import { MatrixVisualPanel } from './MatrixVisualPanel';
 import { EnglishVisualPanel } from './EnglishVisualPanel';
@@ -735,7 +736,11 @@ export const TestView: React.FC<TestViewProps> = ({
             </div>
 
             {q.visualGraph && (
-              <ScientificGraphRenderer spec={q.visualGraph} uiLang={uiLang} />
+              <ScientificGraphRenderer spec={q.visualGraph} uiLang={uiLang} isAnswered={false} />
+            )}
+
+            {q.calculus3D && (
+              <Calculus3DVisualPanel spec={q.calculus3D} uiLang={uiLang} isAnswered={false} />
             )}
 
             {q.chemistryVisual && (
@@ -1069,7 +1074,10 @@ export const TestView: React.FC<TestViewProps> = ({
                   </div>
                 )}
                 {q.visualGraph && (
-                  <ScientificGraphRenderer spec={q.visualGraph} uiLang={uiLang} />
+                  <ScientificGraphRenderer spec={q.visualGraph} uiLang={uiLang} isAnswered={true} />
+                )}
+                {q.calculus3D && (
+                  <Calculus3DVisualPanel spec={q.calculus3D} uiLang={uiLang} isAnswered={true} />
                 )}
                 {q.chemistryVisual && (
                   <ChemistryVisualPanel spec={q.chemistryVisual} isAnswered={true} uiLang={uiLang} />

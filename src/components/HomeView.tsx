@@ -334,8 +334,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <KeyRound className="w-4 h-4 text-[#E8A838] shrink-0" />
             <span>
               {isId
-                ? 'Tambahkan hingga 6 API key Coarena gratis Anda agar AI dapat membuat soal baru, menjalankan Mode Feynman, dan mengaktifkan Mochi AI.'
-                : 'Add up to 6 Coarena API keys to unlock AI question generation, Feynman Mode, and Mochi AI.'}
+                ? 'Tambahkan hingga 6 API key Coarena gratis Anda agar AI dapat membuat soal baru dan menjalankan Mode Feynman.'
+                : 'Add up to 6 Coarena API keys to unlock AI question generation and Feynman Mode.'}
             </span>
           </div>
           <button

@@ -295,10 +295,19 @@ export interface GlossaryTerm {
 }
 
 export interface GraphFunctionSeries {
-  expr: string; // e.g. "x^2 - 4*x + 3", "sin(x)", "100*exp(-0.5*(x-7)^2)"
+  expr: string; // e.g. "x^2 - 4*x + 3", "sin(x)", or parametric x(t)
   label: string;
   color?: string;
   dashed?: boolean;
+  xMin?: number; // Piecewise domain start
+  xMax?: number; // Piecewise domain end
+  leftEndpoint?: 'open' | 'closed' | 'none';
+  rightEndpoint?: 'open' | 'closed' | 'none';
+  exprType?: 'cartesian' | 'parametric' | 'polar';
+  yExpr?: string; // Parametric y(t) when exprType === 'parametric'
+  tMin?: number;
+  tMax?: number;
+  derivativeOrder?: 0 | 1 | 2;
 }
 
 export interface GraphDataPoint {
@@ -317,10 +326,99 @@ export interface GraphMarker {
   x: number;
   y: number;
   label: string;
+  style?: 'solid' | 'hollow';
+  color?: string;
+}
+
+export interface GraphShadedRegion {
+  upperExpr: string;
+  lowerExpr?: string; // Defaults to "0" (area under curve)
+  xMin: number;
+  xMax: number;
+  color?: string;
+  negColor?: string;
+  opacity?: number;
+  label?: string;
+  hideValue?: boolean;
+}
+
+export interface GraphRiemannSumSpec {
+  expr: string;
+  xMin: number;
+  xMax: number;
+  n: number;
+  rule: 'left' | 'right' | 'midpoint' | 'trapezoid';
+  color?: string;
+  interactive?: boolean;
+}
+
+export interface GraphAsymptote {
+  axis: 'x' | 'y';
+  value: number;
+  label?: string;
+  color?: string;
+}
+
+export interface GraphTangentLine {
+  expr: string;
+  atX: number;
+  secantToX?: number;
+  color?: string;
+  label?: string;
+}
+
+export interface GraphSlopeFieldSpec {
+  dydxExpr: string; // Function of x, y e.g. "x - y"
+  solutionCurve?: { x0: number; y0: number };
+  gridDensity?: number;
+  color?: string;
+}
+
+export interface GraphVectorField2DSpec {
+  pExpr: string; // P(x, y)
+  qExpr: string; // Q(x, y)
+  gridDensity?: number;
+  showParticles?: boolean;
+  highlightClosedCurve?: {
+    shape: 'circle' | 'rect';
+    center?: [number, number];
+    radius?: number;
+    width?: number;
+    height?: number;
+    orientation?: 'ccw' | 'cw';
+  };
+  colorMode?: 'magnitude' | 'divergence' | 'curl';
+}
+
+export interface GraphContourPlotSpec {
+  zExpr: string; // f(x, y)
+  levels?: number;
+  showGradientAt?: [number, number];
+  constraintExpr?: string; // e.g. "x^2 + y^2 - 4" (level 0 curve for Lagrange)
+  color?: string;
+}
+
+export interface GraphSliderParam {
+  name: string; // e.g. "a", "k", "n"
+  label?: string;
+  min: number;
+  max: number;
+  step: number;
+  defaultValue: number;
 }
 
 export interface ScientificGraphSpec {
-  chartType: 'function_plot' | 'cartesian' | 'line_chart' | 'bar_chart' | 'scatter_chart';
+  chartType:
+    | 'function_plot'
+    | 'cartesian'
+    | 'line_chart'
+    | 'bar_chart'
+    | 'scatter_chart'
+    | 'slope_field'
+    | 'vector_field_2d'
+    | 'contour_plot'
+    | 'polar'
+    | 'parametric';
   title: string;
   caption?: string;
   xLabel: string;
@@ -332,6 +430,86 @@ export interface ScientificGraphSpec {
   functions?: GraphFunctionSeries[];
   series?: GraphDataSeries[];
   markers?: GraphMarker[];
+  shadedRegions?: GraphShadedRegion[];
+  riemannSums?: GraphRiemannSumSpec;
+  asymptotes?: GraphAsymptote[];
+  tangentLines?: GraphTangentLine[];
+  slopeField?: GraphSlopeFieldSpec;
+  vectorField2D?: GraphVectorField2DSpec;
+  contourPlot?: GraphContourPlotSpec;
+  interactiveSliders?: GraphSliderParam[];
+  hideAnswerReadout?: boolean;
+}
+
+export interface Calculus3DSpec {
+  kind:
+    | 'surface_3d'
+    | 'solid_of_revolution'
+    | 'vector_field_3d'
+    | 'space_curve_3d'
+    | 'planes_vectors_3d';
+  title: string;
+  caption?: string;
+  domain?: {
+    xMin: number;
+    xMax: number;
+    yMin: number;
+    yMax: number;
+    zMin?: number;
+    zMax?: number;
+  };
+  surface3D?: {
+    zExpr: string;
+    zExpr2?: string;
+    showLevelCurves?: boolean;
+    tangentPoint?: [number, number];
+    showGradientVector?: boolean;
+    colorBy?: 'height' | 'partial_x' | 'partial_y';
+  };
+  solidOfRevolution?: {
+    expr: string;
+    innerExpr?: string;
+    xMin: number;
+    xMax: number;
+    axis: 'x' | 'y' | 'line';
+    axisValue?: number;
+    method?: 'disk' | 'washer' | 'shell';
+    defaultSweepDeg?: number;
+  };
+  vectorField3D?: {
+    pExpr: string;
+    qExpr: string;
+    rExpr: string;
+    showFluxSurface?: 'sphere' | 'box' | 'cylinder' | 'disk' | 'paraboloid';
+    showCurlProbe?: boolean;
+    colorBy?: 'magnitude' | 'divergence' | 'curl';
+  };
+  spaceCurve3D?: {
+    xExpr: string;
+    yExpr: string;
+    zExpr: string;
+    tMin: number;
+    tMax: number;
+    showVelocityAccel?: boolean;
+    surfaceZExpr?: string;
+  };
+  planesVectors3D?: {
+    vectors?: Array<{
+      label: string;
+      components: [number, number, number];
+      origin?: [number, number, number];
+      color?: string;
+    }>;
+    planes?: Array<{
+      a: number;
+      b: number;
+      c: number;
+      d: number;
+      label?: string;
+      color?: string;
+    }>;
+  };
+  hideAnswerReadout?: boolean;
 }
 
 export type QuestionType =
@@ -495,6 +673,7 @@ export interface QuestionItem {
   difficultyLikert: LikertLevel;
   activeIndicators: VariabilityIndicatorId[];
   visualGraph?: ScientificGraphSpec;
+  calculus3D?: Calculus3DSpec;
   subjectFocus?: SubjectFocus;
   chemistryTopic?: ChemistryTopicKind;
   chemistryVisual?: ChemistryVisualSpec;
@@ -647,6 +826,7 @@ export interface StudyGuideSection {
   synthesisNote?: string;
   glossary: GlossaryTerm[];
   visualGraph?: ScientificGraphSpec;
+  calculus3D?: Calculus3DSpec;
   matrixVisual?: MatrixVisualSpec;
   sourceMaterialId?: string;
   sourcePageNumber?: number;
@@ -799,6 +979,7 @@ export interface TutorMessage {
   role: 'user' | 'assistant';
   content: string;
   visualGraph?: ScientificGraphSpec;
+  calculus3D?: Calculus3DSpec;
   coarenaRequestId?: string;
   rating?: 'up' | 'down' | null;
   createdAt: number;
@@ -860,6 +1041,7 @@ export interface ResearchDiagramNode {
   detailedAnalysis: string;
   citationIds: string[]; // e.g. ["C1", "C3"]
   visualGraph?: ScientificGraphSpec;
+  calculus3D?: Calculus3DSpec;
 }
 
 export interface ResearchDiagramEdge {
@@ -882,6 +1064,7 @@ export interface ResearchReportSection {
   keyTakeaways: string[];
   citationIds: string[];
   visualGraph?: ScientificGraphSpec;
+  calculus3D?: Calculus3DSpec;
 }
 
 export interface AgentExecutionStep {
@@ -1028,16 +1211,6 @@ export interface FeynmanSession {
   latestEvaluation?: FeynmanEvaluation;
   coarenaRequestId?: string;
   updatedAt: number;
-}
-
-export interface MochiChatMessage {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  mode: 'chat' | 'feynman';
-  evaluation?: FeynmanEvaluation;
-  coarenaRequestId?: string;
-  createdAt: number;
 }
 
 export interface GroundingRequest {

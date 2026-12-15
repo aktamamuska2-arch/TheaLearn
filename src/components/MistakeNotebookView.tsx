@@ -7,7 +7,9 @@ import {
 } from '../utils/questionHelpers';
 import { RichStudyText } from './RichStudyText';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
+import { Calculus3DVisualPanel } from './Calculus3DVisualPanel';
 import { ChemistryVisualPanel } from './ChemistryVisualPanel';
+import { MatrixVisualPanel } from './MatrixVisualPanel';
 import { EnglishVisualPanel } from './EnglishVisualPanel';
 import {
   getMisconceptionLabel,
@@ -353,6 +355,14 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
 
                 {item.question.visualGraph && (
                   <ScientificGraphRenderer spec={item.question.visualGraph} uiLang={uiLang} />
+                )}
+
+                {item.question.calculus3D && (
+                  <Calculus3DVisualPanel spec={item.question.calculus3D} uiLang={uiLang} />
+                )}
+
+                {item.question.matrixVisual && (
+                  <MatrixVisualPanel spec={item.question.matrixVisual} isAnswered={true} uiLang={uiLang} />
                 )}
 
                 {item.question.chemistryVisual && (

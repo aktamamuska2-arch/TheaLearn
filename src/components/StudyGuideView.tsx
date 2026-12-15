@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   ApiKeySlot,
+  Calculus3DSpec,
   CriticVerdict,
   FeynmanSession,
   GroundingRequest,
@@ -14,14 +15,16 @@ import { GlossaryText } from './GlossaryText';
 import { RichStudyText } from './RichStudyText';
 import { MindMapView } from './MindMapView';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
+import { Calculus3DVisualPanel } from './Calculus3DVisualPanel';
 import { MatrixVisualPanel } from './MatrixVisualPanel';
 import { FeynmanCoachPanel } from './FeynmanCoachPanel';
-import { generateGraphFromPrompt } from '../services/coarenaService';
+import { generateCalculus3DFromPrompt, generateGraphFromPrompt } from '../services/coarenaService';
 import { determinant } from '../utils/matrixEngine';
 import {
   AlertTriangle,
   BookOpen,
   BookOpenCheck,
+  Box,
   Check,
   ChevronDown,
   ChevronUp,
@@ -169,6 +172,125 @@ const PRESET_GRAPHS: Array<{ labelId: string; labelEn: string; spec: ScientificG
       ],
     },
   },
+  {
+    labelId: 'Kalkulus: Medan Vektor 2D & Teorema Green',
+    labelEn: 'Calculus III: 2D Vector Field & Green’s Loop',
+    spec: {
+      chartType: 'vector_field_2d',
+      title: 'Medan Vektor Rotasi F(x, y) = ⟨-y, x⟩ + Kurva Tertutup C',
+      caption: 'Arahkan kursor untuk mengecek div(F) dan curl_z(F); klik Aliran untuk animasi.',
+      xLabel: 'x',
+      yLabel: 'y',
+      xMin: -4,
+      xMax: 4,
+      yMin: -4,
+      yMax: 4,
+      vectorField2D: {
+        pExpr: '-y',
+        qExpr: 'x',
+        gridDensity: 13,
+        colorMode: 'curl',
+        showParticles: true,
+        highlightClosedCurve: { shape: 'circle', center: [0, 0], radius: 2.2, orientation: 'ccw' },
+      },
+    },
+  },
+  {
+    labelId: 'Kalkulus: Integral Luas & Jumlah Riemann',
+    labelEn: 'Calculus I: Signed Area & Riemann Sums',
+    spec: {
+      chartType: 'cartesian',
+      title: 'Riemann Midpoint & Luas Antara y = 4 - x² dan y = x + 2',
+      caption: 'Geser slider n untuk melihat konvergensi partisi Riemann.',
+      xLabel: 'x',
+      yLabel: 'y',
+      xMin: -3,
+      xMax: 3,
+      yMin: -2,
+      yMax: 5,
+      functions: [
+        { expr: '4 - x^2', label: 'y = 4 - x²', color: '#34D399' },
+        { expr: 'x + 2', label: 'y = x + 2', color: '#60A5FA' },
+      ],
+      shadedRegions: [
+        {
+          upperExpr: '4 - x^2',
+          lowerExpr: 'x + 2',
+          xMin: -2,
+          xMax: 1,
+          color: '#34D399',
+          negColor: '#F87171',
+          opacity: 0.25,
+          label: '[-2, 1]',
+        },
+      ],
+      riemannSums: {
+        expr: '4 - x^2',
+        xMin: -2,
+        xMax: 2,
+        n: 6,
+        rule: 'midpoint',
+        color: '#E8A838',
+        interactive: true,
+      },
+    },
+  },
+];
+
+const PRESET_3D_LAB: Array<{ labelId: string; labelEn: string; spec: Calculus3DSpec }> = [
+  {
+    labelId: 'Permukaan Pelana + Bidang Singgung & ∇f',
+    labelEn: 'Saddle Surface + Tangent Plane & ∇f',
+    spec: {
+      kind: 'surface_3d',
+      title: 'z = 0.25(x² - y²) · Bidang Singgung & Gradien ∇f',
+      caption: 'Klik & seret untuk memutar objek 3D; kurva kontur diproyeksikan di bidang XY.',
+      domain: { xMin: -2.8, xMax: 2.8, yMin: -2.8, yMax: 2.8 },
+      surface3D: {
+        zExpr: '0.25*(x^2 - y^2)',
+        showLevelCurves: true,
+        tangentPoint: [1.2, 0.8],
+        showGradientVector: true,
+      },
+    },
+  },
+  {
+    labelId: 'Benda Putar 3D (Washer)',
+    labelEn: 'Solid of Revolution (Washer)',
+    spec: {
+      kind: 'solid_of_revolution',
+      title: 'Benda Putar antara y = √x dan y = 0.5x (Sumbu-X)',
+      caption: 'Geser sudut θ untuk melihat penampang cincin dalam & luar.',
+      domain: { xMin: -0.5, xMax: 4.5, yMin: -2.5, yMax: 2.5 },
+      solidOfRevolution: {
+        expr: 'sqrt(x)',
+        innerExpr: '0.5*x',
+        xMin: 0,
+        xMax: 4,
+        axis: 'x',
+        method: 'washer',
+        defaultSweepDeg: 270,
+      },
+    },
+  },
+  {
+    labelId: 'Medan Vektor 3D (Divergensi & Curl)',
+    labelEn: '3D Vector Field (Divergence & Curl)',
+    spec: {
+      kind: 'vector_field_3d',
+      title: 'F(x,y,z) = ⟨-y, x, 0.35z⟩ dengan Permukaan Fluks',
+      caption: 'Klik Aliran 3D untuk melacak lintasan curl & divergensi.',
+      domain: { xMin: -2.5, xMax: 2.5, yMin: -2.5, yMax: 2.5, zMin: -2.5, zMax: 2.5 },
+      vectorField3D: {
+        pExpr: '-y',
+        qExpr: 'x',
+        rExpr: '0.35*z',
+        showFluxSurface: 'sphere',
+        showCurlProbe: true,
+        colorBy: 'curl',
+      },
+    },
+  },
 ];
 
 function formatVerdictText(
@@ -226,11 +348,15 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
   const [openFeynmanBySection, setOpenFeynmanBySection] = useState<Record<number, boolean>>({});
 
   // AI Graph Lab state
-  const [labMode, setLabMode] = useState<'scientific_graph' | 'matrix_sandbox'>('scientific_graph');
+  const [labMode, setLabMode] = useState<'scientific_graph' | 'calculus_3d' | 'matrix_sandbox'>('scientific_graph');
   const [graphPrompt, setGraphPrompt] = useState('');
   const [isGraphLoading, setIsGraphLoading] = useState(false);
   const [graphError, setGraphError] = useState<string | null>(null);
   const [labGraph, setLabGraph] = useState<ScientificGraphSpec>(PRESET_GRAPHS[0].spec);
+  const [calc3DPrompt, setCalc3DPrompt] = useState('');
+  const [isCalc3DLoading, setIsCalc3DLoading] = useState(false);
+  const [calc3DError, setCalc3DError] = useState<string | null>(null);
+  const [lab3D, setLab3D] = useState<Calculus3DSpec>(PRESET_3D_LAB[0].spec);
   const [sandboxMatrix, setSandboxMatrix] = useState<[[number, number], [number, number]]>([
     [1, 1],
     [0, 1],
@@ -351,6 +477,31 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
       setGraphError(err instanceof Error ? err.message : 'Gagal membuat grafik.');
     } finally {
       setIsGraphLoading(false);
+    }
+  };
+
+  const handleGenerateCalc3D = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!calc3DPrompt.trim() || isCalc3DLoading) return;
+    setCalc3DError(null);
+    setIsCalc3DLoading(true);
+    try {
+      const spec = await generateCalculus3DFromPrompt({
+        topicPrompt: calc3DPrompt.trim(),
+        studySet,
+        slots,
+        activeSlotIndex,
+        model: selectedModel,
+        slotModelOverrides,
+        onSlotsChange,
+        onActiveSlotChange,
+        onRotationNotice,
+      });
+      setLab3D(spec);
+    } catch (err) {
+      setCalc3DError(err instanceof Error ? err.message : 'Gagal membuat visualisasi 3D.');
+    } finally {
+      setIsCalc3DLoading(false);
     }
   };
 
@@ -1050,6 +1201,12 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                         </div>
                       )}
 
+                      {section.calculus3D && (
+                        <div className="pt-2">
+                          <Calculus3DVisualPanel spec={section.calculus3D} uiLang={uiLang} />
+                        </div>
+                      )}
+
                       {section.matrixVisual && (
                         <div className="pt-2">
                           <MatrixVisualPanel
@@ -1128,7 +1285,18 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                   : 'bg-[#0E0F11] border-[#272A30] text-[#94969C] hover:text-[#F4F3EF]'
               }`}
             >
-              {isId ? 'Plotter Grafik AI' : 'AI Function & Science Plotter'}
+              {isId ? 'Plotter Grafik 2D (Kalkulus I–II)' : '2D Calculus & Science Plotter'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLabMode('calculus_3d')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                labMode === 'calculus_3d'
+                  ? 'bg-[#17191C] border-[#60A5FA] text-[#F4F3EF]'
+                  : 'bg-[#0E0F11] border-[#272A30] text-[#94969C] hover:text-[#F4F3EF]'
+              }`}
+            >
+              {isId ? 'Plotter 3D WebGL (Kalkulus III)' : '3D WebGL Plotter (Calc III)'}
             </button>
             <button
               type="button"
@@ -1158,19 +1326,88 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
               interactiveSandbox={true}
               onChangeSandboxMatrix={setSandboxMatrix}
             />
+          ) : labMode === 'calculus_3d' ? (
+            <>
+              <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-6 space-y-4">
+                <div className="prose-measure">
+                  <h2 className="text-base font-display font-semibold text-[#F4F3EF]">
+                    {isId
+                      ? 'Generator Kalkulus 3D WebGL (Permukaan, Benda Putar, Divergensi & Curl)'
+                      : 'AI 3D WebGL Calculus Plotter (Surfaces, Solids, Divergence & Curl)'}
+                  </h2>
+                  <p className="text-xs text-[#94969C] mt-1 leading-relaxed">
+                    {isId
+                      ? 'Deskripsikan permukaan z=f(x,y), benda putar, kurva ruang r(t), atau medan vektor 3D F(x,y,z) — AI menyusun visualisasi 3D WebGL yang dapat diputar dan diedit langsung.'
+                      : 'Describe any 3D surface, solid of revolution, space curve, or 3D vector field — AI builds an interactive WebGL scene you can orbit and inspect.'}
+                  </p>
+                </div>
+
+                <form onSubmit={handleGenerateCalc3D} className="flex flex-col sm:flex-row gap-2.5">
+                  <input
+                    type="text"
+                    value={calc3DPrompt}
+                    onChange={(e) => setCalc3DPrompt(e.target.value)}
+                    placeholder={
+                      isId
+                        ? 'Contoh: Permukaan z = sin(x)*cos(y) dengan bidang singgung, atau medan vektor curl F = <-y, x, z>...'
+                        : 'e.g., Surface z = sin(x)*cos(y) with tangent plane, or 3D curl field F = <-y, x, z>...'
+                    }
+                    className="flex-1 rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#60A5FA] px-4 py-2.5 text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isCalc3DLoading || !calc3DPrompt.trim()}
+                    className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-lg bg-[#60A5FA] hover:bg-[#93C5FD] text-[#0E0F11] text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {isCalc3DLoading ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Box className="w-4 h-4" />
+                    )}
+                    {isId ? 'Buat 3D AI' : 'Render 3D AI'}
+                  </button>
+                </form>
+
+                {calc3DError && <p className="text-xs text-[#F87171]">{calc3DError}</p>}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <span className="text-[11px] text-[#94969C]">
+                    {isId ? 'Contoh 3D:' : '3D presets:'}
+                  </span>
+                  {PRESET_3D_LAB.map((preset, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => setLab3D(preset.spec)}
+                      className="px-3 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[11px] text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors"
+                    >
+                      {isId ? preset.labelId : preset.labelEn}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <Calculus3DVisualPanel
+                spec={lab3D}
+                uiLang={uiLang}
+                isAnswered={true}
+                editable
+                onSpecChange={setLab3D}
+              />
+            </>
           ) : (
             <>
               <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-6 space-y-4">
                 <div className="prose-measure">
                   <h2 className="text-base font-display font-semibold text-[#F4F3EF]">
                     {isId
-                      ? 'Generator Grafik Matematika, Fisika, Kimia & Biologi'
-                      : 'AI Scientific Graph & Function Plotter'}
+                      ? 'Generator Grafik Matematika, Kalkulus & Sains 2D'
+                      : 'AI 2D Calculus & Scientific Graph Plotter'}
                   </h2>
                   <p className="text-xs text-[#94969C] mt-1 leading-relaxed">
                     {isId
-                      ? 'Ketik persamaan atau fenomena sains yang ingin divisualisasikan — AI menyusun kode grafik interaktif yang dapat Anda inspeksi, edit langsung, dan unduh sebagai SVG.'
-                      : 'Describe any math function or scientific curve — AI writes live editable plotting code rendered cleanly as interactive SVG.'}
+                      ? 'Ketik fungsi, luas integral, jumlah Riemann, bidang arah (slope field), medan vektor 2D, kontur gradien, atau kurva polar — AI menyusun kode grafik interaktif yang dapat Anda edit & unduh SVG.'
+                      : 'Describe any function, shaded integral, Riemann sum, slope field, 2D vector field, contour plot, or polar curve — AI writes live editable plotting code.'}
                   </p>
                 </div>
 
@@ -1181,8 +1418,8 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                     onChange={(e) => setGraphPrompt(e.target.value)}
                     placeholder={
                       isId
-                        ? 'Contoh: Diagram Kartesius garis y = 2x - 3 dan titik A(-4,5), atau gelombang teredam y = exp(-0.2*x)*sin(3*x)...'
-                        : 'e.g., Cartesian plane for y = 2x - 3 with point A(-4,5), or damped wave y = exp(-0.2*x)*sin(3*x)...'
+                        ? 'Contoh: Slope field dy/dx = x - y dengan titik awal (0,1), atau luas antara y=x^2 dan y=2x...'
+                        : 'e.g., Slope field dy/dx = x - y with initial point (0,1), or area between y=x^2 and y=2x...'
                     }
                     className="flex-1 rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-4 py-2.5 text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
                   />

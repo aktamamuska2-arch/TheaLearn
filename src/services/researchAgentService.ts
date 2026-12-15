@@ -686,7 +686,18 @@ function sanitizeCitationIds(rawIds: unknown, validIds: Set<string>): string[] {
 function normalizeGraphSpec(raw: unknown): ScientificGraphSpec | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const g = raw as Record<string, unknown>;
-  const validTypes = ['function_plot', 'cartesian', 'line_chart', 'bar_chart', 'scatter_chart'];
+  const validTypes = [
+    'function_plot',
+    'cartesian',
+    'line_chart',
+    'bar_chart',
+    'scatter_chart',
+    'slope_field',
+    'vector_field_2d',
+    'contour_plot',
+    'polar',
+    'parametric',
+  ];
   if (!validTypes.includes(String(g.chartType))) return undefined;
   return g as unknown as ScientificGraphSpec;
 }

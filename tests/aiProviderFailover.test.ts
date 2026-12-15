@@ -164,10 +164,10 @@ test('detectProviderFromApiKey & resolveSlotProvider identify Google AI Studio A
   assert.equal(resolveSlotProvider({ apiKey: '', provider: 'gemini' }), 'gemini');
 });
 
-test('resolveEffectiveModelForProvider defaults Google AI Studio slots to gemini-4-hydrogen and isolates Coarena gemini-3-8-flash', () => {
-  assert.equal(GEMINI_DEFAULT_MODEL, 'gemini-4-hydrogen');
-  assert.deepEqual([...GEMINI_FALLBACK_MODELS], ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
-  assert.equal(getDefaultGeminiModelForSlot(1), 'gemini-4-hydrogen');
+test('resolveEffectiveModelForProvider defaults Google AI Studio slots to gemini-3.5-flash-lite and isolates Coarena gemini-3-8-flash', () => {
+  assert.equal(GEMINI_DEFAULT_MODEL, 'gemini-3.5-flash-lite');
+  assert.deepEqual([...GEMINI_FALLBACK_MODELS], ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']);
+  assert.equal(getDefaultGeminiModelForSlot(1), 'gemini-3.5-flash-lite');
 
   // Coarena's gemini-3-8-flash must stay distinct from Google AI Studio models
   assert.equal(isLikelyGeminiModel('gemini-3-8-flash'), false);
@@ -175,21 +175,21 @@ test('resolveEffectiveModelForProvider defaults Google AI Studio slots to gemini
   assert.equal(isLikelyGeminiModel('gemini-3.5-flash-lite'), true);
   assert.equal(isLikelyGeminiModel('models/gemini-4-neon'), true);
 
-  // Translates Coarena / Groq model IDs onto gemini-4-hydrogen for Google AI Studio slots
-  assert.equal(resolveEffectiveModelForProvider('gemini', 'gpt-6-luna'), 'gemini-4-hydrogen');
-  assert.equal(resolveEffectiveModelForProvider('gemini', 'gemini-3-8-flash'), 'gemini-4-hydrogen');
+  // Translates Coarena / Groq model IDs onto gemini-3.5-flash-lite for Google AI Studio slots
+  assert.equal(resolveEffectiveModelForProvider('gemini', 'gpt-6-luna'), 'gemini-3.5-flash-lite');
+  assert.equal(resolveEffectiveModelForProvider('gemini', 'gemini-3-8-flash'), 'gemini-3.5-flash-lite');
   assert.equal(
     resolveEffectiveModelForProvider('gemini', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'),
-    'gemini-4-hydrogen'
+    'gemini-3.5-flash-lite'
   );
   // Preserves valid Google AI Studio model selections
   assert.equal(
-    resolveEffectiveModelForProvider('gemini', 'gemini-4-hydrogen', 'models/gemini-4-neon'),
+    resolveEffectiveModelForProvider('gemini', 'gemini-3.5-flash-lite', 'models/gemini-4-neon'),
     'gemini-4-neon'
   );
   // Prevents Google AI Studio models from leaking to Coarena slots
   assert.equal(
-    resolveEffectiveModelForProvider('coarena', 'gemini-4-hydrogen', 'gemini-4-neon'),
+    resolveEffectiveModelForProvider('coarena', 'gemini-3.5-flash-lite', 'gemini-4-neon'),
     'gemini-3-8-flash'
   );
 });

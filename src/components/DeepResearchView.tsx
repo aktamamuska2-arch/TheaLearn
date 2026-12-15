@@ -18,6 +18,7 @@ import {
 } from '../services/researchAgentService';
 import { ExcalidrawWhiteboardPanel } from './ExcalidrawWhiteboardPanel';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
+import { Calculus3DVisualPanel } from './Calculus3DVisualPanel';
 import { extractDocumentText } from '../utils/clientFileExtractor';
 import {
   InlineTextWithGroupedCitations,
@@ -1031,6 +1032,12 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                     {sec.visualGraph && (
                       <div className="pt-1">
                         <ScientificGraphRenderer spec={sec.visualGraph} uiLang={uiLang} />
+                      </div>
+                    )}
+
+                    {sec.calculus3D && (
+                      <div className="pt-1">
+                        <Calculus3DVisualPanel spec={sec.calculus3D} uiLang={uiLang} />
                       </div>
                     )}
 

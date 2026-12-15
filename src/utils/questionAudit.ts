@@ -46,6 +46,8 @@ export interface SubstanceCriticPayload {
   };
   chemistryVisualKind?: string;
   chemistryVisualContext?: Record<string, unknown>;
+  visualGraphContext?: Record<string, unknown>;
+  calculus3DContext?: Record<string, unknown>;
   readingPassage?: string;
   cueWords?: string[];
   extraConfig?: Record<string, unknown>;
@@ -208,6 +210,8 @@ const KNOWN_QUESTION_TOP_KEYS = new Set<string>([
   'difficultyLikert',
   'activeIndicators',
   'visualGraph',
+  'calculus3D',
+  'matrixVisual',
   'subjectFocus',
   'chemistryTopic',
   'chemistryVisual',
@@ -272,6 +276,18 @@ export function sanitizeQuestionForSubstanceCritic(
   if (q.chemistryVisual?.kind) {
     base.chemistryVisualKind = q.chemistryVisual.kind;
     base.chemistryVisualContext = sanitizeChemistryVisualContext(q.chemistryVisual);
+  }
+
+  if (q.visualGraph) {
+    base.visualGraphContext = stripAnswerLeakFields(
+      q.visualGraph as unknown as Record<string, unknown>
+    );
+  }
+
+  if (q.calculus3D) {
+    base.calculus3DContext = stripAnswerLeakFields(
+      q.calculus3D as unknown as Record<string, unknown>
+    );
   }
 
   if (q.readingPassage?.paragraphs?.length) {

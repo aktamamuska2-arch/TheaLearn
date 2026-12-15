@@ -11,6 +11,7 @@ import {
   UiLanguage,
 } from '../types';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
+import { Calculus3DVisualPanel } from './Calculus3DVisualPanel';
 import { ResearchProseRenderer } from './ResearchProseRenderer';
 import {
   BookOpen,
@@ -528,6 +529,15 @@ export const ExcalidrawWhiteboardPanel: React.FC<ExcalidrawWhiteboardPanelProps>
                   <div>
                     <ScientificGraphRenderer
                       spec={selectedNode.visualGraph}
+                      uiLang={uiLang}
+                    />
+                  </div>
+                )}
+
+                {selectedNode.calculus3D && (
+                  <div>
+                    <Calculus3DVisualPanel
+                      spec={selectedNode.calculus3D}
                       uiLang={uiLang}
                     />
                   </div>

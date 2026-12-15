@@ -2,6 +2,7 @@ import {
   ActivePassiveRewriteConfig,
   AiProvider,
   ApiKeySlot,
+  Calculus3DSpec,
   CategoricalMatrixConfig,
   CoarenaModel,
   EnglishSkillKind,
@@ -17,7 +18,6 @@ import {
   MatrixVisualSpec,
   MindMapData,
   MistakeRecord,
-  MochiChatMessage,
   QuestionAuditSummary,
   QuestionItem,
   QuestionType,
@@ -1196,6 +1196,7 @@ interface RawAiQuestion {
   appliedIndicators?: VariabilityIndicatorId[];
   coveredChecklistIds?: string[];
   visualGraph?: ScientificGraphSpec | null;
+  calculus3D?: Calculus3DSpec | null;
   chemistrySpec?: ChemistryScenarioSpec | null;
   matrixMathSpec?: MatrixScenarioSpec | null;
   matrixVisual?: MatrixVisualSpec | null;
@@ -1538,12 +1539,36 @@ function normalizeAiQuestionList(params: {
           .filter((lbl): lbl is string => Boolean(lbl))
       : undefined;
 
-    const validGraph =
-      raw.visualGraph &&
-      typeof raw.visualGraph === 'object' &&
-      raw.visualGraph.title &&
-      (Array.isArray(raw.visualGraph.functions) || Array.isArray(raw.visualGraph.series))
-        ? raw.visualGraph
+    const rawGraph = raw.visualGraph;
+    const hasValid2DContent =
+      rawGraph &&
+      typeof rawGraph === 'object' &&
+      rawGraph.title &&
+      (Array.isArray(rawGraph.functions) ||
+        Array.isArray(rawGraph.series) ||
+        Boolean(rawGraph.slopeField?.dydxExpr) ||
+        Boolean(rawGraph.vectorField2D?.pExpr && rawGraph.vectorField2D?.qExpr) ||
+        Boolean(rawGraph.contourPlot?.zExpr) ||
+        Boolean(rawGraph.riemannSums?.expr) ||
+        Array.isArray(rawGraph.shadedRegions));
+    const validGraph: ScientificGraphSpec | undefined = hasValid2DContent
+      ? { ...rawGraph, hideAnswerReadout: true }
+      : undefined;
+
+    const raw3D = raw.calculus3D;
+    const valid3DKinds = new Set([
+      'surface_3d',
+      'solid_of_revolution',
+      'vector_field_3d',
+      'space_curve_3d',
+      'planes_vectors_3d',
+    ]);
+    const validCalculus3D: Calculus3DSpec | undefined =
+      raw3D &&
+      typeof raw3D === 'object' &&
+      raw3D.title &&
+      valid3DKinds.has(raw3D.kind)
+        ? { ...raw3D, hideAnswerReadout: true }
         : undefined;
 
     const scratchpad =
@@ -1660,6 +1685,7 @@ function normalizeAiQuestionList(params: {
       difficultyLikert: params.likertLevel,
       activeIndicators: applied.length > 0 ? applied : params.activeIndicators.slice(0, 4),
       visualGraph: validGraph,
+      calculus3D: validCalculus3D,
       matrixVisual:
         raw.matrixVisual &&
         typeof raw.matrixVisual === 'object' &&
@@ -2013,25 +2039,42 @@ B. READING — DISCUSSION TEXT & QUALITY GUARANTEES:
       : ''
   }${
     studySet.subjectFocus === 'mathematics' ||
-    /\b(matriks|matrix|matrices|determinan|invers\s+matriks|transformasi\s+geometri|cramer)\b/i.test(
-      `${studySet.title} ${studySet.promptTopic} ${params.context.slice(0, 1200)}`
+    /\b(matriks|matrix|matrices|determinan|invers\s+matriks|transformasi\s+geometri|cramer|kalkulus|calculus|limit|turunan|derivative|integral|riemann|benda\s+putar|revolution|slope\s+field|bidang\s+arah|divergensi|divergence|curl|stokes|green|gauss|multivariabel|multivariable|gradien|gradient|lagrange|vektor|polar|parametrik)\b/i.test(
+      `${studySet.title} ${studySet.promptTopic} ${params.context.slice(0, 1400)}`
     )
       ? `
-MATHEMATICS & MATRIX DETERMINISTIC ENGINE RULES:
-- Format ALL matrices in KaTeX using \\\\begin{pmatrix} a & b \\\\\\\\ c & d \\\\end{pmatrix} (or \\\\begin{vmatrix} for determinant notation) inside $...$ or $$...$$. Never use ASCII brackets [1 2; 3 4] in final stems or options.
-- For Class 11 Matrix curriculum topics, cover progressive rigor: order & equality, matrix addition/scalar/multiplication (including AB != BA non-commutativity traps), transpose, 2x2 & 3x3 Sarrus determinants, singular matrix condition (det=0), adjoint & inverse, matrix equations (AX=B -> X=A^-1 B vs XA=B -> X=B A^-1), Cramer's rule, and 2D linear transformations (rotation, reflection, dilation, shear, composition M2*M1, and |det(M)| area scaling).
-- Whenever a question computes matrix operations, determinants, inverses, matrix equations, Cramer's rule, or 2D linear transformations, attach "matrixMathSpec" JSON so the TypeScript engine deterministically verifies the exact numerical/rational answer, generates misconception distractors, and renders an interactive matrix or 2D Cartesian transformation visual:
+MATHEMATICS, MATRIX & MIT-LEVEL CALCULUS (I, II, III) VISUAL ENGINE RULES:
+- Format ALL matrices in KaTeX using \\\\begin{pmatrix} a & b \\\\\\\\ c & d \\\\end{pmatrix} (or \\\\begin{vmatrix} for determinants) and calculus equations using \\\\int, \\\\iint, \\\\iiint, \\\\nabla, \\\\partial, \\\\mathbf{F}, \\\\lim inside $...$ or $$...$$.
+- For Class 11 Matrix topics, attach "matrixMathSpec" JSON for deterministic verification & visuals:
   * Operation (+, -, scalar_multiply, multiply, transpose): {"topic":"operation","operation":"multiply","matrixA":[[2,1],[0,3]],"matrixB":[[1,4],[-1,2]],"askMetric":"result_matrix"}
   * Determinant (2x2 or 3x3): {"topic":"determinant","matrixA":[[3,2],[1,4]]}
   * Inverse (2x2 or 3x3): {"topic":"inverse","matrixA":[[4,7],[2,6]]}
   * Matrix Equation (AX=B or XA=B): {"topic":"matrix_equation","equationForm":"AX=B","matrixA":[[2,1],[1,1]],"matrixB":[[5,3],[4,2]]}
   * Cramer Linear System: {"topic":"cramer","matrixA":[[2,3],[1,-2]],"vectorB":[8,-3]}
-  * 2D Linear Transformation: {"topic":"transform_2d","transforms":[{"type":"rotation","angleDeg":90},{"type":"reflection","axis":"y_eq_x"}],"point":[3,-1],"askMetric":"transformed_point"} (or "askMetric":"transformed_area","originalArea":6)`
+  * 2D Linear Transformation: {"topic":"transform_2d","transforms":[{"type":"rotation","angleDeg":90},{"type":"reflection","axis":"y_eq_x"}],"point":[3,-1],"askMetric":"transformed_point"}
+${
+  leanMode
+    ? ''
+    : `- For CALCULUS I, II & III (Limits, Continuity, Derivatives, Riemann Sums, Area Between Curves, Asymptotes, Polar/Parametric, Slope Fields, 2D/3D Vector Fields, Divergence, Curl, Green/Stokes/Gauss, Tangent Planes, Lagrange Multipliers, Solids of Revolution), actively include "visualGraph" (2D) or "calculus3D" (3D WebGL) when visual reasoning raises problem difficulty and insight (NEVER leak the final numerical answer in marker labels or captions):
+  * 2D Calculus "visualGraph" capabilities:
+    - Piecewise & Limits: functions[].xMin/xMax, leftEndpoint/rightEndpoint ("open"|"closed"), markers[].style ("hollow"|"solid"), asymptotes: [{"axis":"x","value":2,"label":"x=2"}]
+    - Derivative Matching / Tangents: functions[].derivativeOrder (0|1|2), tangentLines: [{"expr":"x^3-3*x","atX":1}]
+    - Integrals & Riemann: shadedRegions: [{"upperExpr":"4-x^2","lowerExpr":"x+2","xMin":-2,"xMax":1,"color":"#34D399","negColor":"#F87171"}], riemannSums: {"expr":"x^2","xMin":0,"xMax":2,"n":4,"rule":"midpoint"}
+    - Slope Field (ODE): {"chartType":"slope_field","title":"...","xLabel":"x","yLabel":"y","xMin":-4,"xMax":4,"yMin":-4,"yMax":4,"slopeField":{"dydxExpr":"x-y"}}
+    - 2D Vector Field (Green/Div/Curl): {"chartType":"vector_field_2d","title":"...","xLabel":"x","yLabel":"y","xMin":-3,"xMax":3,"yMin":-3,"yMax":3,"vectorField2D":{"pExpr":"-y","qExpr":"x","colorMode":"curl","highlightClosedCurve":{"shape":"circle","radius":2}}}
+    - Contour Plot / Lagrange: {"chartType":"contour_plot","title":"...","xLabel":"x","yLabel":"y","xMin":-3,"xMax":3,"yMin":-3,"yMax":3,"contourPlot":{"zExpr":"x^2+2*y^2","levels":9,"constraintExpr":"x+y-2","showGradientAt":[1,1]}}
+    - Polar / Parametric: chartType "polar" (expr in theta) or "parametric" (expr=x(t), yExpr=y(t))
+  * 3D WebGL "calculus3D" (optional field on question) kinds:
+    - Surface & Tangent Plane: {"kind":"surface_3d","title":"...","domain":{"xMin":-3,"xMax":3,"yMin":-3,"yMax":3},"surface3D":{"zExpr":"x^2-y^2","showLevelCurves":true,"tangentPoint":[1,1],"showGradientVector":true}}
+    - Solid of Revolution: {"kind":"solid_of_revolution","title":"...","domain":{"xMin":0,"xMax":4,"yMin":-2,"yMax":2},"solidOfRevolution":{"expr":"sqrt(x)","innerExpr":"0.5*x","xMin":0,"xMax":4,"axis":"x","method":"washer"}}
+    - 3D Vector Field (Div/Curl/Gauss/Stokes): {"kind":"vector_field_3d","title":"...","domain":{"xMin":-2,"xMax":2,"yMin":-2,"yMax":2,"zMin":-2,"zMax":2},"vectorField3D":{"pExpr":"-y","qExpr":"x","rExpr":"0.5*z","showFluxSurface":"sphere","showCurlProbe":true,"colorBy":"curl"}}
+    - 3D Space Curve: {"kind":"space_curve_3d","title":"...","domain":{"xMin":-3,"xMax":3,"yMin":-3,"yMax":3},"spaceCurve3D":{"xExpr":"cos(t)","yExpr":"sin(t)","zExpr":"0.3*t","tMin":0,"tMax":6.28,"showVelocityAccel":true}}`
+}`
       : ''
   }${
     leanMode
-      ? '\n- Do NOT include visualGraph or overly long prose.'
-      : '\n- Keep visualGraph as null unless a math/science plot genuinely clarifies the question (allowed chartType: function_plot, cartesian, line_chart, bar_chart, scatter_chart).'
+      ? '\n- Do NOT include visualGraph, calculus3D, or overly long prose.'
+      : '\n- Keep visualGraph/calculus3D as null unless a math/calculus/science visual genuinely elevates the question (allowed visualGraph chartType: function_plot, cartesian, line_chart, bar_chart, scatter_chart, slope_field, vector_field_2d, contour_plot, polar, parametric).'
   }`;
 
   const avoidBlock =
@@ -3761,6 +3804,8 @@ interface RawStudyGuideSection {
   }>;
   synthesisNote?: string;
   glossary?: Array<{ term?: string; definition?: string }>;
+  visualGraph?: ScientificGraphSpec | null;
+  calculus3D?: Calculus3DSpec | null;
   matrixVisual?: MatrixVisualSpec | null;
   sourcePageNumber?: number;
   sourceExcerpt?: string;
@@ -3866,6 +3911,17 @@ function appendParsedSectionsToGuide(
           ? s.synthesisNote.trim()
           : undefined,
       glossary,
+      visualGraph:
+        s.visualGraph && typeof s.visualGraph === 'object' && s.visualGraph.title
+          ? s.visualGraph
+          : undefined,
+      calculus3D:
+        s.calculus3D &&
+        typeof s.calculus3D === 'object' &&
+        s.calculus3D.title &&
+        s.calculus3D.kind
+          ? s.calculus3D
+          : undefined,
       matrixVisual:
         s.matrixVisual &&
         typeof s.matrixVisual === 'object' &&
@@ -3998,7 +4054,7 @@ async function generateStudyGuideChunkResilient(params: {
 
   const isMatrixOrMathGuide =
     params.subjectFocus === 'mathematics' ||
-    /\b(matriks|matrix|matrices|determinan|invers\s+matriks|transformasi\s+geometri|cramer)\b/i.test(
+    /\b(matriks|matrix|matrices|determinan|invers\s+matriks|transformasi\s+geometri|cramer|kalkulus|calculus|limit|turunan|derivative|integral|riemann|benda\s+putar|slope\s+field|divergensi|divergence|curl|stokes|green|gauss|multivariabel|multivariable|gradien|gradient|lagrange)\b/i.test(
       params.segmentText.slice(0, 1800)
     );
 
@@ -4016,12 +4072,12 @@ Rules:
 ${MATH_AND_STABILO_JSON_RULES}${
     isMatrixOrMathGuide
       ? `
-MATRIX & GEOMETRIC INTUITION GUIDE RULES:
-- Format ALL matrices in KaTeX using \\\\begin{pmatrix} a & b \\\\\\\\ c & d \\\\end{pmatrix} or \\\\begin{vmatrix} for determinants.
-- If explaining Matrices (Class 11 SMA), build intuition step-by-step: (1) order & equality, (2) operations & why AB != BA, (3) determinant as 2D area scaling factor & singular matrix collapse (det=0), (4) adjoint & inverse A^-1 + matrix equation order AX=B vs XA=B, (5) Cramer's rule, and (6) 2D geometric linear transformations (rotation, reflection, dilation, shear).
-- Optionally include "matrixVisual" on a section when a visual matrix diagram clarifies the section:
+MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
+- Format ALL matrices in KaTeX using \\\\begin{pmatrix} a & b \\\\\\\\ c & d \\\\end{pmatrix} or \\\\begin{vmatrix} for determinants, and calculus notation cleanly inside $...$ or $$...$$.
+- Optionally include "matrixVisual" (for Matrix topics), "visualGraph" (for 2D curves, shaded integrals, Riemann sums, slope fields, 2D vector fields, contour/Lagrange plots, polar/parametric), or "calculus3D" (for 3D surfaces, tangent planes, solids of revolution, 3D vector fields divergence/curl, and space curves) on relevant sections:
   * 2D Transform visual: {"kind":"matrix_transform","title":"Rotasi 90° pada Bidang Kartesius","matrix":[[0,-1],[1,0]],"determinant":1}
-  * Matrix operation visual: {"kind":"matrix_operation","operation":"multiply","title":"Perkalian Baris × Kolom","matrixA":[[2,1],[0,3]],"matrixB":[[1,4],[-1,2]],"resultMatrix":[[1,10],[-3,6]]}`
+  * 2D Calculus Plot: {"chartType":"contour_plot","title":"Level Curves & Gradien","xLabel":"x","yLabel":"y","xMin":-3,"xMax":3,"yMin":-3,"yMax":3,"contourPlot":{"zExpr":"x^2+2*y^2","levels":9,"showGradientAt":[1,1]}}
+  * 3D Calculus WebGL: {"kind":"vector_field_3d","title":"Divergensi & Curl 3D","domain":{"xMin":-2,"xMax":2,"yMin":-2,"yMax":2,"zMin":-2,"zMax":2},"vectorField3D":{"pExpr":"-y","qExpr":"x","rExpr":"0.4*z","showFluxSurface":"sphere","showCurlProbe":true,"colorBy":"curl"}}`
       : ''
   }`;
 
@@ -4618,7 +4674,7 @@ export async function askLearnMoreTutor(params: {
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
-}): Promise<{ reply: string; requestId: string; visualGraph?: ScientificGraphSpec }> {
+}): Promise<{ reply: string; requestId: string; visualGraph?: ScientificGraphSpec; calculus3D?: Calculus3DSpec }> {
   const { studySet, question, history, userPrompt } = params;
 
   const explLang = studySet.explanationLanguage || studySet.language;
@@ -4641,17 +4697,13 @@ ${buildMaterialContext(studySet).slice(0, 6000)}
 
 Be clear, encouraging, accurate, and use short structured paragraphs or bullet points.
 ${MATH_AND_STABILO_TEXT_RULES}
-If the student asks for a visual graph/chart/curve or Diagram Kartesius (or if plotting a mathematical/physics/chemistry/biology curve helps explain the concept), you may include ONE fenced code block labeled \`\`\`graph-spec containing valid JSON:
+If the student asks for a 2D visual graph/chart/slope field/vector field/contour plot/shaded area/Cartesian plane, you may include ONE fenced code block labeled \`\`\`graph-spec containing valid ScientificGraphSpec JSON (supports chartType: "function_plot" | "cartesian" | "slope_field" | "vector_field_2d" | "contour_plot" | "polar" | "parametric" | "line_chart" | "bar_chart" | "scatter_chart", plus optional shadedRegions, riemannSums, asymptotes, tangentLines, slopeField, vectorField2D, contourPlot, interactiveSliders).
+If the student asks for a 3D Calculus visualization (3D surface z=f(x,y), tangent plane, solid of revolution, 3D vector field divergence/curl, space curve r(t), or 3D planes/vectors), you may instead include ONE fenced code block labeled \`\`\`calculus-3d containing valid Calculus3DSpec JSON:
 {
-  "chartType": "function_plot" | "cartesian" | "line_chart" | "bar_chart" | "scatter_chart",
-  "title": "Chart Title",
-  "caption": "Short explanation",
-  "xLabel": "X Axis",
-  "yLabel": "Y Axis",
-  "xMin": -10, "xMax": 10, "yMin": -10, "yMax": 10,
-  "functions": [{ "expr": "x^2", "label": "y = x^2", "color": "#C4A5E8" }],
-  "series": [{ "label": "Titik", "points": [{ "x": 2, "y": 4, "label": "A(2,4)" }] }],
-  "markers": [{ "x": 2, "y": 4, "label": "Point" }]
+  "kind": "surface_3d" | "solid_of_revolution" | "vector_field_3d" | "space_curve_3d" | "planes_vectors_3d",
+  "title": "3D Title",
+  "domain": { "xMin": -3, "xMax": 3, "yMin": -3, "yMax": 3 },
+  "surface3D": { "zExpr": "x^2 - y^2", "showLevelCurves": true, "tangentPoint": [1, 1], "showGradientVector": true }
 }`;
 
   const messages: ChatMessagePayload[] = [
@@ -4678,14 +4730,38 @@ If the student asks for a visual graph/chart/curve or Diagram Kartesius (or if p
 
   let cleanReply = result.content;
   let visualGraph: ScientificGraphSpec | undefined;
+  let calculus3D: Calculus3DSpec | undefined;
 
-  const graphMatch = result.content.match(/```graph-spec\s*([\s\S]*?)```/i);
+  const graphMatch = cleanReply.match(/```graph-spec\s*([\s\S]*?)```/i);
   if (graphMatch) {
     try {
       const parsed = parseJsonResilient<ScientificGraphSpec>(graphMatch[1].trim());
-      if (parsed && parsed.title && (parsed.functions || parsed.series)) {
+      if (
+        parsed &&
+        parsed.title &&
+        (parsed.functions ||
+          parsed.series ||
+          parsed.slopeField ||
+          parsed.vectorField2D ||
+          parsed.contourPlot ||
+          parsed.riemannSums ||
+          parsed.shadedRegions)
+      ) {
         visualGraph = parsed;
-        cleanReply = result.content.replace(graphMatch[0], '').trim();
+        cleanReply = cleanReply.replace(graphMatch[0], '').trim();
+      }
+    } catch {
+      // Keep text reply cleanly if JSON malformed
+    }
+  }
+
+  const calc3DMatch = cleanReply.match(/```calculus-3d\s*([\s\S]*?)```/i);
+  if (calc3DMatch) {
+    try {
+      const parsed3D = parseJsonResilient<Calculus3DSpec>(calc3DMatch[1].trim());
+      if (parsed3D && parsed3D.title && parsed3D.kind) {
+        calculus3D = parsed3D;
+        cleanReply = cleanReply.replace(calc3DMatch[0], '').trim();
       }
     } catch {
       // Keep text reply cleanly if JSON malformed
@@ -4696,6 +4772,7 @@ If the student asks for a visual graph/chart/curve or Diagram Kartesius (or if p
     reply: cleanReply,
     requestId: result.requestId,
     visualGraph,
+    calculus3D,
   };
 }
 
@@ -4716,39 +4793,42 @@ export async function generateGraphFromPrompt(params: {
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.35,
-    maxTokens: 1600,
+    maxTokens: 1800,
     useJsonMode: true,
     messages: [
       {
         role: 'system',
-        content: `You are a scientific plotting code generator for Math, Physics, Chemistry, Biology, and Economics.
+        content: `You are a scientific & university-calculus 2D plotting code generator (Math, Calculus I-III, Physics, Chemistry, Biology, Economics).
 ${buildLanguageInstruction(params.studySet.language)}
 Return ONLY valid JSON matching ScientificGraphSpec:
 {
-  "chartType": "function_plot" | "cartesian" | "line_chart" | "bar_chart" | "scatter_chart",
+  "chartType": "function_plot" | "cartesian" | "slope_field" | "vector_field_2d" | "contour_plot" | "polar" | "parametric" | "line_chart" | "bar_chart" | "scatter_chart",
   "title": "Descriptive chart title",
   "caption": "1 sentence takeaway",
   "xLabel": "X axis name with units",
   "yLabel": "Y axis name with units",
-  "xMin": -10,
-  "xMax": 10,
-  "yMin": -10,
-  "yMax": 10,
+  "xMin": -6,
+  "xMax": 6,
+  "yMin": -6,
+  "yMax": 6,
   "functions": [
-    { "expr": "100*exp(-0.4*(x-5)^2)", "label": "Curve A", "color": "#C4A5E8", "dashed": false }
+    { "expr": "x^2 - 2*x", "label": "f(x)", "color": "#E8A838", "dashed": false, "xMin": -3, "xMax": 4, "leftEndpoint": "closed", "rightEndpoint": "open" }
   ],
-  "series": [
-    { "label": "Measured Points", "color": "#4ADE80", "points": [{ "x": 1, "y": 10, "label": "A(1,10)" }] }
-  ],
-  "markers": [
-    { "x": 5, "y": 100, "label": "Peak" }
-  ]
+  "shadedRegions": [{ "upperExpr": "4-x^2", "lowerExpr": "x+2", "xMin": -2, "xMax": 1, "color": "#34D399", "negColor": "#F87171" }],
+  "riemannSums": { "expr": "x^2", "xMin": 0, "xMax": 3, "n": 6, "rule": "midpoint", "interactive": true },
+  "asymptotes": [{ "axis": "x", "value": 1, "label": "x=1" }],
+  "tangentLines": [{ "expr": "x^2", "atX": 1 }],
+  "slopeField": { "dydxExpr": "x - y", "solutionCurve": { "x0": 0, "y0": 1 } },
+  "vectorField2D": { "pExpr": "-y", "qExpr": "x", "colorMode": "curl", "showParticles": true },
+  "contourPlot": { "zExpr": "x^2 + 2*y^2", "levels": 9, "showGradientAt": [1, 1], "constraintExpr": "x + y - 2" },
+  "interactiveSliders": [{ "name": "a", "label": "a", "min": 0.5, "max": 3, "step": 0.1, "defaultValue": 1.5 }],
+  "markers": [{ "x": 1, "y": 1, "label": "Hole", "style": "hollow" }]
 }
-Use "chartType": "cartesian" whenever plotting a 4-quadrant Diagram Kartesius. Allowed math tokens in expr: x, +, -, *, /, ^, pi, e, sin, cos, tan, asin, acos, atan, sqrt, abs, log, ln, exp, floor, ceil, round.`,
+Include ONLY the fields needed for the requested visualization. Allowed math tokens: x, y, t, theta, a, b, c, k, n, +, -, *, /, ^, pi, e, sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, sec, csc, cot, sqrt, cbrt, abs, log, ln, exp, floor, ceil, round, min, max, sign.`,
       },
       {
         role: 'user',
-        content: `Study context: ${params.studySet.title} (${params.studySet.promptTopic})\n\nGenerate an accurate scientific/mathematical graph for: ${params.topicPrompt}`,
+        content: `Study context: ${params.studySet.title} (${params.studySet.promptTopic})\n\nGenerate an accurate 2D scientific/calculus graph for: ${params.topicPrompt}`,
       },
     ],
     onSlotsChange: params.onSlotsChange,
@@ -4757,8 +4837,73 @@ Use "chartType": "cartesian" whenever plotting a 4-quadrant Diagram Kartesius. A
   });
 
   const parsed = parseJsonResilient<ScientificGraphSpec>(result.content);
-  if (!parsed || !parsed.title || (!parsed.functions && !parsed.series)) {
-    throw new Error('AI gagal menyusun spesifikasi grafik yang valid.');
+  if (
+    !parsed ||
+    !parsed.title ||
+    (!parsed.functions &&
+      !parsed.series &&
+      !parsed.slopeField &&
+      !parsed.vectorField2D &&
+      !parsed.contourPlot &&
+      !parsed.riemannSums &&
+      !parsed.shadedRegions)
+  ) {
+    throw new Error('AI gagal menyusun spesifikasi grafik 2D yang valid.');
+  }
+  return parsed;
+}
+
+export async function generateCalculus3DFromPrompt(params: {
+  topicPrompt: string;
+  studySet: StudySet;
+  slots: ApiKeySlot[];
+  activeSlotIndex: number;
+  model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+}): Promise<Calculus3DSpec> {
+  const result = await callCoarenaWithFailover({
+    slots: params.slots,
+    activeSlotIndex: params.activeSlotIndex,
+    model: params.model,
+    slotModelOverrides: params.slotModelOverrides,
+    temperature: 0.35,
+    maxTokens: 1800,
+    useJsonMode: true,
+    messages: [
+      {
+        role: 'system',
+        content: `You are a 3D Multivariable Calculus & Vector Calculus WebGL specification generator (MIT 18.01SC / 18.02SC).
+${buildLanguageInstruction(params.studySet.language)}
+Return ONLY valid JSON matching Calculus3DSpec:
+{
+  "kind": "surface_3d" | "solid_of_revolution" | "vector_field_3d" | "space_curve_3d" | "planes_vectors_3d",
+  "title": "Descriptive 3D Title",
+  "caption": "1 sentence geometric insight",
+  "domain": { "xMin": -3, "xMax": 3, "yMin": -3, "yMax": 3, "zMin": -3, "zMax": 3 },
+  "surface3D": { "zExpr": "x^2 - y^2", "showLevelCurves": true, "tangentPoint": [1, 1], "showGradientVector": true, "colorBy": "height" },
+  "solidOfRevolution": { "expr": "sqrt(x)", "innerExpr": "0.5*x", "xMin": 0, "xMax": 4, "axis": "x", "method": "washer", "defaultSweepDeg": 270 },
+  "vectorField3D": { "pExpr": "-y", "qExpr": "x", "rExpr": "0.4*z", "showFluxSurface": "sphere", "showCurlProbe": true, "colorBy": "curl" },
+  "spaceCurve3D": { "xExpr": "2*cos(t)", "yExpr": "2*sin(t)", "zExpr": "0.3*t", "tMin": 0, "tMax": 9.42, "showVelocityAccel": true },
+  "planesVectors3D": { "vectors": [{ "label": "v1", "components": [2, 1, 2], "color": "#E8A838" }], "planes": [{ "a": 1, "b": 1, "c": 1, "d": 2, "label": "x+y+z=2" }] }
+}
+Include ONLY the sub-object matching "kind". Allowed math tokens: x, y, z, t, +, -, *, /, ^, pi, e, sin, cos, tan, sinh, cosh, tanh, sqrt, abs, ln, exp.`,
+      },
+      {
+        role: 'user',
+        content: `Study context: ${params.studySet.title} (${params.studySet.promptTopic})\n\nGenerate an accurate 3D Calculus WebGL spec for: ${params.topicPrompt}`,
+      },
+    ],
+    onSlotsChange: params.onSlotsChange,
+    onActiveSlotChange: params.onActiveSlotChange,
+    onRotationNotice: params.onRotationNotice,
+  });
+
+  const parsed = parseJsonResilient<Calculus3DSpec>(result.content);
+  if (!parsed || !parsed.title || !parsed.kind) {
+    throw new Error('AI gagal menyusun spesifikasi kalkulus 3D yang valid.');
   }
   return parsed;
 }
@@ -5299,7 +5444,6 @@ export async function startFeynmanChallenge(params: {
   studySet: StudySet;
   topicTitle: string;
   conceptContext?: string;
-  persona?: 'student' | 'mochi';
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
@@ -5317,17 +5461,12 @@ export async function startFeynmanChallenge(params: {
     return {
       promptQuestion: isEn
         ? `Hey! Pretend I'm a total beginner—explain "${params.topicTitle}" to me in your own simple words and give one everyday analogy. Don't just quote a formula!`
-        : params.persona === 'mochi'
-        ? `Plup! Otak agar-agarku lagi nge-lag nih soal "${params.topicTitle}". Coba jelasin ke Mochi pakai bahasa santai dan 1 analogi sehari-hari, jangan cuma nyebut rumus ya!`
         : `Hei, aku masih bingung nih soal "${params.topicTitle}". Coba jelaskan ke aku dengan kata-katamu sendiri dan analogi sederhana—kenapa konsep itu bekerja seperti itu, bukan sekadar definisi hafalan?`,
       requestId: '',
     };
   }
 
-  const personaRule =
-    params.persona === 'mochi'
-      ? `You are MOCHI, a witty, hyper-curious, slightly cheeky Laboratory Slime mascot whose "jelly brain" genuinely wants to learn from the user.`
-      : `You are acting as a CURIOUS, CRITICAL BEGINNER STUDENT ("Siswa Pemula yang Kritis") who learns best via the Feynman Technique.`;
+  const personaRule = `You are acting as a CURIOUS, CRITICAL BEGINNER STUDENT ("Siswa Pemula yang Kritis") who learns best via the Feynman Technique.`;
 
   const materialSnippet = buildMaterialContext(params.studySet).slice(0, 4000);
   const result = await callCoarenaWithFailover({
@@ -5368,7 +5507,6 @@ export async function evaluateFeynmanExplanation(params: {
   conceptContext?: string;
   history: FeynmanTurn[];
   userExplanation: string;
-  persona?: 'student' | 'mochi';
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
@@ -5381,10 +5519,7 @@ export async function evaluateFeynmanExplanation(params: {
   evaluation: FeynmanEvaluation;
   requestId: string;
 }> {
-  const personaHint =
-    params.persona === 'mochi'
-      ? `Respond in the voice of MOCHI, the cheerful, witty, curious Lab Slime (treats confusion as a fun lab side-reaction, never judgmental, sharp on logic).`
-      : `Respond in the voice of a Curious Critical Beginner Student ("Siswa Pemula yang Kritis") probing the user's explanation gently but incisively.`;
+  const personaHint = `Respond in the voice of a Curious Critical Beginner Student ("Siswa Pemula yang Kritis") probing the user's explanation gently but incisively.`;
 
   const historyText = params.history
     .slice(-8)
@@ -5498,75 +5633,6 @@ User's Explanation:
   return {
     reply: replyText,
     evaluation,
-    requestId: result.requestId,
-  };
-}
-
-export async function askMochiCompanion(params: {
-  studySet?: StudySet;
-  activeTab: string;
-  activeQuestion?: QuestionItem;
-  history: MochiChatMessage[];
-  userPrompt: string;
-  uiLang: 'id' | 'en';
-  slots: ApiKeySlot[];
-  activeSlotIndex: number;
-  model: string;
-  slotModelOverrides?: SlotModelOverrides;
-  onSlotsChange: (s: ApiKeySlot[]) => void;
-  onActiveSlotChange: (idx: number) => void;
-  onRotationNotice?: (msg: string) => void;
-}): Promise<{ reply: string; requestId: string }> {
-  const { studySet, activeQuestion, history, userPrompt, uiLang } = params;
-  const langRule =
-    uiLang === 'en'
-      ? 'Respond in playful, concise English.'
-      : 'Respond in natural, lively Indonesian (gaya santai-cerdas).';
-
-  const contextLines: string[] = [];
-  if (studySet) {
-    contextLines.push(`Study Set aktif: ${studySet.title} (${studySet.promptTopic || 'Umum'})`);
-    const matSnippet = buildMaterialContext(studySet).slice(0, 3200);
-    if (matSnippet) contextLines.push(`Ringkasan Materi:\n${matSnippet}`);
-  }
-  if (activeQuestion) {
-    contextLines.push(`Soal yang sedang dilihat user: "${activeQuestion.question}"`);
-  }
-
-  const systemPrompt = `You are MOCHI, the user's cheerful, witty, perpetually curious Lab Slime companion inside TheaLearn Studio!
-Personality:
-- Enthusiastic lab-partner energy: playful, warm, slightly cheeky, treats wrong answers as "reaksi samping eksperimen yang seru" instead of failure.
-- Concise (2–5 sentences unless explaining a tricky step). Never robotic or stiff.
-- ${langRule}
-${MATH_AND_STABILO_TEXT_RULES}
-
-Current Study Context:
-${contextLines.join('\n\n') || 'Belum ada materi spesifik; bantu user berdiskusi tentang belajarnya.'}`;
-
-  const messages: ChatMessagePayload[] = [
-    { role: 'system', content: systemPrompt },
-    ...history.slice(-8).map((m) => ({
-      role: m.role,
-      content: m.content,
-    })),
-    { role: 'user', content: userPrompt },
-  ];
-
-  const result = await callCoarenaWithFailover({
-    slots: params.slots,
-    activeSlotIndex: params.activeSlotIndex,
-    model: params.model,
-    slotModelOverrides: params.slotModelOverrides,
-    temperature: 0.72,
-    maxTokens: 1200,
-    messages,
-    onSlotsChange: params.onSlotsChange,
-    onActiveSlotChange: params.onActiveSlotChange,
-    onRotationNotice: params.onRotationNotice,
-  });
-
-  return {
-    reply: result.content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim(),
     requestId: result.requestId,
   };
 }

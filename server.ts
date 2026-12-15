@@ -103,13 +103,13 @@ const COARENA_OPENAI_BASE = 'https://coarena.ai/api/v1';
 const GROQ_OPENAI_BASE = 'https://api.groq.com/openai/v1';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com';
 const GROQ_DEFAULT_MODEL = 'openai/gpt-oss-120b';
-const GEMINI_DEFAULT_MODEL = 'gemini-4-hydrogen';
+const GEMINI_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const GROQ_NON_CHAT_MODEL_RE = /whisper|tts|orpheus|guard|safeguard/i;
 const GEMINI_NON_CHAT_MODEL_RE = /embedding|imagen|veo|lyria|tts|transcribe|live|robotics|computer-use|aqa/i;
 
 const GEMINI_CURATED_MODELS = [
-  'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
   'gemini-4-neon',
   'gemini-4-argon',
   'gemini-4-carbon',
@@ -187,7 +187,7 @@ function resolveGeminiModelId(requestedModel: string): string {
   const clean = requestedModel.trim().replace(/^models\//i, '');
   if (!clean) return GEMINI_DEFAULT_MODEL;
   const lower = clean.toLowerCase();
-  // Map Coarena/Groq-specific IDs safely to gemini-4-hydrogen
+  // Map Coarena/Groq-specific IDs safely to gemini-3.5-flash-lite
   if (
     lower === 'gemini-3-8-flash' ||
     lower === 'gpt-6-luna' ||

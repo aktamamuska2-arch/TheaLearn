@@ -5,9 +5,9 @@ export const GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
 export const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
 
 /**
- * Default Google AI Studio model requested for fast, balanced text & multimodal tasks.
+ * Default Google AI Studio model requested for fast, lightweight text & multimodal tasks.
  */
-export const GEMINI_DEFAULT_MODEL = 'gemini-4-hydrogen';
+export const GEMINI_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 
 /**
  * Primary Groq default for long-output/burst workloads (no 1,000 OTPM bottleneck on free tier).
@@ -33,7 +33,7 @@ export const GROQ_SLOT_MODEL_OVERRIDES: SlotModelOverrides = {
 };
 
 /**
- * Google AI Studio 6-slot formation defaulting to gemini-4-hydrogen across all roles.
+ * Google AI Studio 6-slot formation defaulting to gemini-3.5-flash-lite across all roles.
  */
 export const GEMINI_SLOT_MODEL_OVERRIDES: SlotModelOverrides = {
   1: GEMINI_DEFAULT_MODEL,
@@ -54,11 +54,11 @@ export const GROQ_FALLBACK_MODELS: readonly string[] = [
 ];
 
 /**
- * Ordered Google AI Studio fallback chain starting with gemini-4-hydrogen.
+ * Ordered Google AI Studio fallback chain starting with gemini-3.5-flash-lite.
  */
 export const GEMINI_FALLBACK_MODELS: readonly string[] = [
-  'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
 ];
 
 export interface GroqRecommendedModelMeta {
@@ -99,16 +99,16 @@ export interface GeminiRecommendedModelMeta {
 
 export const GEMINI_RECOMMENDED_MODELS: readonly GeminiRecommendedModelMeta[] = [
   {
-    id: 'gemini-4-hydrogen',
-    label: 'gemini-4-hydrogen (Default · Cepat & Seimbang)',
-    noteId: 'Default Google AI Studio · mendukung teks, JSON terstruktur & multimodal',
-    noteEn: 'Google AI Studio default · supports text, structured JSON & multimodal',
+    id: 'gemini-3.5-flash-lite',
+    label: 'gemini-3.5-flash-lite (Default · Ringan & Latensi Terendah)',
+    noteId: 'Default Google AI Studio · super cepat & hemat kuota untuk tugas ringkas',
+    noteEn: 'Google AI Studio default · ultra-fast & lightweight for quick tasks',
   },
   {
-    id: 'gemini-3.5-flash-lite',
-    label: 'gemini-3.5-flash-lite (Ringan · Latensi Terendah)',
-    noteId: 'Super cepat & hemat kuota untuk tugas ringkas',
-    noteEn: 'Ultra-fast & lightweight for quick tasks',
+    id: 'gemini-4-hydrogen',
+    label: 'gemini-4-hydrogen (Cepat & Seimbang)',
+    noteId: 'Mendukung teks, JSON terstruktur & multimodal dengan penalaran seimbang',
+    noteEn: 'Supports text, structured JSON & multimodal with balanced reasoning',
   },
   {
     id: 'gemini-4-neon',

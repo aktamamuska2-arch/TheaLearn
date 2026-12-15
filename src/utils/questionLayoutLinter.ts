@@ -364,7 +364,10 @@ export function buildHumanScreenPreview(q: QuestionItem): string {
     parts.push(`[PANEL VISUAL MATRIKS AKTIF: ${q.matrixVisual.kind}]`);
   }
   if (q.visualGraph) {
-    parts.push(`[GRAFIK ILMIAH AKTIF: ${q.visualGraph.title}]`);
+    parts.push(`[GRAFIK ILMIAH 2D AKTIF: ${q.visualGraph.title}]`);
+  }
+  if (q.calculus3D) {
+    parts.push(`[VISUALISASI KALKULUS 3D WEBGL AKTIF: ${q.calculus3D.kind} — ${q.calculus3D.title}]`);
   }
   if (q.options && q.options.length > 0) {
     parts.push(
