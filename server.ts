@@ -9,6 +9,7 @@ import multer from 'multer';
 import mammoth from 'mammoth';
 import { PDFParse } from 'pdf-parse';
 import { YoutubeTranscript } from 'youtube-transcript';
+import { GoogleGenAI } from '@google/genai';
 
 dotenv.config();
 
@@ -99,6 +100,491 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const COARENA_OPENAI_BASE = 'https://coarena.ai/api/v1';
+const GROQ_OPENAI_BASE = 'https://api.groq.com/openai/v1';
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com';
+const GROQ_DEFAULT_MODEL = 'openai/gpt-oss-120b';
+const GEMINI_DEFAULT_MODEL = 'gemini-4-hydrogen';
+const GROQ_NON_CHAT_MODEL_RE = /whisper|tts|orpheus|guard|safeguard/i;
+const GEMINI_NON_CHAT_MODEL_RE = /embedding|imagen|veo|lyria|tts|transcribe|live|robotics|computer-use|aqa/i;
+
+const GEMINI_CURATED_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-4-carbon',
+];
+
+type UpstreamProvider = 'coarena' | 'groq' | 'gemini';
+
+function resolveUpstreamConfig(req: express.Request): {
+  provider: UpstreamProvider;
+  apiKey: string;
+  baseUrl: string;
+  displayName: string;
+} {
+  const headerProviderRaw =
+    typeof req.headers['x-ai-provider'] === 'string'
+      ? req.headers['x-ai-provider'].trim().toLowerCase()
+      : '';
+  const rawKey =
+    (typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '') ||
+    (typeof req.headers['x-coarena-key'] === 'string' ? req.headers['x-coarena-key'].trim() : '');
+  const lowerKey = rawKey.toLowerCase();
+
+  let provider: UpstreamProvider = 'coarena';
+  if (lowerKey.startsWith('gsk_')) {
+    provider = 'groq';
+  } else if (rawKey.startsWith('AQ.') || rawKey.startsWith('AIza')) {
+    provider = 'gemini';
+  } else if (lowerKey.startsWith('coa_') || lowerKey.startsWith('ca_')) {
+    provider = 'coarena';
+  } else if (headerProviderRaw === 'groq') {
+    provider = 'groq';
+  } else if (headerProviderRaw === 'gemini') {
+    provider = 'gemini';
+  }
+
+  const envGroqKey = typeof process.env.GROQ_API_KEY === 'string' ? process.env.GROQ_API_KEY.trim() : '';
+  const envGeminiKey = typeof process.env.GEMINI_API_KEY === 'string' ? process.env.GEMINI_API_KEY.trim() : '';
+  const apiKey =
+    rawKey ||
+    (provider === 'groq' ? envGroqKey : provider === 'gemini' ? envGeminiKey : '');
+
+  return {
+    provider,
+    apiKey,
+    baseUrl:
+      provider === 'groq'
+        ? GROQ_OPENAI_BASE
+        : provider === 'gemini'
+        ? GEMINI_API_BASE
+        : COARENA_OPENAI_BASE,
+    displayName:
+      provider === 'groq'
+        ? 'Groq API'
+        : provider === 'gemini'
+        ? 'Google AI Studio'
+        : 'Coarena AI',
+  };
+}
+
+function createGeminiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+      retryOptions: {
+        attempts: 2,
+        initialDelay: 0.8,
+        maxDelay: 2.5,
+      },
+    },
+  });
+}
+
+function resolveGeminiModelId(requestedModel: string): string {
+  const clean = requestedModel.trim().replace(/^models\//i, '');
+  if (!clean) return GEMINI_DEFAULT_MODEL;
+  const lower = clean.toLowerCase();
+  // Map Coarena/Groq-specific IDs safely to gemini-4-hydrogen
+  if (
+    lower === 'gemini-3-8-flash' ||
+    lower === 'gpt-6-luna' ||
+    lower.includes('deepseek') ||
+    lower.includes('gpt-oss') ||
+    lower.includes('qwen') ||
+    lower.includes('llama')
+  ) {
+    return GEMINI_DEFAULT_MODEL;
+  }
+  return clean;
+}
+
+type GeminiInputPart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mime_type?: string; data?: string; uri?: string };
+
+function toGeminiContentParts(content: unknown): GeminiInputPart[] {
+  if (typeof content === 'string') {
+    return content ? [{ type: 'text', text: content }] : [];
+  }
+  if (!Array.isArray(content)) return [];
+  const parts: GeminiInputPart[] = [];
+  for (const item of content) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as { type?: unknown; text?: unknown; image_url?: { url?: unknown } };
+    if (rec.type === 'text' && typeof rec.text === 'string' && rec.text) {
+      parts.push({ type: 'text', text: rec.text });
+    } else if (rec.type === 'image_url' && typeof rec.image_url?.url === 'string') {
+      const url = rec.image_url.url.trim();
+      const dataUriMatch = url.match(/^data:([^;]+);base64,(.+)$/i);
+      if (dataUriMatch) {
+        parts.push({
+          type: 'image',
+          mime_type: dataUriMatch[1],
+          data: dataUriMatch[2],
+        });
+      } else if (url.startsWith('http://') || url.startsWith('https://')) {
+        parts.push({ type: 'image', uri: url });
+      }
+    }
+  }
+  return parts;
+}
+
+function convertMessagesToGeminiInput(messages: unknown[]): {
+  systemInstruction?: string;
+  input: string | Array<GeminiInputPart | { type: 'user_input' | 'model_output'; content: GeminiInputPart[] }>;
+} {
+  const systemParts: string[] = [];
+  const turns: Array<{ role: 'user' | 'assistant'; parts: GeminiInputPart[] }> = [];
+
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    const role = (msg as { role?: unknown }).role;
+    const content = (msg as { content?: unknown }).content;
+    if (role === 'system') {
+      const text =
+        typeof content === 'string'
+          ? content.trim()
+          : toGeminiContentParts(content)
+              .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+              .map((p) => p.text)
+              .join('\n')
+              .trim();
+      if (text) systemParts.push(text);
+    } else if (role === 'user' || role === 'assistant') {
+      const parts = toGeminiContentParts(content);
+      if (parts.length > 0) {
+        turns.push({ role, parts });
+      }
+    }
+  }
+
+  const systemInstruction = systemParts.length > 0 ? systemParts.join('\n\n') : undefined;
+
+  if (turns.length === 0) {
+    return { systemInstruction, input: '' };
+  }
+
+  if (turns.length === 1 && turns[0].role === 'user') {
+    const onlyText = turns[0].parts.every((p) => p.type === 'text');
+    if (onlyText) {
+      return {
+        systemInstruction,
+        input: turns[0].parts.map((p) => (p as { type: 'text'; text: string }).text).join('\n'),
+      };
+    }
+    return { systemInstruction, input: turns[0].parts };
+  }
+
+  return {
+    systemInstruction,
+    input: turns.map((t) => ({
+      type: t.role === 'assistant' ? ('model_output' as const) : ('user_input' as const),
+      content: t.parts,
+    })),
+  };
+}
+
+function extractGeminiInteractionOutputs(interaction: {
+  output_text?: string;
+  steps?: Array<{
+    type?: string;
+    content?: Array<{ type?: string; text?: string }>;
+    summary?: Array<{ type?: string; text?: string }>;
+  }>;
+}): { content: string; thinking: string } {
+  let content = typeof interaction.output_text === 'string' ? interaction.output_text : '';
+  const thinkingChunks: string[] = [];
+  const stepTextChunks: string[] = [];
+
+  if (Array.isArray(interaction.steps)) {
+    for (const step of interaction.steps) {
+      if (step?.type === 'thought' && Array.isArray(step.summary)) {
+        const txt = step.summary
+          .filter((c) => c?.type === 'text' && typeof c.text === 'string')
+          .map((c) => c.text)
+          .join('');
+        if (txt) thinkingChunks.push(txt);
+      } else if (step?.type === 'model_output' && Array.isArray(step.content)) {
+        const txt = step.content
+          .filter((c) => c?.type === 'text' && typeof c.text === 'string')
+          .map((c) => c.text)
+          .join('');
+        if (txt) stepTextChunks.push(txt);
+      }
+    }
+  }
+
+  if (!content && stepTextChunks.length > 0) {
+    content = stepTextChunks.join('');
+  }
+
+  return {
+    content,
+    thinking: thinkingChunks.join('\n').trim(),
+  };
+}
+
+function parseGeminiSdkError(err: unknown): { status: number; message: string; retryAfterSec?: number } {
+  const rawMsg = err instanceof Error ? err.message : String(err || 'Google AI Studio error');
+  let status = typeof (err as { status?: unknown })?.status === 'number' ? ((err as { status: number }).status) : 500;
+  let message = rawMsg;
+
+  // Try extracting structured JSON error embedded in SDK error message
+  const jsonStart = rawMsg.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(rawMsg.slice(jsonStart)) as {
+        error?: { code?: number; message?: string; status?: string };
+      };
+      if (parsed?.error?.message) {
+        message = parsed.error.message;
+      }
+      if (typeof parsed?.error?.code === 'number') {
+        status = parsed.error.code;
+      }
+    } catch {
+      // keep raw message
+    }
+  }
+
+  const lower = message.toLowerCase();
+  if (
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('api key expired') ||
+    lower.includes('permission_denied')
+  ) {
+    status = 401;
+  } else if (lower.includes('resource_exhausted') || lower.includes('quota')) {
+    status = 429;
+  } else if (
+    lower.includes('503 ') ||
+    lower.includes('high demand') ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded')
+  ) {
+    status = 503;
+  } else if (lower.includes('timed out') || lower.includes('timeout') || lower.includes('aborted')) {
+    status = 504;
+  }
+
+  if (status < 400 || status > 599) status = 500;
+  const retryMatch = message.match(/retry in\s+(\d+(?:\.\d+)?)s/i);
+  const retryAfterSec = retryMatch ? Math.min(180, Math.ceil(Number.parseFloat(retryMatch[1]))) : undefined;
+
+  return { status, message, retryAfterSec };
+}
+
+function messagesMentionJson(messages: unknown[]): boolean {
+  return messages.some((msg) => {
+    if (!msg || typeof msg !== 'object') return false;
+    const content = (msg as { content?: unknown }).content;
+    if (typeof content === 'string') {
+      return content.toLowerCase().includes('json');
+    }
+    if (Array.isArray(content)) {
+      return content.some(
+        (part) =>
+          part &&
+          typeof part === 'object' &&
+          typeof (part as { text?: unknown }).text === 'string' &&
+          ((part as { text: string }).text).toLowerCase().includes('json')
+      );
+    }
+    return false;
+  });
+}
+
+const GROQ_VISION_MODEL = 'qwen/qwen3.8-27b';
+const GROQ_FREE_TPM_SAFE_CEILING = 7200; // Leaves safety headroom under Groq's 8,000 TPM rolling bucket
+const GROQ_FREE_MAX_PROMPT_TOKENS = 5400;
+const GROQ_QWEN_SAFE_OTPM_CAP = 920; // Keeps reservation strictly under qwen/qwen3.8-27b's 1,000 OTPM free cap
+
+function messagesContainImage(messages: unknown[]): boolean {
+  return messages.some((msg) => {
+    if (!msg || typeof msg !== 'object') return false;
+    const content = (msg as { content?: unknown }).content;
+    return (
+      Array.isArray(content) &&
+      content.some((part) => part && typeof part === 'object' && (part as { type?: unknown }).type === 'image_url')
+    );
+  });
+}
+
+function estimateMessagesTokens(messages: unknown[]): number {
+  let chars = 0;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    const content = (msg as { content?: unknown }).content;
+    if (typeof content === 'string') {
+      chars += content.length;
+    } else if (Array.isArray(content)) {
+      for (const part of content) {
+        if (!part || typeof part !== 'object') continue;
+        if (typeof (part as { text?: unknown }).text === 'string') {
+          chars += (part as { text: string }).text.length;
+        } else if ((part as { type?: unknown }).type === 'image_url') {
+          chars += 900; // Approximate image token overhead
+        }
+      }
+    }
+    chars += 40;
+  }
+  return Math.ceil(chars / 3.2);
+}
+
+function trimMessagesForGroqBudget(messages: unknown[]): unknown[] {
+  const est = estimateMessagesTokens(messages);
+  if (est <= GROQ_FREE_MAX_PROMPT_TOKENS) {
+    return messages;
+  }
+  const cloned = messages.map((m) => (m && typeof m === 'object' ? { ...(m as Record<string, unknown>) } : m));
+  const excessChars = Math.ceil((est - GROQ_FREE_MAX_PROMPT_TOKENS) * 3.3);
+
+  // Trim middle of the longest string user message (falling back to system) to keep instructions & tail intact
+  let targetIdx = -1;
+  let longestLen = 0;
+  for (let i = 0; i < cloned.length; i++) {
+    const item = cloned[i];
+    if (item && typeof item === 'object' && (item as { role?: unknown }).role === 'user' && typeof (item as { content?: unknown }).content === 'string') {
+      const len = (item as { content: string }).content.length;
+      if (len > longestLen) {
+        longestLen = len;
+        targetIdx = i;
+      }
+    }
+  }
+  if (targetIdx >= 0 && longestLen > 1200) {
+    const raw = (cloned[targetIdx] as { content: string }).content;
+    const targetLen = Math.max(1000, raw.length - excessChars);
+    const headLen = Math.floor(targetLen * 0.65);
+    const tailLen = Math.max(250, targetLen - headLen);
+    (cloned[targetIdx] as { content: string }).content =
+      `${raw.slice(0, headLen)}\n\n[... bagian tengah diringkas otomatis agar muat batas kuota 8.000 token/menit Groq ...]\n\n${raw.slice(-tailLen)}`;
+  }
+  return cloned;
+}
+
+function buildUpstreamChatPayload(params: {
+  provider: UpstreamProvider;
+  model: string;
+  messages: unknown[];
+  temperature: number;
+  maxTokens: number;
+  responseFormat?: Record<string, unknown>;
+  includeResponseFormat: boolean;
+  includeReasoningEffort: boolean;
+  stream: boolean;
+}): Record<string, unknown> {
+  const { provider, model, messages, temperature, maxTokens, responseFormat, includeResponseFormat, includeReasoningEffort, stream } = params;
+  const hasVision = messagesContainImage(messages);
+  const resolvedModel = provider === 'groq' && hasVision ? GROQ_VISION_MODEL : model;
+
+  const isJsonObjectMode =
+    includeResponseFormat &&
+    Boolean(responseFormat) &&
+    (responseFormat as { type?: unknown }).type === 'json_object';
+
+  const budgetedMessages = provider === 'groq' ? trimMessagesForGroqBudget(messages) : messages;
+  const finalMessages =
+    provider === 'groq' && isJsonObjectMode && !messagesMentionJson(budgetedMessages)
+      ? [{ role: 'system', content: 'Respond strictly in valid JSON.' }, ...budgetedMessages]
+      : budgetedMessages;
+
+  const payload: Record<string, unknown> = {
+    model: resolvedModel,
+    messages: finalMessages,
+    temperature,
+  };
+
+  if (provider === 'groq') {
+    const lowerModel = resolvedModel.toLowerCase();
+    const isGptOss120 = lowerModel.startsWith('openai/gpt-oss-120b');
+    const isGptOss20 = lowerModel.startsWith('openai/gpt-oss-20b');
+    const isQwen38 = lowerModel.startsWith('qwen/qwen3');
+
+    // Keep prompt + reserved output strictly inside Groq's 8,000 TPM rolling bucket to avoid instant 6-slot 429 cascades
+    const estPromptTokens = estimateMessagesTokens(finalMessages);
+    const availableForOutput = Math.max(380, GROQ_FREE_TPM_SAFE_CEILING - estPromptTokens);
+
+    if (isQwen38) {
+      payload.max_completion_tokens = Math.min(GROQ_QWEN_SAFE_OTPM_CAP, maxTokens, availableForOutput);
+      if (includeReasoningEffort) {
+        payload.reasoning_effort = hasVision ? 'none' : 'low';
+        if (!hasVision) {
+          payload.reasoning_format = 'parsed';
+        }
+      }
+    } else if (isGptOss120) {
+      payload.max_completion_tokens = Math.min(3400, maxTokens, availableForOutput);
+      if (includeReasoningEffort) {
+        payload.reasoning_effort = 'medium';
+      }
+    } else if (isGptOss20) {
+      payload.max_completion_tokens = Math.min(3000, maxTokens, availableForOutput);
+      if (includeReasoningEffort) {
+        payload.reasoning_effort = 'low';
+      }
+    } else {
+      payload.max_completion_tokens = Math.min(2800, maxTokens, availableForOutput);
+    }
+  } else {
+    payload.max_tokens = maxTokens;
+  }
+
+  if (includeResponseFormat && responseFormat) {
+    payload.response_format = responseFormat;
+  }
+  if (stream) {
+    payload.stream = true;
+  }
+  return payload;
+}
+
+function shouldRetryWithoutOptionalParams(status: number, errText: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const lower = errText.toLowerCase();
+  return (
+    lower.includes('response_format') ||
+    lower.includes('json_object') ||
+    lower.includes('json_validate_failed') ||
+    lower.includes('failed to generate json') ||
+    lower.includes('failed to validate json') ||
+    lower.includes('failed_generation') ||
+    lower.includes('reasoning_effort') ||
+    lower.includes('reasoning_format') ||
+    lower.includes('unsupported') ||
+    lower.includes('not supported') ||
+    lower.includes('invalid_request')
+  );
+}
+
+function parseRetryAfterSec(upstream: Response, errorText?: string): number | undefined {
+  const raw = upstream.headers.get('retry-after');
+  if (raw) {
+    const parsed = Number.parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.min(180, Math.ceil(parsed));
+    }
+  }
+  if (errorText) {
+    const minSec = errorText.match(/try again in\s+(\d+)m(\d+(?:\.\d+)?)s/i);
+    if (minSec) {
+      const total = Number.parseInt(minSec[1], 10) * 60 + Number.parseFloat(minSec[2]);
+      if (Number.isFinite(total) && total > 0) return Math.min(180, Math.ceil(total));
+    }
+    const secOnly = errorText.match(/try again in\s+(\d+(?:\.\d+)?)s/i);
+    if (secOnly) {
+      const val = Number.parseFloat(secOnly[1]);
+      if (Number.isFinite(val) && val > 0) return Math.min(180, Math.ceil(val));
+    }
+  }
+  return undefined;
+}
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -875,20 +1361,86 @@ async function startServer() {
     res.status(200).json({ ok: true, uptime: process.uptime() });
   });
 
-  // Coarena live models list proxy
-  app.get('/api/coarena/models', async (req, res) => {
-    const apiKey = typeof req.headers['x-coarena-key'] === 'string' ? req.headers['x-coarena-key'].trim() : '';
+  // Provider configuration status (exposes boolean flag only, never secrets)
+  app.get('/api/providers/status', (_req, res) => {
+    res.status(200).json({
+      coarena: {
+        baseUrl: COARENA_OPENAI_BASE,
+      },
+      groq: {
+        baseUrl: GROQ_OPENAI_BASE,
+        serverKeyConfigured: Boolean(process.env.GROQ_API_KEY?.trim()),
+        defaultModel: GROQ_DEFAULT_MODEL,
+      },
+      gemini: {
+        baseUrl: GEMINI_API_BASE,
+        serverKeyConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+        defaultModel: GEMINI_DEFAULT_MODEL,
+      },
+    });
+  });
+
+  // Live models list proxy (Coarena, Groq & Google AI Studio)
+  app.get(['/api/coarena/models', '/api/ai/models'], async (req, res) => {
+    const cfg = resolveUpstreamConfig(req);
+
+    if (cfg.provider === 'gemini') {
+      if (!cfg.apiKey) {
+        res.status(401).json({
+          error: {
+            message: 'Google AI Studio API key is missing.',
+            code: 'missing_api_key',
+          },
+        });
+        return;
+      }
+
+      try {
+        const ai = createGeminiClient(cfg.apiKey);
+        const pager = await ai.models.list({ config: { pageSize: 50 } });
+        const seenIds = new Set<string>();
+        const normalized: Array<{ id: string; provider: 'gemini'; owned_by: string }> = [];
+
+        for (const id of GEMINI_CURATED_MODELS) {
+          seenIds.add(id);
+          normalized.push({ id, provider: 'gemini', owned_by: 'google-ai-studio' });
+        }
+
+        const pageItems = Array.isArray((pager as { page?: Array<{ name?: string }> }).page)
+          ? (pager as { page: Array<{ name?: string }> }).page
+          : [];
+        for (const item of pageItems) {
+          const cleanId = typeof item?.name === 'string' ? item.name.replace(/^models\//i, '').trim() : '';
+          if (!cleanId || seenIds.has(cleanId) || GEMINI_NON_CHAT_MODEL_RE.test(cleanId)) {
+            continue;
+          }
+          seenIds.add(cleanId);
+          normalized.push({ id: cleanId, provider: 'gemini', owned_by: 'google-ai-studio' });
+        }
+
+        res.status(200).json({ data: normalized, provider: 'gemini' });
+        return;
+      } catch (err) {
+        const mapped = parseGeminiSdkError(err);
+        res.status(mapped.status).json({
+          error: { message: mapped.message },
+          provider: 'gemini',
+        });
+        return;
+      }
+    }
 
     try {
       const headers: Record<string, string> = {
         Accept: 'application/json',
       };
-      if (apiKey) {
-        headers['Authorization'] = `Bearer ${apiKey}`;
+      if (cfg.apiKey) {
+        headers['Authorization'] = `Bearer ${cfg.apiKey}`;
       }
 
-      const upstream = await fetch(`${COARENA_OPENAI_BASE}/models`, {
+      const upstream = await fetch(`${cfg.baseUrl}/models`, {
         method: 'GET',
+        signal: AbortSignal.timeout(20000),
         headers,
       });
 
@@ -897,26 +1449,42 @@ async function startServer() {
       try {
         json = JSON.parse(text);
       } catch {
-        json = { error: { message: text || 'Invalid JSON from Coarena /models' } };
+        json = { error: { message: text || `Invalid JSON from ${cfg.displayName} /models` } };
+      }
+
+      if (upstream.ok && json && typeof json === 'object' && Array.isArray((json as { data?: unknown[] }).data)) {
+        const rawList = (json as { data: Array<Record<string, unknown>> }).data;
+        const normalized = rawList
+          .filter((item) => {
+            const id = typeof item?.id === 'string' ? item.id : '';
+            if (!id) return false;
+            if (cfg.provider === 'groq' && GROQ_NON_CHAT_MODEL_RE.test(id)) {
+              return false;
+            }
+            return true;
+          })
+          .map((item) => ({ ...item, provider: cfg.provider }));
+        res.status(upstream.status).json({ ...(json as Record<string, unknown>), data: normalized, provider: cfg.provider });
+        return;
       }
 
       res.status(upstream.status).json(json);
     } catch (error) {
       res.status(502).json({
         error: {
-          message: error instanceof Error ? error.message : 'Failed to connect to Coarena models API',
+          message: error instanceof Error ? error.message : `Failed to connect to ${cfg.displayName} models API`,
         },
       });
     }
   });
 
-  // Coarena chat completions proxy (OpenAI-compatible)
-  app.post('/api/coarena/chat', async (req, res) => {
-    const apiKey = typeof req.headers['x-coarena-key'] === 'string' ? req.headers['x-coarena-key'].trim() : '';
-    if (!apiKey) {
+  // OpenAI-compatible chat completions proxy (Coarena & Groq)
+  app.post(['/api/coarena/chat', '/api/ai/chat'], async (req, res) => {
+    const cfg = resolveUpstreamConfig(req);
+    if (!cfg.apiKey) {
       res.status(401).json({
         error: {
-          message: 'Coarena API key is missing in x-coarena-key header.',
+          message: `${cfg.displayName} API key is missing.`,
           code: 'missing_api_key',
         },
       });
@@ -941,24 +1509,101 @@ async function startServer() {
       typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)
         ? Math.max(64, Math.min(16000, Math.round(body.max_tokens)))
         : 2400;
+    const responseFormat =
+      body.response_format && typeof body.response_format === 'object'
+        ? (body.response_format as Record<string, unknown>)
+        : undefined;
 
-    const executeUpstream = async (includeResponseFormat: boolean) => {
-      const payload: Record<string, unknown> = {
+    if (cfg.provider === 'gemini') {
+      const resolvedModel = resolveGeminiModelId(body.model);
+      const { systemInstruction, input } = convertMessagesToGeminiInput(body.messages);
+      const safeInput = input === '' ? ' ' : input;
+      const rfType = (responseFormat as { type?: unknown } | undefined)?.type;
+      const wantsJson = rfType === 'json_object' || rfType === 'json_schema';
+      const ai = createGeminiClient(cfg.apiKey);
+
+      const runInteraction = async (useJsonFormat: boolean) => {
+        return ai.interactions.create(
+          {
+            model: resolvedModel,
+            input: safeInput as Parameters<typeof ai.interactions.create>[0]['input'],
+            ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
+            ...(useJsonFormat
+              ? { response_format: { type: 'text' as const, mime_type: 'application/json' } }
+              : {}),
+            store: false,
+          },
+          { timeout: 85000 }
+        );
+      };
+
+      try {
+        let interaction;
+        try {
+          interaction = await runInteraction(wantsJson);
+        } catch (err) {
+          const parsedErr = parseGeminiSdkError(err);
+          if (wantsJson && parsedErr.status === 400 && parsedErr.message.toLowerCase().includes('response_format')) {
+            interaction = await runInteraction(false);
+          } else {
+            throw err;
+          }
+        }
+
+        const extracted = extractGeminiInteractionOutputs(
+          interaction as Parameters<typeof extractGeminiInteractionOutputs>[0]
+        );
+        const replyId = typeof interaction.id === 'string' && interaction.id ? interaction.id : `gemini-${Date.now()}`;
+
+        res.status(200).json({
+          id: replyId,
+          provider: 'gemini',
+          coarenaRequestId: replyId,
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: extracted.content,
+                ...(extracted.thinking ? { reasoning_content: extracted.thinking } : {}),
+              },
+              finish_reason: 'stop',
+            },
+          ],
+        });
+        return;
+      } catch (err) {
+        const mapped = parseGeminiSdkError(err);
+        if (mapped.retryAfterSec) {
+          res.setHeader('Retry-After', String(mapped.retryAfterSec));
+        }
+        res.status(mapped.status).json({
+          error: { message: mapped.message },
+          provider: 'gemini',
+          ...(mapped.retryAfterSec ? { retryAfterSec: mapped.retryAfterSec } : {}),
+        });
+        return;
+      }
+    }
+
+    const executeUpstream = async (includeResponseFormat: boolean, includeReasoningEffort: boolean) => {
+      const payload = buildUpstreamChatPayload({
+        provider: cfg.provider,
         model: body.model.trim(),
         messages: body.messages,
         temperature,
-        max_tokens: maxTokens,
-      };
-      if (includeResponseFormat && body.response_format && typeof body.response_format === 'object') {
-        payload.response_format = body.response_format;
-      }
+        maxTokens,
+        responseFormat,
+        includeResponseFormat,
+        includeReasoningEffort,
+        stream: false,
+      });
 
-      const upstream = await fetch(`${COARENA_OPENAI_BASE}/chat/completions`, {
+      const upstream = await fetch(`${cfg.baseUrl}/chat/completions`, {
         method: 'POST',
         signal: AbortSignal.timeout(85000),
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
+          Authorization: `Bearer ${cfg.apiKey}`,
         },
         body: JSON.stringify(payload),
       });
@@ -967,8 +1612,8 @@ async function startServer() {
         upstream.headers.get('x-coarena-request-id') ||
         upstream.headers.get('x-request-id') ||
         '';
-
       const text = await upstream.text();
+      const retryAfterSec = parseRetryAfterSec(upstream, upstream.ok ? undefined : text);
       let data: Record<string, unknown>;
       try {
         data = JSON.parse(text);
@@ -976,39 +1621,34 @@ async function startServer() {
         data = { error: { message: text || `Upstream returned status ${upstream.status}` } };
       }
 
-      return { upstream, data, coarenaRequestId };
+      return { upstream, data, coarenaRequestId, retryAfterSec };
     };
 
     try {
-      const hasResponseFormat = Boolean(body.response_format && typeof body.response_format === 'object');
-      let attempt = await executeUpstream(hasResponseFormat);
+      const hasResponseFormat = Boolean(responseFormat);
+      let attempt = await executeUpstream(hasResponseFormat, true);
 
-      // If upstream model rejects response_format (400/422), automatically retry without it
-      if (
-        hasResponseFormat &&
-        !attempt.upstream.ok &&
-        (attempt.upstream.status === 400 || attempt.upstream.status === 422)
-      ) {
-        const errText = JSON.stringify(attempt.data || {}).toLowerCase();
-        if (
-          errText.includes('response_format') ||
-          errText.includes('json_object') ||
-          errText.includes('unsupported') ||
-          errText.includes('not supported') ||
-          errText.includes('invalid_request')
-        ) {
-          attempt = await executeUpstream(false);
-        }
+      // Automatically retry without response_format / reasoning_effort if upstream rejects them (400/422)
+      if (!attempt.upstream.ok && shouldRetryWithoutOptionalParams(attempt.upstream.status, JSON.stringify(attempt.data || {}))) {
+        attempt = await executeUpstream(false, false);
       }
 
       if (attempt.upstream.ok) {
         const replyId = typeof attempt.data.id === 'string' ? attempt.data.id : '';
         res.status(attempt.upstream.status).json({
           ...attempt.data,
+          provider: cfg.provider,
           coarenaRequestId: attempt.coarenaRequestId || replyId,
         });
       } else {
-        res.status(attempt.upstream.status).json(attempt.data);
+        if (attempt.retryAfterSec) {
+          res.setHeader('Retry-After', String(attempt.retryAfterSec));
+        }
+        res.status(attempt.upstream.status).json({
+          ...attempt.data,
+          provider: cfg.provider,
+          ...(attempt.retryAfterSec ? { retryAfterSec: attempt.retryAfterSec } : {}),
+        });
       }
     } catch (error) {
       const isTimeout =
@@ -1020,23 +1660,24 @@ async function startServer() {
       res.status(isTimeout ? 504 : 502).json({
         error: {
           message: isTimeout
-            ? 'Permintaan ke Coarena AI melebihi batas waktu (85 detik).'
+            ? `Permintaan ke ${cfg.displayName} melebihi batas waktu (85 detik).`
             : error instanceof Error
             ? error.message
-            : 'Network error reaching Coarena API',
+            : `Network error reaching ${cfg.displayName}`,
           code: isTimeout ? 'upstream_timeout' : 'upstream_network_error',
         },
+        provider: cfg.provider,
       });
     }
   });
 
-  // Coarena chat completions SSE streaming proxy
-  app.post('/api/coarena/chat/stream', async (req, res) => {
-    const apiKey = typeof req.headers['x-coarena-key'] === 'string' ? req.headers['x-coarena-key'].trim() : '';
-    if (!apiKey) {
+  // OpenAI-compatible chat completions SSE streaming proxy (Coarena & Groq)
+  app.post(['/api/coarena/chat/stream', '/api/ai/chat/stream'], async (req, res) => {
+    const cfg = resolveUpstreamConfig(req);
+    if (!cfg.apiKey) {
       res.status(401).json({
         error: {
-          message: 'Coarena API key is missing in x-coarena-key header.',
+          message: `${cfg.displayName} API key is missing.`,
           code: 'missing_api_key',
         },
       });
@@ -1061,6 +1702,10 @@ async function startServer() {
       typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)
         ? Math.max(64, Math.min(16000, Math.round(body.max_tokens)))
         : 2400;
+    const responseFormat =
+      body.response_format && typeof body.response_format === 'object'
+        ? (body.response_format as Record<string, unknown>)
+        : undefined;
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 95000);
@@ -1071,49 +1716,146 @@ async function startServer() {
     };
     res.on('close', onResClose);
 
-    const openUpstreamStream = async (includeResponseFormat: boolean) => {
-      const payload: Record<string, unknown> = {
+    if (cfg.provider === 'gemini') {
+      const resolvedModel = resolveGeminiModelId(body.model);
+      const { systemInstruction, input } = convertMessagesToGeminiInput(body.messages);
+      const safeInput = input === '' ? ' ' : input;
+      const rfType = (responseFormat as { type?: unknown } | undefined)?.type;
+      const wantsJson = rfType === 'json_object' || rfType === 'json_schema';
+      const ai = createGeminiClient(cfg.apiKey);
+
+      try {
+        const openGeminiStream = (useJsonFormat: boolean) =>
+          ai.interactions.create(
+            {
+              model: resolvedModel,
+              input: safeInput as Parameters<typeof ai.interactions.create>[0]['input'],
+              ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
+              ...(useJsonFormat
+                ? { response_format: { type: 'text' as const, mime_type: 'application/json' } }
+                : {}),
+              stream: true,
+              store: false,
+            },
+            { signal: controller.signal, timeout: 95000 }
+          );
+
+        let stream;
+        try {
+          stream = await openGeminiStream(wantsJson);
+        } catch (err) {
+          const parsedErr = parseGeminiSdkError(err);
+          if (wantsJson && parsedErr.status === 400 && parsedErr.message.toLowerCase().includes('response_format')) {
+            stream = await openGeminiStream(false);
+          } else {
+            throw err;
+          }
+        }
+
+        const interactionId = `gemini-${Date.now()}`;
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders?.();
+        res.write(`event: meta\ndata: ${JSON.stringify({ coarenaRequestId: interactionId, provider: 'gemini' })}\n\n`);
+
+        for await (const event of stream) {
+          if (res.writableEnded) break;
+          const ev = event as {
+            event_type?: string;
+            interaction?: { id?: string };
+            delta?: {
+              type?: string;
+              text?: string;
+              content?: { type?: string; text?: string };
+            };
+          };
+          const liveId = ev.interaction?.id || interactionId;
+          if (ev.event_type === 'step.delta' && ev.delta) {
+            if (ev.delta.type === 'text' && typeof ev.delta.text === 'string' && ev.delta.text) {
+              res.write(
+                `data: ${JSON.stringify({
+                  id: liveId,
+                  choices: [{ delta: { content: ev.delta.text } }],
+                })}\n\n`
+              );
+            } else if (
+              ev.delta.type === 'thought_summary' &&
+              ev.delta.content?.type === 'text' &&
+              typeof ev.delta.content.text === 'string' &&
+              ev.delta.content.text
+            ) {
+              res.write(
+                `data: ${JSON.stringify({
+                  id: liveId,
+                  choices: [{ delta: { reasoning_content: ev.delta.content.text } }],
+                })}\n\n`
+              );
+            }
+          }
+        }
+
+        if (!res.writableEnded) {
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }
+        return;
+      } catch (err) {
+        const mapped = parseGeminiSdkError(err);
+        if (!res.headersSent) {
+          if (mapped.retryAfterSec) {
+            res.setHeader('Retry-After', String(mapped.retryAfterSec));
+          }
+          res.status(mapped.status).json({
+            error: { message: mapped.message },
+            provider: 'gemini',
+            ...(mapped.retryAfterSec ? { retryAfterSec: mapped.retryAfterSec } : {}),
+          });
+        } else if (!res.writableEnded) {
+          res.write(`event: error\ndata: ${JSON.stringify({ message: mapped.message })}\n\n`);
+          res.end();
+        }
+        return;
+      } finally {
+        clearTimeout(timeoutId);
+        res.off('close', onResClose);
+      }
+    }
+
+    const openUpstreamStream = async (includeResponseFormat: boolean, includeReasoningEffort: boolean) => {
+      const payload = buildUpstreamChatPayload({
+        provider: cfg.provider,
         model: body.model.trim(),
         messages: body.messages,
         temperature,
-        max_tokens: maxTokens,
+        maxTokens,
+        responseFormat,
+        includeResponseFormat,
+        includeReasoningEffort,
         stream: true,
-      };
-      if (includeResponseFormat && body.response_format && typeof body.response_format === 'object') {
-        payload.response_format = body.response_format;
-      }
+      });
 
-      return fetch(`${COARENA_OPENAI_BASE}/chat/completions`, {
+      return fetch(`${cfg.baseUrl}/chat/completions`, {
         method: 'POST',
         signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           Accept: 'text/event-stream, application/json',
-          Authorization: `Bearer ${apiKey}`,
+          Authorization: `Bearer ${cfg.apiKey}`,
         },
         body: JSON.stringify(payload),
       });
     };
 
     try {
-      const hasResponseFormat = Boolean(body.response_format && typeof body.response_format === 'object');
-      let upstream = await openUpstreamStream(hasResponseFormat);
+      const hasResponseFormat = Boolean(responseFormat);
+      let upstream = await openUpstreamStream(hasResponseFormat, true);
 
-      if (
-        hasResponseFormat &&
-        !upstream.ok &&
-        (upstream.status === 400 || upstream.status === 422)
-      ) {
+      if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
         const errText = await upstream.text();
-        const lower = errText.toLowerCase();
-        if (
-          lower.includes('response_format') ||
-          lower.includes('json_object') ||
-          lower.includes('unsupported') ||
-          lower.includes('not supported') ||
-          lower.includes('invalid_request')
-        ) {
-          upstream = await openUpstreamStream(false);
+        if (shouldRetryWithoutOptionalParams(upstream.status, errText)) {
+          upstream = await openUpstreamStream(false, false);
         } else {
           let errData: Record<string, unknown>;
           try {
@@ -1121,20 +1863,28 @@ async function startServer() {
           } catch {
             errData = { error: { message: errText || `Upstream returned status ${upstream.status}` } };
           }
-          res.status(upstream.status).json(errData);
+          res.status(upstream.status).json({ ...errData, provider: cfg.provider });
           return;
         }
       }
 
       if (!upstream.ok) {
         const errText = await upstream.text();
+        const retryAfterSec = parseRetryAfterSec(upstream, errText);
+        if (retryAfterSec) {
+          res.setHeader('Retry-After', String(retryAfterSec));
+        }
         let errData: Record<string, unknown>;
         try {
           errData = JSON.parse(errText);
         } catch {
           errData = { error: { message: errText || `Upstream returned status ${upstream.status}` } };
         }
-        res.status(upstream.status).json(errData);
+        res.status(upstream.status).json({
+          ...errData,
+          provider: cfg.provider,
+          ...(retryAfterSec ? { retryAfterSec } : {}),
+        });
         return;
       }
 
@@ -1150,9 +1900,8 @@ async function startServer() {
       res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
 
-      res.write(`event: meta\ndata: ${JSON.stringify({ coarenaRequestId })}\n\n`);
+      res.write(`event: meta\ndata: ${JSON.stringify({ coarenaRequestId, provider: cfg.provider })}\n\n`);
 
-      // Handle upstreams that ignore stream=true and return a single application/json body
       if (contentType.includes('application/json') || !upstream.body) {
         const text = await upstream.text();
         let parsed: Record<string, unknown> | null = null;
@@ -1210,12 +1959,13 @@ async function startServer() {
         res.status(isTimeout ? 504 : 502).json({
           error: {
             message: isTimeout
-              ? 'Streaming ke Coarena AI melebihi batas waktu (95 detik).'
+              ? `Streaming ke ${cfg.displayName} melebihi batas waktu (95 detik).`
               : error instanceof Error
               ? error.message
-              : 'Network error reaching Coarena API stream',
+              : `Network error reaching ${cfg.displayName} stream`,
             code: isTimeout ? 'upstream_timeout' : 'upstream_network_error',
           },
+          provider: cfg.provider,
         });
       } else if (!res.writableEnded) {
         res.write(
@@ -1231,10 +1981,14 @@ async function startServer() {
     }
   });
 
-  // Coarena reply feedback proxy
+  // Coarena reply feedback proxy (skipped gracefully for Groq & Google AI Studio slots)
   app.post('/api/coarena/feedback', async (req, res) => {
-    const apiKey = typeof req.headers['x-coarena-key'] === 'string' ? req.headers['x-coarena-key'].trim() : '';
-    if (!apiKey) {
+    const cfg = resolveUpstreamConfig(req);
+    if (cfg.provider === 'groq' || cfg.provider === 'gemini') {
+      res.status(200).json({ ok: true, skipped: true, reason: `${cfg.provider}_no_feedback_endpoint` });
+      return;
+    }
+    if (!cfg.apiKey) {
       res.status(401).json({ error: { message: 'Missing x-coarena-key header' } });
       return;
     }
@@ -1265,7 +2019,7 @@ async function startServer() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
+          Authorization: `Bearer ${cfg.apiKey}`,
         },
         body: JSON.stringify(payload),
       });

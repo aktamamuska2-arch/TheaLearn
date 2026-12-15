@@ -7,12 +7,14 @@ import {
   GroundingRequest,
   QuestionItem,
   QuestionSubmissionPayload,
+  QuestionUserFlag,
   SlotModelOverrides,
   StudyGuideChecklistItem,
   StudySet,
   TutorMessage,
   UiLanguage,
 } from '../types';
+import { getQuestionFlagLabel } from '../constants/questionFlags';
 import { VARIABILITY_INDICATORS } from '../constants/variability';
 import { computeMaterialFingerprint } from '../utils/storage';
 import { computeOverallAuditStatus } from '../utils/questionAudit';
@@ -35,6 +37,7 @@ import { EnglishVisualPanel } from './EnglishVisualPanel';
 import { EnglishMiniLabModal } from './EnglishMiniLabModal';
 import { InteractiveQuestionBody } from './InteractiveQuestionBody';
 import { FeynmanCoachPanel } from './FeynmanCoachPanel';
+import { QuestionFlagModal } from './QuestionFlagModal';
 import { QuizNavigationPanel } from './QuizNavigationPanel';
 import { askLearnMoreTutor } from '../services/coarenaService';
 import {
@@ -46,6 +49,7 @@ import {
   ClipboardList,
   Compass,
   FileSearch,
+  Flag,
   FlaskConical,
   GraduationCap,
   History,
@@ -90,6 +94,7 @@ interface SmartStudyViewProps {
   onAnswerQuestion: (questionId: string, answer: number | QuestionSubmissionPayload) => void;
   onSkipQuestion?: (questionId: string) => void;
   onRateQuestion: (questionId: string, rating: 'up' | 'down') => Promise<void>;
+  onFlagQuestion?: (questionId: string, flag: QuestionUserFlag | null) => Promise<void> | void;
   onGenerateMoreQuestions: (count?: number) => Promise<void>;
   onGenerateStudyGuide: () => Promise<void>;
   onDrillChecklistItem: (item: StudyGuideChecklistItem) => Promise<void>;
@@ -135,8 +140,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   onDismissCelebration,
   onOpenGrounding,
   onSaveFeynmanSession,
+  onFlagQuestion,
 }) => {
   const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [showFlagModal, setShowFlagModal] = useState(false);
   const [showTutorDrawer, setShowTutorDrawer] = useState(false);
   const [tutorByQuestion, setTutorByQuestion] = useState<Record<string, TutorMessage[]>>({});
   const [tutorInput, setTutorInput] = useState('');
@@ -1040,6 +1047,35 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                     )}
                   </div>
 
+                  {/* Active User Flag Banner */}
+                  {activeQuestion.userFlag && (
+                    <div className="mb-4 rounded-lg bg-[#261214]/75 border border-[#F87171]/45 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-start gap-2 min-w-0">
+                        <Flag className="w-3.5 h-3.5 text-[#F87171] shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <span className="font-semibold text-[#FCA5A5]">
+                            {isId ? 'Diflag Pengguna: ' : 'User Flagged: '}
+                            {getQuestionFlagLabel(activeQuestion.userFlag.reason, uiLang)}
+                          </span>
+                          {activeQuestion.userFlag.note && (
+                            <p className="text-[11px] text-[#D4D3CE] mt-0.5 break-words">
+                              {activeQuestion.userFlag.note}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      {onFlagQuestion && (
+                        <button
+                          type="button"
+                          onClick={() => setShowFlagModal(true)}
+                          className="text-[11px] font-medium text-[#FCA5A5] hover:text-[#F4F3EF] underline underline-offset-2 shrink-0"
+                        >
+                          {isId ? 'Ubah Flag' : 'Edit Flag'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {/* Question Stem Constrained to 68ch */}
                   <div
                     role="heading"
@@ -1281,6 +1317,34 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
+                {onFlagQuestion && (
+                  <button
+                    type="button"
+                    onClick={() => setShowFlagModal(true)}
+                    title={
+                      isId
+                        ? 'Tandai masalah soal (KaTeX error, jawaban salah, tidak nyambung) & lanjut soal berikutnya'
+                        : 'Flag a question issue (broken KaTeX, wrong key, off-topic) & advance'
+                    }
+                    aria-label={isId ? 'Flag masalah soal' : 'Flag question issue'}
+                    className={`h-9 px-3 rounded-lg border inline-flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      activeQuestion.userFlag
+                        ? 'bg-[#261214] border-[#F87171] text-[#F87171]'
+                        : 'bg-[#17191C] border-[#272A30] text-[#94969C] hover:text-[#F87171] hover:border-[#F87171]/60'
+                    }`}
+                  >
+                    <Flag className="w-3.5 h-3.5" />
+                    <span>
+                      {activeQuestion.userFlag
+                        ? isId
+                          ? 'Diflag'
+                          : 'Flagged'
+                        : isId
+                        ? 'Flag Soal'
+                        : 'Flag Issue'}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={ratingBusyId === activeQuestion.id}
@@ -1638,6 +1702,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                         <span className={idx === currentIndex ? 'text-[#E8A838]' : 'text-[#94969C]'}>
                           #{idx + 1} · {getQuestionTypeLabel(qItemType, uiLang)} · L{q.difficultyLikert}/6
                           {q.isRemedial ? ' · Remedial' : ''}
+                          {q.userFlag ? (
+                            <span className="ml-1.5 text-[#F87171]">
+                              · ⚑ {getQuestionFlagLabel(q.userFlag.reason, uiLang)}
+                            </span>
+                          ) : null}
                         </span>
                         <span
                           className={
@@ -1838,6 +1907,24 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
         isOpen={showEnglishLab}
         uiLang={uiLang}
         onClose={() => setShowEnglishLab(false)}
+      />
+
+      <QuestionFlagModal
+        isOpen={showFlagModal}
+        question={activeQuestion}
+        questionNumber={currentIndex + 1}
+        uiLang={uiLang}
+        mode="smart_study"
+        onClose={() => setShowFlagModal(false)}
+        onSubmitFlag={async (flag) => {
+          setShowFlagModal(false);
+          setShowTutorDrawer(false);
+          await onFlagQuestion?.(activeQuestion.id, flag);
+        }}
+        onClearFlag={async () => {
+          setShowFlagModal(false);
+          await onFlagQuestion?.(activeQuestion.id, null);
+        }}
       />
     </div>
   );

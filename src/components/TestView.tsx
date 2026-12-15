@@ -9,11 +9,13 @@ import {
   MistakeRecord,
   QuestionItem,
   QuestionSubmissionPayload,
+  QuestionUserFlag,
   SlotModelOverrides,
   StudySet,
   UiLanguage,
   VariabilityIndicatorId,
 } from '../types';
+import { getQuestionFlagLabel } from '../constants/questionFlags';
 import {
   getDefaultIndicatorsForLikert,
   LIKERT_LEVELS,
@@ -37,7 +39,9 @@ import { ScientificGraphRenderer } from './ScientificGraphRenderer';
 import { ChemistryVisualPanel } from './ChemistryVisualPanel';
 import { MatrixVisualPanel } from './MatrixVisualPanel';
 import { EnglishVisualPanel } from './EnglishVisualPanel';
+import { QuestionFlagModal } from './QuestionFlagModal';
 import {
+  AlertTriangle,
   BarChart3,
   Check,
   Clock,
@@ -68,6 +72,7 @@ interface TestViewProps {
   onLiveThinking?: (text: string) => void;
   onSaveExamResult: (session: ExamSession) => void;
   onRecordExamMistakes?: (mistakes: MistakeRecord[]) => void;
+  onSyncQuestionFlag?: (questionId: string, flag: QuestionUserFlag | null) => void;
 }
 
 export const TestView: React.FC<TestViewProps> = ({
@@ -88,6 +93,7 @@ export const TestView: React.FC<TestViewProps> = ({
   onLiveThinking,
   onSaveExamResult,
   onRecordExamMistakes,
+  onSyncQuestionFlag,
 }) => {
   const isId = uiLang === 'id';
 
@@ -106,6 +112,7 @@ export const TestView: React.FC<TestViewProps> = ({
   const [isStarting, setIsStarting] = useState(false);
   const [expectedTotalCount, setExpectedTotalCount] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [showFlagModal, setShowFlagModal] = useState(false);
   const finalizedSessionsRef = useRef<Set<string>>(new Set());
 
   const sanitizedSessionQuestions = useMemo(
@@ -652,30 +659,72 @@ export const TestView: React.FC<TestViewProps> = ({
                   );
                 })()}
               </span>
-              <button
-                type="button"
-                onClick={() =>
-                  setSession((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          flaggedIds: prev.flaggedIds.includes(q.id)
-                            ? prev.flaggedIds.filter((id) => id !== q.id)
-                            : [...prev.flaggedIds, q.id],
-                        }
-                      : prev
-                  )
-                }
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition-colors ${
-                  isFlagged
-                    ? 'bg-[#241D0F] border-[#FBBF24]/70 text-[#FBBF24]'
-                    : 'bg-[#0E0F11] border-[#272A30] text-[#94969C] hover:text-[#F4F3EF]'
-                }`}
-              >
-                <Flag className="w-3.5 h-3.5" />
-                {isFlagged ? (isId ? 'Ditandai' : 'Flagged') : isId ? 'Tandai' : 'Flag'}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowFlagModal(true)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition-colors ${
+                    q.userFlag
+                      ? 'bg-[#261214] border-[#F87171]/70 text-[#F87171]'
+                      : 'bg-[#0E0F11] border-[#272A30] text-[#94969C] hover:text-[#F87171] hover:border-[#F87171]/50'
+                  }`}
+                  title={
+                    isId
+                      ? 'Laporkan masalah soal (KaTeX error, kunci salah, melenceng) & lanjut soal berikutnya'
+                      : 'Flag question issue (broken KaTeX, wrong key, off-topic) & advance'
+                  }
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  {q.userFlag
+                    ? isId
+                      ? 'Diflag'
+                      : 'Issue Flagged'
+                    : isId
+                    ? 'Lapor Soal'
+                    : 'Flag Issue'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSession((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            flaggedIds: prev.flaggedIds.includes(q.id)
+                              ? prev.flaggedIds.filter((id) => id !== q.id)
+                              : [...prev.flaggedIds, q.id],
+                          }
+                        : prev
+                    )
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition-colors ${
+                    isFlagged
+                      ? 'bg-[#241D0F] border-[#FBBF24]/70 text-[#FBBF24]'
+                      : 'bg-[#0E0F11] border-[#272A30] text-[#94969C] hover:text-[#F4F3EF]'
+                  }`}
+                >
+                  <Flag className="w-3.5 h-3.5" />
+                  {isFlagged ? (isId ? 'Ditandai' : 'Flagged') : isId ? 'Tandai' : 'Bookmark'}
+                </button>
+              </div>
             </div>
+
+            {q.userFlag && (
+              <div className="rounded-lg bg-[#261214]/70 border border-[#F87171]/45 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-[#FCA5A5] font-medium">
+                  {isId ? 'Laporan Masalah Soal: ' : 'Reported Issue: '}
+                  {getQuestionFlagLabel(q.userFlag.reason, uiLang)}
+                  {q.userFlag.note ? ` — ${q.userFlag.note}` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowFlagModal(true)}
+                  className="text-[11px] text-[#FCA5A5] hover:text-[#F4F3EF] underline underline-offset-2"
+                >
+                  {isId ? 'Ubah' : 'Edit'}
+                </button>
+              </div>
+            )}
 
             <div
               role="heading"
@@ -769,15 +818,18 @@ export const TestView: React.FC<TestViewProps> = ({
                   }
                   const answered = isExamAnswerComplete(item, session.answers[item.id]);
                   const flagged = session.flaggedIds.includes(item.id);
+                  const hasIssueFlag = Boolean(item.userFlag);
                   const current = idx === activeIdx;
                   return (
                     <button
                       key={item.id}
                       type="button"
                       onClick={() => setActiveIdx(idx)}
-                      className={`h-9 rounded-lg font-mono text-xs font-semibold tabular-nums border transition-colors ${
+                      className={`relative h-9 rounded-lg font-mono text-xs font-semibold tabular-nums border transition-colors ${
                         current
                           ? 'border-[#E8A838] bg-[#1E2025] text-[#F4F3EF]'
+                          : hasIssueFlag
+                          ? 'border-[#F87171]/70 bg-[#261214] text-[#FCA5A5]'
                           : flagged
                           ? 'border-[#FBBF24]/70 bg-[#241D0F] text-[#FBBF24]'
                           : answered
@@ -785,6 +837,12 @@ export const TestView: React.FC<TestViewProps> = ({
                           : 'border-[#272A30] bg-[#0E0F11] text-[#686B73]'
                       }`}
                     >
+                      {hasIssueFlag && (
+                        <AlertTriangle
+                          className="absolute top-0.5 right-0.5 w-2.5 h-2.5 text-[#F87171]"
+                          aria-hidden="true"
+                        />
+                      )}
                       {idx + 1}
                     </button>
                   );
@@ -793,6 +851,44 @@ export const TestView: React.FC<TestViewProps> = ({
             </div>
           </div>
         </div>
+
+        <QuestionFlagModal
+          isOpen={showFlagModal}
+          question={q}
+          questionNumber={activeIdx + 1}
+          uiLang={uiLang}
+          mode="test"
+          onClose={() => setShowFlagModal(false)}
+          onSubmitFlag={(flag) => {
+            setShowFlagModal(false);
+            setSession((prev) => {
+              if (!prev) return prev;
+              const nextQuestions = prev.questions.map((item) =>
+                item.id === q.id ? { ...item, userFlag: flag } : item
+              );
+              return { ...prev, questions: nextQuestions };
+            });
+            onSyncQuestionFlag?.(q.id, flag);
+            if (activeIdx < session.questions.length - 1) {
+              setActiveIdx((i) => i + 1);
+            } else if (session.questions.length > 1) {
+              setActiveIdx(0);
+            }
+          }}
+          onClearFlag={() => {
+            setShowFlagModal(false);
+            setSession((prev) => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                questions: prev.questions.map((item) =>
+                  item.id === q.id ? { ...item, userFlag: null } : item
+                ),
+              };
+            });
+            onSyncQuestionFlag?.(q.id, null);
+          }}
+        />
       </div>
     );
   }
@@ -965,6 +1061,13 @@ export const TestView: React.FC<TestViewProps> = ({
                 <div className="text-sm font-semibold text-[#F4F3EF] prose-measure">
                   <RichStudyText text={q.question} terms={q.glossaryTerms} />
                 </div>
+                {q.userFlag && (
+                  <div className="text-[11px] font-mono text-[#FCA5A5] bg-[#261214]/70 border border-[#F87171]/40 rounded-lg px-3 py-1.5">
+                    ⚑ {isId ? 'Diflag Pengguna: ' : 'User Flagged: '}
+                    {getQuestionFlagLabel(q.userFlag.reason, uiLang)}
+                    {q.userFlag.note ? ` — ${q.userFlag.note}` : ''}
+                  </div>
+                )}
                 {q.visualGraph && (
                   <ScientificGraphRenderer spec={q.visualGraph} uiLang={uiLang} />
                 )}

@@ -16,6 +16,7 @@ import {
   NavTab,
   QuestionItem,
   QuestionSubmissionPayload,
+  QuestionUserFlag,
   ResearchProject,
   SlotModelOverrides,
   StudyGuideChecklistItem,
@@ -26,6 +27,7 @@ import {
   VariabilityIndicatorId,
 } from './types';
 import { getDefaultIndicatorsForLikert } from './constants/variability';
+import { getQuestionFlagLabel } from './constants/questionFlags';
 import { inferMisconceptionTagsForMistake } from './constants/misconceptions';
 import {
   evaluateQuestionSubmission,
@@ -356,13 +358,16 @@ export default function App() {
       const models = await fetchCoarenaModels(slots, activeSlotIndex);
       setAvailableModels(models);
       if (models.length > 0 && !selectedModel.trim()) {
+        const defaultHydrogen = models.find((m) => m.id === 'gemini-4-hydrogen');
         const defaultLuna = models.find((m) => m.id === 'gpt-6-luna');
-        setSelectedModel(defaultLuna ? defaultLuna.id : models[0].id);
+        setSelectedModel(
+          defaultHydrogen ? defaultHydrogen.id : defaultLuna ? defaultLuna.id : models[0].id
+        );
       }
       showToast(
         isId
-          ? `Berhasil memuat ${models.length} model dari Coarena.`
-          : `Loaded ${models.length} live models from Coarena.`,
+          ? `Berhasil memuat ${models.length} model live.`
+          : `Loaded ${models.length} live models.`,
         'success'
       );
     } catch (err) {
@@ -1546,6 +1551,92 @@ export default function App() {
     }
   };
 
+  const handleFlagQuestion = async (questionId: string, flag: QuestionUserFlag | null) => {
+    if (!activeSet) return;
+    const targetIdx = activeSet.questions.findIndex((item) => item.id === questionId);
+    if (targetIdx === -1) return;
+    const targetQ = activeSet.questions[targetIdx];
+
+    const updatedQuestions = activeSet.questions.map((item) =>
+      item.id === questionId
+        ? {
+            ...item,
+            userFlag: flag,
+          }
+        : item
+    );
+
+    updateActiveSet({
+      questions: updatedQuestions,
+    });
+
+    if (!flag) {
+      showToast(
+        isId ? `Flag pada Soal #${targetIdx + 1} dihapus.` : `Flag removed from Question #${targetIdx + 1}.`,
+        'info'
+      );
+      return;
+    }
+
+    const reasonLabel = getQuestionFlagLabel(flag.reason, uiLang);
+
+    // Non-blocking negative feedback dispatch when linked to Coarena request
+    if (targetQ.coarenaRequestId && slots.some((s) => s.apiKey.trim())) {
+      void sendCoarenaFeedback({
+        slots,
+        preferredSlotIndex: targetQ.generatedBySlot,
+        requestId: targetQ.coarenaRequestId,
+        rating: 'down',
+        tags: ['user_flagged', flag.reason],
+        note: flag.note,
+      }).then((result) => {
+        if (result.ok) {
+          setFeedbackLogs((prev) => [
+            {
+              id: `fb-flag-${Date.now()}`,
+              coarenaRequestId: targetQ.coarenaRequestId!,
+              questionPreview: targetQ.question.slice(0, 90),
+              rating: 'down',
+              note: `[${flag.reason}] ${flag.note || ''}`.trim(),
+              slotIndex: targetQ.generatedBySlot || activeSlotIndex,
+              createdAt: Date.now(),
+            },
+            ...prev,
+          ]);
+        }
+      });
+    }
+
+    // Immediately route user to the next question
+    const nextPendingIdx = findNextPendingQuestionIndex(updatedQuestions, targetIdx);
+    if (nextPendingIdx !== -1 && nextPendingIdx !== targetIdx) {
+      setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: nextPendingIdx }));
+    } else if (targetIdx < updatedQuestions.length - 1) {
+      setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: targetIdx + 1 }));
+    } else if (slots.some((s) => s.apiKey.trim())) {
+      void handleGenerateQuestions(4);
+    } else if (updatedQuestions.length > 1) {
+      setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: 0 }));
+    }
+
+    showToast(
+      isId
+        ? `Soal #${targetIdx + 1} ditandai (${reasonLabel}). Lanjut ke soal berikutnya.`
+        : `Question #${targetIdx + 1} flagged (${reasonLabel}). Advancing to next question.`,
+      'info'
+    );
+  };
+
+  const handleSyncQuestionFlagFromTest = (questionId: string, flag: QuestionUserFlag | null) => {
+    if (!activeSet) return;
+    if (!activeSet.questions.some((q) => q.id === questionId)) return;
+    updateActiveSet({
+      questions: activeSet.questions.map((q) =>
+        q.id === questionId ? { ...q, userFlag: flag } : q
+      ),
+    });
+  };
+
   const handleFeedbackTutorReply = async (requestId: string, rating: 'up' | 'down') => {
     const res = await sendCoarenaFeedback({
       slots,
@@ -1974,8 +2065,8 @@ export default function App() {
           className="hidden md:flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] transition-colors whitespace-nowrap"
           title={
             isId
-              ? 'Kelola maks. 6 Coarena API Key & pilih model live'
-              : 'Manage up to 6 Coarena API Keys & pick live model'
+              ? 'Kelola maks. 6 API Key (Coarena / Groq / Google AI Studio) & pilih model live'
+              : 'Manage up to 6 API Keys (Coarena / Groq / Google AI Studio) & pick live model'
           }
         >
           <KeyRound className="w-3.5 h-3.5 text-[#E8A838] shrink-0" />
@@ -2283,6 +2374,7 @@ export default function App() {
                   onAnswerQuestion={handleAnswerQuestion}
                   onSkipQuestion={handleSkipQuestion}
                   onRateQuestion={handleRateQuestion}
+                  onFlagQuestion={handleFlagQuestion}
                   onGenerateMoreQuestions={handleGenerateQuestions}
                   onGenerateStudyGuide={handleGenerateStudyGuide}
                   onDrillChecklistItem={handleDrillChecklistItem}
@@ -2353,6 +2445,7 @@ export default function App() {
                     setExamHistory((prev) => [session, ...prev])
                   }
                   onRecordExamMistakes={handleRecordExamMistakes}
+                  onSyncQuestionFlag={handleSyncQuestionFlagFromTest}
                 />
               )}
 

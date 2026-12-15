@@ -235,6 +235,7 @@ const KNOWN_QUESTION_TOP_KEYS = new Set<string>([
   'rewriteEvaluation',
   'userIsCorrect',
   'userRating',
+  'userFlag',
   'answeredAt',
   'isRemedial',
   'remedialOfId',

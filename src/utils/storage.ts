@@ -344,6 +344,10 @@ export function loadApiKeySlots(): ApiKeySlot[] {
       slotIndex: idx + 1,
       label: slot.label || `Key ${idx + 1}`,
       apiKey: typeof slot.apiKey === 'string' ? slot.apiKey : '',
+      provider:
+        slot.provider === 'groq' || slot.provider === 'gemini' || slot.provider === 'coarena'
+          ? slot.provider
+          : undefined,
       status,
       lastError: cooldownExpired ? undefined : slot.lastError,
       lastUsedAt: slot.lastUsedAt,
@@ -367,9 +371,9 @@ export function saveActiveSlotIndex(slotIndex: number): void {
 }
 
 export function loadSelectedModel(): string {
-  const saved = safeRead<string>(KEYS.SELECTED_MODEL, 'gpt-6-luna');
+  const saved = safeRead<string>(KEYS.SELECTED_MODEL, 'gemini-4-hydrogen');
   if (!saved || saved === 'ministral-3-3b') {
-    return 'gpt-6-luna';
+    return 'gemini-4-hydrogen';
   }
   return saved;
 }

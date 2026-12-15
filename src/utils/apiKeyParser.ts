@@ -1,7 +1,9 @@
-import { ApiKeySlot } from '../types';
+import { AiProvider, ApiKeySlot } from '../types';
+import { detectProviderFromApiKey } from './aiProvider';
 
 export interface ExtractedKeyMatch {
   key: string;
+  provider: AiProvider;
   detectedSlotIndex?: number; // 1 to 6
   detectedLabel?: string;
   sourceContext?: string;
@@ -12,6 +14,7 @@ export interface ParseApiKeysResult {
   assignedSlots: Array<{
     slotIndex: number; // 1 to 6
     key: string;
+    provider: AiProvider;
     label: string;
   }>;
   unassignedKeys: string[];
@@ -21,12 +24,19 @@ export interface ParseApiKeysResult {
 // Matches Coarena API key format: coa_... (alphanumeric, dash, underscore, len 16-64)
 const COARENA_KEY_REGEX = /\bcoa_[a-zA-Z0-9_-]{16,64}\b/gi;
 
+// Matches Groq API key format: gsk_... (alphanumeric, dash, underscore, len 20-120)
+const GROQ_KEY_REGEX = /\bgsk_[a-zA-Z0-9_-]{20,120}\b/gi;
+
+// Matches Google AI Studio API key formats: AQ.<token> or AIza<token>
+const GEMINI_AQ_KEY_REGEX = /\bAQ\.[a-zA-Z0-9_-]{20,120}(?![a-zA-Z0-9_-])/g;
+const GEMINI_AIZA_KEY_REGEX = /\bAIza[0-9A-Za-z_-]{30,50}(?![a-zA-Z0-9_-])/g;
+
 // Secondary fallback patterns for alternative API keys if user pastes them
 const CA_KEY_REGEX = /\bca_[a-zA-Z0-9_-]{16,64}\b/gi;
 const SK_KEY_REGEX = /\bsk-[a-zA-Z0-9_-]{20,80}\b/gi;
 
 /**
- * Extracts and maps API keys from arbitrary notes text using pure deterministic regex & logic (no AI).
+ * Extracts and maps API keys (Coarena, Groq & Google AI Studio) from arbitrary notes text using deterministic regex & logic.
  * Detects line numbers (1..6), prefixes like "Slot 1:", "Key 2 -", "[3]", and sequential order.
  */
 export function extractApiKeysFromText(rawText: string): ParseApiKeysResult {
@@ -39,6 +49,7 @@ export function extractApiKeysFromText(rawText: string): ParseApiKeysResult {
 
   const rawMatches: Array<{
     key: string;
+    provider: AiProvider;
     index: number;
     detectedSlotIndex?: number;
     detectedLabel?: string;
@@ -63,14 +74,17 @@ export function extractApiKeysFromText(rawText: string): ParseApiKeysResult {
       const startContext = Math.max(0, matchIndex - 50);
       const preContext = cleanText.slice(startContext, matchIndex);
 
-      // Check for slot numbering in preceding context
-      // Patterns: "1.", "1)", "[1]", "Key 1:", "Slot 1 -", "No. 1", "#1", "1 :"
       let detectedSlotIndex: number | undefined;
       let detectedLabel: string | undefined;
 
-      const numMatch = preContext.match(
-        /(?:(?:slot|key|kunci|no\.?|nomor|akun)\s*[:#-]?\s*)?([1-6])\s*[\.:\)\-\]\s](?:\s*(?:coarena|api|key)?\s*[:=-]?\s*)?$/i
-      );
+      const currentLinePre = preContext.split(/\r?\n/).pop() || '';
+      const numMatch =
+        currentLinePre.match(
+          /^\s*(?:(?:slot|key|kunci|no\.?|nomor|akun)\s*[:#-]?\s*)?[\[\(#]?([1-6])[\.\):\-\]]/i
+        ) ||
+        currentLinePre.match(
+          /(?:^|\s)(?:slot|key|kunci|no\.?|nomor|akun)\s*[:#-]?\s*([1-6])(?:\s*[\.:\)\-\]]|\s*$)/i
+        );
 
       if (numMatch && numMatch[1]) {
         const parsedNum = parseInt(numMatch[1], 10);
@@ -79,19 +93,20 @@ export function extractApiKeysFromText(rawText: string): ParseApiKeysResult {
         }
       }
 
-      // Check for custom label in line if available (e.g. "Akun Utama 1", "Cadangan 2")
       const labelMatch = preContext.match(
         /([a-zA-Z0-9_\s]{2,20})\s*[:=-]\s*$/
       );
       if (labelMatch && labelMatch[1]) {
         const candidateLabel = labelMatch[1].trim();
-        if (candidateLabel.length <= 16 && !/^(?:http|https|coa|sk)/i.test(candidateLabel)) {
+        if (candidateLabel.length <= 16 && !/^(?:http|https|coa|gsk|sk|aq|aiza)/i.test(candidateLabel)) {
           detectedLabel = candidateLabel;
         }
       }
 
+      const provider = detectProviderFromApiKey(key);
       rawMatches.push({
         key,
+        provider,
         index: matchIndex,
         detectedSlotIndex,
         detectedLabel,
@@ -100,10 +115,13 @@ export function extractApiKeysFromText(rawText: string): ParseApiKeysResult {
     }
   };
 
-  // 1. Scan Coarena standard keys first
+  // 1. Always scan Coarena (coa_), Groq (gsk_), and Google AI Studio (AQ. / AIza) keys so mixed notes work seamlessly
   scanForPattern(COARENA_KEY_REGEX);
+  scanForPattern(GROQ_KEY_REGEX);
+  scanForPattern(GEMINI_AQ_KEY_REGEX);
+  scanForPattern(GEMINI_AIZA_KEY_REGEX);
 
-  // 2. Scan secondary formats if few or no keys found
+  // 2. Scan secondary formats if no primary keys found
   if (rawMatches.length === 0) {
     scanForPattern(CA_KEY_REGEX);
   }
@@ -115,8 +133,11 @@ export function extractApiKeysFromText(rawText: string): ParseApiKeysResult {
   rawMatches.sort((a, b) => a.index - b.index);
 
   // Map to 6 slots deterministically
-  const slotMap = new Map<number, { key: string; label: string }>();
+  const slotMap = new Map<number, { key: string; provider: AiProvider; label: string }>();
   const unassignedKeys: string[] = [];
+
+  const defaultLabelFor = (slotNum: number, provider: AiProvider) =>
+    provider === 'groq' ? `Groq ${slotNum}` : provider === 'gemini' ? `Gemini ${slotNum}` : `Key ${slotNum}`;
 
   // Pass 1: Place keys that had an explicit slot number (1..6)
   const remainingMatches: typeof rawMatches = [];
@@ -124,7 +145,8 @@ export function extractApiKeysFromText(rawText: string): ParseApiKeysResult {
     if (m.detectedSlotIndex && !slotMap.has(m.detectedSlotIndex)) {
       slotMap.set(m.detectedSlotIndex, {
         key: m.key,
-        label: m.detectedLabel || `Key ${m.detectedSlotIndex}`,
+        provider: m.provider,
+        label: m.detectedLabel || defaultLabelFor(m.detectedSlotIndex, m.provider),
       });
     } else {
       remainingMatches.push(m);
@@ -134,7 +156,6 @@ export function extractApiKeysFromText(rawText: string): ParseApiKeysResult {
   // Pass 2: Fill remaining empty slots (1 to 6) with remaining keys in order
   let currentSlotCursor = 1;
   for (const m of remainingMatches) {
-    // Find next available slot 1..6
     while (currentSlotCursor <= 6 && slotMap.has(currentSlotCursor)) {
       currentSlotCursor++;
     }
@@ -142,7 +163,8 @@ export function extractApiKeysFromText(rawText: string): ParseApiKeysResult {
     if (currentSlotCursor <= 6) {
       slotMap.set(currentSlotCursor, {
         key: m.key,
-        label: m.detectedLabel || `Key ${currentSlotCursor}`,
+        provider: m.provider,
+        label: m.detectedLabel || defaultLabelFor(currentSlotCursor, m.provider),
       });
       currentSlotCursor++;
     } else {
@@ -150,13 +172,14 @@ export function extractApiKeysFromText(rawText: string): ParseApiKeysResult {
     }
   }
 
-  const assignedSlots: Array<{ slotIndex: number; key: string; label: string }> = [];
+  const assignedSlots: Array<{ slotIndex: number; key: string; provider: AiProvider; label: string }> = [];
   for (let s = 1; s <= 6; s++) {
     if (slotMap.has(s)) {
       const item = slotMap.get(s)!;
       assignedSlots.push({
         slotIndex: s,
         key: item.key,
+        provider: item.provider,
         label: item.label,
       });
     }
@@ -165,6 +188,7 @@ export function extractApiKeysFromText(rawText: string): ParseApiKeysResult {
   return {
     matches: rawMatches.map((m) => ({
       key: m.key,
+      provider: m.provider,
       detectedSlotIndex: m.detectedSlotIndex,
       detectedLabel: m.detectedLabel,
       sourceContext: m.context,
@@ -176,13 +200,13 @@ export function extractApiKeysFromText(rawText: string): ParseApiKeysResult {
 }
 
 /**
- * Merges extracted keys into existing slots, preserving existing labels and resetting status to 'ready'.
+ * Merges extracted keys into existing slots, preserving existing custom labels and resetting status to 'ready'.
  */
 export function applyExtractedKeysToSlots(
   currentSlots: ApiKeySlot[],
   extracted: ParseApiKeysResult,
   options?: {
-    overwriteAll?: boolean; // If true, replaces all slots that have extracted keys
+    overwriteAll?: boolean;
     preserveLabels?: boolean;
   }
 ): ApiKeySlot[] {
@@ -200,6 +224,7 @@ export function applyExtractedKeysToSlots(
     return {
       ...slot,
       apiKey: newKey,
+      provider: extractedItem.provider,
       label:
         options?.preserveLabels && slot.label && slot.label !== `Key ${slot.slotIndex}`
           ? slot.label

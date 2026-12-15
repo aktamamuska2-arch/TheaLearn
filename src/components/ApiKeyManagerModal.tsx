@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { ApiKeySlot, CoarenaModel, SlotModelOverrides, UiLanguage } from '../types';
+import React, { useEffect, useMemo, useState } from 'react';
+import { AiProvider, ApiKeySlot, CoarenaModel, SlotModelOverrides, UiLanguage } from '../types';
 import { SIX_AGENT_ROLES, DEFAULT_SLOT_MODEL_OVERRIDES } from '../constants/agentRoles';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 import {
@@ -7,6 +7,21 @@ import {
   extractApiKeysFromText,
   ParseApiKeysResult,
 } from '../utils/apiKeyParser';
+import {
+  detectProviderFromApiKey,
+  GEMINI_DEFAULT_MODEL,
+  GEMINI_RECOMMENDED_MODELS,
+  getDefaultGeminiModelForSlot,
+  getDefaultGroqModelForSlot,
+  getProviderDisplayName,
+  GROQ_OPTIMAL_MODEL,
+  GROQ_RECOMMENDED_MODELS,
+  GROQ_SLOT_MODEL_OVERRIDES,
+  isLikelyGeminiModel,
+  isLikelyGroqModel,
+  resolveSlotProvider,
+} from '../utils/aiProvider';
+import { clearSlotModelCooldowns } from '../utils/modelHealth';
 import {
   AlertTriangle,
   ArrowRight,
@@ -88,7 +103,36 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     text: string;
   } | null>(null);
 
+  const [serverGroqConfigured, setServerGroqConfigured] = useState(false);
+  const [serverGeminiConfigured, setServerGeminiConfigured] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
   const isId = uiLang === 'id';
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    let cancelled = false;
+    fetch('/api/providers/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled) {
+          setServerGroqConfigured(Boolean(data?.groq?.serverKeyConfigured));
+          setServerGeminiConfigured(Boolean(data?.gemini?.serverKeyConfigured));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setServerGroqConfigured(false);
+          setServerGeminiConfigured(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isOpen]);
 
   // Synchronous, deterministic parsing without AI
   const parseResult: ParseApiKeysResult = useMemo(() => {
@@ -108,26 +152,47 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
   const handleTestSlot = async (slot: ApiKeySlot): Promise<boolean> => {
     if (!slot.apiKey.trim()) return false;
+    const provider = resolveSlotProvider(slot);
+    const providerName = getProviderDisplayName(provider);
     setTestingSlot(slot.slotIndex);
     setTestMessage(null);
     try {
-      const res = await fetch('/api/coarena/models', {
-        headers: { 'x-coarena-key': slot.apiKey.trim() },
+      const res = await fetch('/api/ai/models', {
+        headers: {
+          'x-coarena-key': slot.apiKey.trim(),
+          'x-ai-provider': provider,
+        },
       });
       const parsed = await parseJsonResponseSafe<{ error?: { message?: string }; data?: unknown }>(res);
 
       if (parsed.isHtml) {
-        setTestMessage(formatHtmlBackendError('/api/coarena/models', parsed.status));
+        setTestMessage(formatHtmlBackendError('/api/ai/models', parsed.status));
         return false;
       }
 
       if (parsed.ok && parsed.data) {
-        onUpdateSlot(slot.slotIndex, { status: 'active', lastError: undefined });
+        onUpdateSlot(slot.slotIndex, { status: 'active', provider, lastError: undefined });
         onSetActiveSlot(slot.slotIndex);
+        if (provider === 'groq' && onUpdateSlotModelOverride) {
+          const currentOverride = slotModelOverrides[slot.slotIndex];
+          if (!currentOverride || !isLikelyGroqModel(currentOverride)) {
+            onUpdateSlotModelOverride(slot.slotIndex, getDefaultGroqModelForSlot(slot.slotIndex));
+          }
+        } else if (provider === 'gemini') {
+          if (onUpdateSlotModelOverride) {
+            const currentOverride = slotModelOverrides[slot.slotIndex];
+            if (!currentOverride || !isLikelyGeminiModel(currentOverride)) {
+              onUpdateSlotModelOverride(slot.slotIndex, getDefaultGeminiModelForSlot(slot.slotIndex));
+            }
+          }
+          if (!isLikelyGeminiModel(selectedModel)) {
+            onSelectModel(GEMINI_DEFAULT_MODEL);
+          }
+        }
         setTestMessage(
           isId
-            ? `Slot ${slot.slotIndex} terhubung dan diaktifkan.`
-            : `Slot ${slot.slotIndex} verified and activated.`
+            ? `Slot ${slot.slotIndex} (${providerName}) terhubung dan diaktifkan.`
+            : `Slot ${slot.slotIndex} (${providerName}) verified and activated.`
         );
         return true;
       } else {
@@ -178,8 +243,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       });
 
       try {
-        const res = await fetch('/api/coarena/models', {
-          headers: { 'x-coarena-key': slot.apiKey.trim() },
+        const provider = resolveSlotProvider(slot);
+        const res = await fetch('/api/ai/models', {
+          headers: {
+            'x-coarena-key': slot.apiKey.trim(),
+            'x-ai-provider': provider,
+          },
         });
         const parsed = await parseJsonResponseSafe<{ error?: { message?: string } }>(res);
 
@@ -192,10 +261,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           }
           currentSlotsState = currentSlotsState.map((s) =>
             s.slotIndex === slot.slotIndex
-              ? { ...s, status: nextStatus, lastError: undefined }
+              ? { ...s, provider, status: nextStatus, lastError: undefined }
               : s
           );
-          onUpdateSlot(slot.slotIndex, { status: nextStatus, lastError: undefined });
+          onUpdateSlot(slot.slotIndex, { provider, status: nextStatus, lastError: undefined });
         } else {
           failedCount++;
           const errText = parsed.data?.error?.message || `HTTP ${res.status}`;
@@ -221,6 +290,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
     if (firstHealthySlot !== null) {
       onSetActiveSlot(firstHealthySlot);
+      const firstSlotObj = currentSlotsState.find((s) => s.slotIndex === firstHealthySlot);
+      if (firstSlotObj && resolveSlotProvider(firstSlotObj) === 'gemini' && !isLikelyGeminiModel(selectedModel)) {
+        onSelectModel(GEMINI_DEFAULT_MODEL);
+      }
       onRefreshModels();
     }
 
@@ -261,12 +334,28 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       for (const item of parseResult.assignedSlots) {
         onUpdateSlot(item.slotIndex, {
           apiKey: item.key,
+          provider: item.provider,
           label: item.label,
           status: 'ready',
           lastError: undefined,
           cooldownUntil: undefined,
         });
       }
+    }
+
+    if (onUpdateSlotModelOverride) {
+      for (const item of parseResult.assignedSlots) {
+        const cur = slotModelOverrides[item.slotIndex] || '';
+        if (item.provider === 'gemini' && !isLikelyGeminiModel(cur)) {
+          onUpdateSlotModelOverride(item.slotIndex, getDefaultGeminiModelForSlot(item.slotIndex));
+        } else if (item.provider === 'groq' && !isLikelyGroqModel(cur)) {
+          onUpdateSlotModelOverride(item.slotIndex, getDefaultGroqModelForSlot(item.slotIndex));
+        }
+      }
+    }
+
+    if (parseResult.assignedSlots.every((a) => a.provider === 'gemini') && !isLikelyGeminiModel(selectedModel)) {
+      onSelectModel(GEMINI_DEFAULT_MODEL);
     }
 
     setBatchNotice({
@@ -300,8 +389,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             setBatchNotice({
               type: 'info',
               text: isId
-                ? 'Teks clipboard ditempel, namun belum terdeteksi awalan "coa_...". Periksa catatan Anda.'
-                : 'Pasted from clipboard, but no "coa_..." keys recognized. Check your notes.',
+                ? 'Teks clipboard ditempel, namun belum terdeteksi awalan "coa_...", "gsk_...", "AQ....", atau "AIza...". Periksa catatan Anda.'
+                : 'Pasted from clipboard, but no "coa_...", "gsk_...", "AQ....", or "AIza..." keys recognized.',
             });
           }
           return;
@@ -371,6 +460,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         for (const item of detected.assignedSlots) {
           onUpdateSlot(item.slotIndex, {
             apiKey: item.key,
+            provider: item.provider,
             label: item.label,
             status: 'ready',
             lastError: undefined,
@@ -386,13 +476,30 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     } else if (detected.totalDetected === 1 && detected.assignedSlots[0]) {
       // Just extract the clean key token without line noise
       e.preventDefault();
-      const singleKey = detected.assignedSlots[0].key;
+      const single = detected.assignedSlots[0];
       onUpdateSlot(slotIndex, {
-        apiKey: singleKey,
+        apiKey: single.key,
+        provider: single.provider,
         status: 'ready',
         lastError: undefined,
         cooldownUntil: undefined,
       });
+      if (single.provider === 'groq' && onUpdateSlotModelOverride) {
+        const cur = slotModelOverrides[slotIndex];
+        if (!cur || !isLikelyGroqModel(cur)) {
+          onUpdateSlotModelOverride(slotIndex, getDefaultGroqModelForSlot(slotIndex));
+        }
+      } else if (single.provider === 'gemini') {
+        if (onUpdateSlotModelOverride) {
+          const cur = slotModelOverrides[slotIndex];
+          if (!cur || !isLikelyGeminiModel(cur)) {
+            onUpdateSlotModelOverride(slotIndex, getDefaultGeminiModelForSlot(slotIndex));
+          }
+        }
+        if (!isLikelyGeminiModel(selectedModel)) {
+          onSelectModel(GEMINI_DEFAULT_MODEL);
+        }
+      }
     }
   };
 
@@ -414,19 +521,21 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         );
       case 'exhausted': {
         const remainSec =
-          slot.cooldownUntil && slot.cooldownUntil > Date.now()
-            ? Math.ceil((slot.cooldownUntil - Date.now()) / 1000)
+          slot.cooldownUntil && slot.cooldownUntil > nowMs
+            ? Math.ceil((slot.cooldownUntil - nowMs) / 1000)
             : 0;
+        if (remainSec <= 0) {
+          return (
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#E8A838]">
+              <Check className="w-3.5 h-3.5" />
+              {isId ? 'Siap (Pulih)' : 'Ready (Recovered)'}
+            </span>
+          );
+        }
         return (
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#FBBF24]">
             <AlertTriangle className="w-3.5 h-3.5" />
-            {remainSec > 0
-              ? isId
-                ? `Jeda (${remainSec}d)`
-                : `Cooldown (${remainSec}s)`
-              : isId
-              ? 'Limit / Siap Coba Ulang'
-              : 'Rate Limited (Auto-Retry)'}
+            {isId ? `Jeda (${remainSec}d)` : `Cooldown (${remainSec}s)`}
           </span>
         );
       }
@@ -458,20 +567,25 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             <div>
               <h2 className="text-lg font-display font-semibold text-[#F4F3EF]">
                 {isId
-                  ? 'Coarena API Keys & Model Live (Maks. 6 Key)'
-                  : 'Coarena API Keys & Live Models (Up to 6 Keys)'}
+                  ? 'API Keys Multi-Provider: Coarena + Groq + Google AI Studio (Maks. 6 Slot)'
+                  : 'Multi-Provider API Keys: Coarena + Groq + Google AI Studio (Up to 6 Slots)'}
               </h2>
               <p className="text-xs text-[#94969C]">
                 {configuredCount}/6 {isId ? 'slot terisi' : 'configured'} · {healthyCount}{' '}
                 {isId ? 'siap pakai' : 'healthy'} ·{' '}
-                {healthyCount >= 2
-                  ? isId
-                    ? 'Deep Research siap (min. 2 key terpenuhi)'
-                    : 'Deep Research ready (2+ keys)'
-                  : isId
-                  ? 'Isi min. 2 key untuk Deep Research'
-                  : 'Need 2+ keys for Deep Research'}{' '}
-                · <span className="font-mono text-[#E8A838]">https://coarena.ai/api/v1</span>
+                <span className="font-mono text-[#E8A838]">coarena.ai</span> +{' '}
+                <span className="font-mono text-[#34D399]">groq.com</span> +{' '}
+                <span className="font-mono text-[#38BDF8]">Google AI Studio ({GEMINI_DEFAULT_MODEL})</span>
+                {serverGroqConfigured && (
+                  <span className="text-[#34D399]">
+                    {' '}· {isId ? 'GROQ_API_KEY server aktif' : 'Server GROQ_API_KEY ready'}
+                  </span>
+                )}
+                {serverGeminiConfigured && (
+                  <span className="text-[#38BDF8]">
+                    {' '}· {isId ? 'GEMINI_API_KEY server aktif' : 'Server GEMINI_API_KEY ready'}
+                  </span>
+                )}
               </p>
             </div>
           </div>
@@ -491,8 +605,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#0E0F11] border border-[#272A30] px-4 py-3 text-xs text-[#D4D3CE]">
             <p className="leading-relaxed prose-measure">
               {isId
-                ? 'Arsitektur 6 Agen Heterogen: Slot 1 (Arsitek) · Slot 2 (Builder) · Slot 3 (Kritikus Ilmu) · Slot 4 (Psikometrik) · Slot 5 (Editor Visual) · Slot 6 (Arbitrator). Jika ada slot kena limit, sistem otomatis berotasi.'
-                : '6-Agent Heterogeneous Architecture: Slot 1 (Architect) · Slot 2 (Builder) · Slot 3 (Substance Critic) · Slot 4 (Psychometrician) · Slot 5 (Editorial Critic) · Slot 6 (Arbitrator). Auto-rotates on rate limits.'}
+                ? `Failover Multi-Provider: campur key Google AI Studio (AQ.... / AIza..., default ${GEMINI_DEFAULT_MODEL}), Coarena (coa_...), dan Groq (gsk_...) di 6 slot agen.`
+                : `Multi-Provider Failover: mix Google AI Studio (AQ.... / AIza..., default ${GEMINI_DEFAULT_MODEL}), Coarena (coa_...), and Groq (gsk_...) keys across 6 slots.`}
             </p>
             <div className="flex items-center gap-2 shrink-0">
               <button
@@ -512,7 +626,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={onResetAllExhausted}
+                onClick={() => {
+                  clearSlotModelCooldowns();
+                  onResetAllExhausted();
+                }}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#343840] text-[#E8A838] font-medium transition-colors whitespace-nowrap shrink-0"
                 title={isId ? 'Reset status limit slot' : 'Reset exhausted status'}
               >
@@ -542,8 +659,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   </div>
                   <p className="text-xs text-[#94969C]">
                     {isId
-                      ? 'Tempel catatanmu (daftar 1. 2. 3... atau paragraf). Logika otomatis mengenali pola "coa_..." dan memasukkannya ke slot 1 sampai 6.'
-                      : 'Paste your notes (numbered 1. 2. 3... or raw lines). Logic automatically detects "coa_..." keys and assigns them to slots 1 through 6.'}
+                      ? 'Tempel catatanmu (campuran AQ...., AIza..., coa_..., dan gsk_...). Sistem otomatis membedakan Google AI Studio, Coarena, dan Groq ke slot 1 sampai 6.'
+                      : 'Paste your notes (mixed AQ...., AIza..., coa_..., and gsk_...). Automatically detects Google AI Studio, Coarena, and Groq keys into slots 1–6.'}
                   </p>
                 </div>
               </div>
@@ -578,8 +695,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     onChange={(e) => setBatchInput(e.target.value)}
                     placeholder={
                       isId
-                        ? 'Tempel seluruh catatanmu di sini (contoh:\n1. coa_eee71a47b9238c5308c14e80a1cb1fe9\n2. coa_...\natau langsung daftar baris tanpa nomor). Sistem otomatis mengekstrak semua key.'
-                        : 'Paste notes here (e.g.:\n1. coa_eee71a47b9238c5308c14e80a1cb1fe9\n2. coa_...\nor raw list). System extracts all keys without manual typing.'
+                        ? 'Tempel catatanmu di sini (contoh:\n1. AQ.xxxxxxxxxxxxxxxxxxxx\n2. coa_xxxxxxxxxxxxxxxxxxxx\n3. gsk_xxxxxxxxxxxxxxxxxxxx\natau daftar tanpa nomor). Sistem otomatis mendeteksi Google AI Studio, Coarena & Groq.'
+                        : 'Paste notes here (e.g.:\n1. AQ.xxxxxxxxxxxxxxxxxxxx\n2. coa_xxxxxxxxxxxxxxxxxxxx\n3. gsk_xxxxxxxxxxxxxxxxxxxx\nor raw lines). Automatically detects Google AI Studio, Coarena & Groq.'
                     }
                     className="w-full rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3.5 py-2.5 text-xs font-mono text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none leading-relaxed resize-y"
                   />
@@ -603,8 +720,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                         <span className="w-2 h-2 rounded-full bg-[#34D399] animate-pulse" />
                         <span className="text-xs font-semibold text-[#F4F3EF]">
                           {isId
-                            ? `Terdeteksi ${parseResult.totalDetected} API Key Coarena:`
-                            : `Identified ${parseResult.totalDetected} Coarena API Keys:`}
+                            ? `Terdeteksi ${parseResult.totalDetected} API Key:`
+                            : `Identified ${parseResult.totalDetected} API Keys:`}
                         </span>
                         {parseResult.unassignedKeys.length > 0 && (
                           <span className="text-[11px] text-[#FBBF24]">
@@ -649,8 +766,20 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                           <span className="font-mono text-[11px] text-[#F4F3EF] truncate flex-1" title={item.key}>
                             {item.key.slice(0, 10)}...{item.key.slice(-6)}
                           </span>
-                          <span className="text-[10px] text-[#94969C] shrink-0">
-                            {item.label}
+                          <span
+                            className={`text-[10px] font-mono font-medium shrink-0 ${
+                              item.provider === 'groq'
+                                ? 'text-[#34D399]'
+                                : item.provider === 'gemini'
+                                ? 'text-[#38BDF8]'
+                                : 'text-[#E8A838]'
+                            }`}
+                          >
+                            {item.provider === 'groq'
+                              ? 'Groq'
+                              : item.provider === 'gemini'
+                              ? 'Gemini'
+                              : 'Coarena'}
                           </span>
                         </div>
                       ))}
@@ -661,8 +790,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     <ShieldAlert className="w-4 h-4 shrink-0" />
                     <span>
                       {isId
-                        ? 'Belum menemukan format API key yang sesuai ("coa_..."). Pastikan catatan Anda memuat string API key dari Coarena.'
-                        : 'No valid Coarena key pattern ("coa_...") found yet. Make sure your notes contain valid key strings.'}
+                        ? 'Belum menemukan format API key yang sesuai ("AQ...." / "AIza..." untuk Google AI Studio, "coa_..." untuk Coarena, atau "gsk_..." untuk Groq).'
+                        : 'No valid key pattern found yet ("AQ...." / "AIza..." for Google AI Studio, "coa_..." for Coarena, or "gsk_..." for Groq).'}
                     </span>
                   </div>
                 ) : null}
@@ -731,7 +860,59 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   }
                 >
                   <Sparkles className="w-3 h-3 text-[#E8A838]" />
-                  {isId ? 'Formasi 3-Model Ideal' : 'Apply 3-Model Combo'}
+                  {isId ? 'Formasi 3-Model Coarena' : 'Coarena 3-Model Combo'}
+                </button>
+              )}
+              {onUpdateSlotModelOverride && slots.some((s) => resolveSlotProvider(s) === 'gemini') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    let count = 0;
+                    for (const s of slots) {
+                      if (resolveSlotProvider(s) === 'gemini') {
+                        onUpdateSlotModelOverride(s.slotIndex, GEMINI_DEFAULT_MODEL);
+                        count++;
+                      }
+                    }
+                    onSelectModel(GEMINI_DEFAULT_MODEL);
+                    setBatchNotice({
+                      type: 'success',
+                      text: isId
+                        ? `Default ${GEMINI_DEFAULT_MODEL} diterapkan ke ${count} slot Google AI Studio.`
+                        : `Applied default ${GEMINI_DEFAULT_MODEL} to ${count} Google AI Studio slot(s).`,
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0E1E2B] hover:bg-[#13293A] border border-[#38BDF8]/40 text-[11px] font-mono text-[#38BDF8] transition-colors"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  {`Gemini (${GEMINI_DEFAULT_MODEL})`}
+                </button>
+              )}
+              {onUpdateSlotModelOverride && slots.some((s) => resolveSlotProvider(s) === 'groq') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    let count = 0;
+                    for (const s of slots) {
+                      if (resolveSlotProvider(s) === 'groq') {
+                        onUpdateSlotModelOverride(
+                          s.slotIndex,
+                          GROQ_SLOT_MODEL_OVERRIDES[s.slotIndex] || GROQ_OPTIMAL_MODEL
+                        );
+                        count++;
+                      }
+                    }
+                    setBatchNotice({
+                      type: 'success',
+                      text: isId
+                        ? `Formasi 3-model Groq diterapkan ke ${count} slot: Builder (gpt-oss-120b), Kritikus Ilmu/Arbitrator & Vision (qwen3.8-27b), Arsitek/Psikometrik/Editor (gpt-oss-20b).`
+                        : `3-model Groq formation applied to ${count} slot(s): Builder (gpt-oss-120b), Critic/Arbitrator & Vision (qwen3.8-27b), Architect/Psychometrician/Editor (gpt-oss-20b).`,
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0F231A] hover:bg-[#153024] border border-[#34D399]/40 text-[11px] font-mono text-[#34D399] transition-colors"
+                >
+                  <Zap className="w-3 h-3" />
+                  {isId ? 'Formasi 3-Model Groq' : 'Groq 3-Model Combo'}
                 </button>
               )}
             </div>
@@ -752,7 +933,48 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             {slots.map((slot) => {
               const isCurrent = slot.slotIndex === activeSlotIndex && slot.apiKey.trim().length > 0;
               const isVisible = !!visibleKeys[slot.slotIndex];
+              const slotProvider = resolveSlotProvider(slot);
+              const isGroqSlot = slotProvider === 'groq';
+              const isGeminiSlot = slotProvider === 'gemini';
               const dedicatedRole = SIX_AGENT_ROLES.find((r) => r.preferredSlot === slot.slotIndex);
+              const groqModelIds = Array.from(
+                new Set([
+                  ...GROQ_RECOMMENDED_MODELS.map((m) => m.id),
+                  ...availableModels
+                    .filter((m) => m.provider === 'groq' || isLikelyGroqModel(m.id))
+                    .map((m) => m.id),
+                ])
+              );
+              const geminiModelIds = Array.from(
+                new Set([
+                  ...GEMINI_RECOMMENDED_MODELS.map((m) => m.id),
+                  ...availableModels
+                    .filter((m) => m.provider === 'gemini' || isLikelyGeminiModel(m.id))
+                    .map((m) => m.id.replace(/^models\//i, '')),
+                ])
+              );
+              const coarenaModels = availableModels.filter(
+                (m) =>
+                  m.provider !== 'groq' &&
+                  m.provider !== 'gemini' &&
+                  !isLikelyGroqModel(m.id) &&
+                  !isLikelyGeminiModel(m.id)
+              );
+              const handleSwitchProvider = (nextProvider: AiProvider) => {
+                onUpdateSlot(slot.slotIndex, { provider: nextProvider });
+                if (onUpdateSlotModelOverride) {
+                  if (nextProvider === 'groq') {
+                    onUpdateSlotModelOverride(slot.slotIndex, getDefaultGroqModelForSlot(slot.slotIndex));
+                  } else if (nextProvider === 'gemini') {
+                    onUpdateSlotModelOverride(slot.slotIndex, getDefaultGeminiModelForSlot(slot.slotIndex));
+                  } else if (
+                    isLikelyGroqModel(slotModelOverrides[slot.slotIndex] || '') ||
+                    isLikelyGeminiModel(slotModelOverrides[slot.slotIndex] || '')
+                  ) {
+                    onUpdateSlotModelOverride(slot.slotIndex, DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] || '');
+                  }
+                }
+              };
               return (
                 <div
                   key={slot.slotIndex}
@@ -772,8 +994,43 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                         value={slot.label}
                         onChange={(e) => onUpdateSlot(slot.slotIndex, { label: e.target.value })}
                         placeholder={`Key ${slot.slotIndex}`}
-                        className="bg-transparent text-sm font-medium text-[#F4F3EF] focus:outline-none border-b border-transparent focus:border-[#E8A838] w-28 truncate"
+                        className="bg-transparent text-sm font-medium text-[#F4F3EF] focus:outline-none border-b border-transparent focus:border-[#E8A838] w-20 truncate"
                       />
+                      <div className="inline-flex rounded border border-[#272A30] bg-[#141619] p-0.5 text-[10px] font-mono shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchProvider('coarena')}
+                          className={`px-1.5 py-0.5 rounded-sm transition-colors ${
+                            slotProvider === 'coarena'
+                              ? 'bg-[#E8A838]/20 text-[#E8A838] font-semibold'
+                              : 'text-[#686B73] hover:text-[#D4D3CE]'
+                          }`}
+                        >
+                          Coa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchProvider('groq')}
+                          className={`px-1.5 py-0.5 rounded-sm transition-colors ${
+                            isGroqSlot
+                              ? 'bg-[#34D399]/20 text-[#34D399] font-semibold'
+                              : 'text-[#686B73] hover:text-[#D4D3CE]'
+                          }`}
+                        >
+                          Groq
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchProvider('gemini')}
+                          className={`px-1.5 py-0.5 rounded-sm transition-colors ${
+                            isGeminiSlot
+                              ? 'bg-[#38BDF8]/20 text-[#38BDF8] font-semibold'
+                              : 'text-[#686B73] hover:text-[#D4D3CE]'
+                          }`}
+                        >
+                          Gemini
+                        </button>
+                      </div>
                     </div>
                     {renderStatusLabel(slot)}
                   </div>
@@ -797,14 +1054,47 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                         onPaste={(e) => handleSlotPaste(e, slot.slotIndex)}
                         onChange={(e) => {
                           const val = e.target.value;
+                          const trimmed = val.trim();
+                          const hasKnownPrefix =
+                            trimmed.toLowerCase().startsWith('gsk_') ||
+                            trimmed.toLowerCase().startsWith('coa_') ||
+                            trimmed.toLowerCase().startsWith('ca_') ||
+                            trimmed.startsWith('AQ.') ||
+                            trimmed.startsWith('AIza');
+                          const nextProvider = hasKnownPrefix
+                            ? detectProviderFromApiKey(trimmed)
+                            : slot.provider;
                           onUpdateSlot(slot.slotIndex, {
                             apiKey: val,
-                            status: val.trim() ? 'ready' : 'empty',
+                            ...(nextProvider ? { provider: nextProvider } : {}),
+                            status: trimmed ? 'ready' : 'empty',
                             lastError: undefined,
                             cooldownUntil: undefined,
                           });
+                          if (nextProvider === 'groq' && onUpdateSlotModelOverride) {
+                            const cur = slotModelOverrides[slot.slotIndex];
+                            if (!cur || !isLikelyGroqModel(cur)) {
+                              onUpdateSlotModelOverride(slot.slotIndex, getDefaultGroqModelForSlot(slot.slotIndex));
+                            }
+                          } else if (nextProvider === 'gemini') {
+                            if (onUpdateSlotModelOverride) {
+                              const cur = slotModelOverrides[slot.slotIndex];
+                              if (!cur || !isLikelyGeminiModel(cur)) {
+                                onUpdateSlotModelOverride(slot.slotIndex, getDefaultGeminiModelForSlot(slot.slotIndex));
+                              }
+                            }
+                            if (!isLikelyGeminiModel(selectedModel)) {
+                              onSelectModel(GEMINI_DEFAULT_MODEL);
+                            }
+                          }
                         }}
-                        placeholder="coa_... / ca_..."
+                        placeholder={
+                          isGeminiSlot
+                            ? 'AQ.... / AIza... (Google AI Studio)'
+                            : isGroqSlot
+                            ? 'gsk_... (Groq API)'
+                            : 'AQ.... (Gemini) / coa_... / gsk_...'
+                        }
                         className="w-full rounded-lg bg-[#17191C] border border-[#272A30] focus:border-[#E8A838] px-3 py-2 pr-9 text-xs font-mono text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
                       />
                       <button
@@ -835,28 +1125,96 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     </button>
                   </div>
 
-                  <div className="mt-2 flex items-center justify-between text-[11px] text-[#94969C] font-mono tabular-nums">
-                    <span>
-                      {isId ? 'Permintaan:' : 'Requests:'} {slot.requestCount}
-                    </span>
-                    {slot.lastError && (
-                      <span className="text-[#F87171] truncate max-w-[200px]" title={slot.lastError}>
-                        {slot.lastError}
-                      </span>
-                    )}
-                  </div>
+                  {(() => {
+                    const isCooldownExpired =
+                      slot.status === 'exhausted' &&
+                      (!slot.cooldownUntil || slot.cooldownUntil <= nowMs);
+                    const rawErr = isCooldownExpired ? undefined : slot.lastError;
+                    const formatCompactError = (msg: string) => {
+                      const lower = msg.toLowerCase();
+                      const retryMatch = msg.match(/try again in\s+([0-9.ms]+)/i);
+                      const suffix = retryMatch ? ` (${retryMatch[1]})` : '';
+                      if (lower.includes('otpm') || lower.includes('output tokens per minute')) {
+                        return isId ? `Batas output/mnt${suffix}` : `Output TPM limit${suffix}`;
+                      }
+                      if (lower.includes('request too large')) {
+                        return isId ? `Payload terlalu besar${suffix}` : `Request too large${suffix}`;
+                      }
+                      if (lower.includes('rate limit') || lower.includes('429')) {
+                        return isId ? `Batas kuota/mnt${suffix}` : `Rate limit${suffix}`;
+                      }
+                      return msg.length > 48 ? `${msg.slice(0, 48)}…` : msg;
+                    };
+                    return (
+                      <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[#94969C] font-mono tabular-nums">
+                        <span className="shrink-0">
+                          {isId ? 'Permintaan:' : 'Requests:'} {slot.requestCount}
+                        </span>
+                        {rawErr && (
+                          <span className="text-[#F87171] truncate" title={rawErr}>
+                            {formatCompactError(rawErr)}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {onUpdateSlotModelOverride && (
                     <div className="mt-2.5 pt-2.5 border-t border-[#272A30] flex items-center gap-2">
                       <span className="text-[11px] text-[#94969C] shrink-0">
                         {isId ? 'Model Agen:' : 'Agent Model:'}
                       </span>
-                      {availableModels.length > 0 ? (
+                      {isGeminiSlot ? (
                         <select
                           value={
-                            slotModelOverrides[slot.slotIndex] ??
-                            DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ??
-                            ''
+                            isLikelyGeminiModel(slotModelOverrides[slot.slotIndex] || '')
+                              ? slotModelOverrides[slot.slotIndex]
+                              : getDefaultGeminiModelForSlot(slot.slotIndex)
+                          }
+                          onChange={(e) =>
+                            onUpdateSlotModelOverride(slot.slotIndex, e.target.value)
+                          }
+                          className="flex-1 min-w-0 rounded-md bg-[#17191C] border border-[#272A30] px-2 py-1 text-[11px] font-mono text-[#38BDF8] focus:outline-none focus:border-[#38BDF8] truncate"
+                        >
+                          {geminiModelIds.map((id) => {
+                            const rec = GEMINI_RECOMMENDED_MODELS.find((r) => r.id === id);
+                            return (
+                              <option key={id} value={id}>
+                                {rec ? rec.label : id}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      ) : isGroqSlot ? (
+                        <select
+                          value={
+                            isLikelyGroqModel(slotModelOverrides[slot.slotIndex] || '')
+                              ? slotModelOverrides[slot.slotIndex]
+                              : getDefaultGroqModelForSlot(slot.slotIndex)
+                          }
+                          onChange={(e) =>
+                            onUpdateSlotModelOverride(slot.slotIndex, e.target.value)
+                          }
+                          className="flex-1 min-w-0 rounded-md bg-[#17191C] border border-[#272A30] px-2 py-1 text-[11px] font-mono text-[#34D399] focus:outline-none focus:border-[#34D399] truncate"
+                        >
+                          {groqModelIds.map((id) => {
+                            const rec = GROQ_RECOMMENDED_MODELS.find((r) => r.id === id);
+                            return (
+                              <option key={id} value={id}>
+                                {rec ? rec.label : id}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      ) : coarenaModels.length > 0 ? (
+                        <select
+                          value={
+                            !isLikelyGroqModel(slotModelOverrides[slot.slotIndex] || '') &&
+                            !isLikelyGeminiModel(slotModelOverrides[slot.slotIndex] || '')
+                              ? slotModelOverrides[slot.slotIndex] ??
+                                DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ??
+                                ''
+                              : DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ?? ''
                           }
                           onChange={(e) =>
                             onUpdateSlotModelOverride(slot.slotIndex, e.target.value)
@@ -866,7 +1224,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                           <option value="">
                             Default ({DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] || selectedModel})
                           </option>
-                          {availableModels.map((m) => (
+                          {coarenaModels.map((m) => (
                             <option key={m.id} value={m.id}>
                               {m.id}
                             </option>
@@ -876,9 +1234,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                         <input
                           type="text"
                           value={
-                            slotModelOverrides[slot.slotIndex] ??
-                            DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ??
-                            ''
+                            !isLikelyGroqModel(slotModelOverrides[slot.slotIndex] || '') &&
+                            !isLikelyGeminiModel(slotModelOverrides[slot.slotIndex] || '')
+                              ? slotModelOverrides[slot.slotIndex] ??
+                                DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ??
+                                ''
+                              : ''
                           }
                           onChange={(e) =>
                             onUpdateSlotModelOverride(slot.slotIndex, e.target.value)
@@ -894,17 +1255,18 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             })}
           </div>
 
-          {/* Live Coarena Model Selection */}
+          {/* Live Model Selection */}
           <div className="pt-5 border-t border-[#272A30] space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-display font-semibold text-[#F4F3EF]">
-                  {isId ? 'Pemilih Model Live Coarena' : 'Live Coarena Model Picker'}
+                  {isId ? 'Pemilih Model Live (Google AI Studio, Coarena & Groq)' : 'Live Model Picker (Google AI Studio, Coarena & Groq)'}
                 </h3>
                 <p className="text-xs text-[#94969C]">
-                  GET <span className="font-mono">https://coarena.ai/api/v1/models</span> ·{' '}
-                  {isId ? 'Aktif:' : 'Selected:'}{' '}
-                  <span className="font-mono text-[#E8A838]">{selectedModel}</span>
+                  {isId ? 'Default global:' : 'Global default:'}{' '}
+                  <span className="font-mono text-[#38BDF8]">{selectedModel}</span> · Google AI Studio:{' '}
+                  <span className="font-mono text-[#38BDF8]">{GEMINI_DEFAULT_MODEL}</span> · Groq:{' '}
+                  <span className="font-mono text-[#34D399]">{GROQ_OPTIMAL_MODEL}</span>
                 </p>
               </div>
               <button
@@ -931,7 +1293,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   type="text"
                   value={modelQuery}
                   onChange={(e) => setModelQuery(e.target.value)}
-                  placeholder={isId ? 'Cari model ID dari Coarena...' : 'Filter Coarena model IDs...'}
+                  placeholder={isId ? 'Cari model ID...' : 'Filter model IDs...'}
                   className="w-full rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] pl-8 pr-3 py-2 text-xs text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
                 />
               </div>
@@ -948,19 +1310,32 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               <div className="max-h-48 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
                 {filteredModels.map((m) => {
                   const active = m.id === selectedModel;
+                  const isGroqModel = m.provider === 'groq' || isLikelyGroqModel(m.id);
+                  const isGeminiModel = m.provider === 'gemini' || isLikelyGeminiModel(m.id);
                   return (
                     <button
                       key={m.id}
                       type="button"
                       onClick={() => onSelectModel(m.id)}
-                      className={`text-left px-3 py-2 rounded-lg border text-xs font-mono transition-colors truncate ${
+                      className={`flex items-center justify-between gap-2 text-left px-3 py-2 rounded-lg border text-xs font-mono transition-colors ${
                         active
                           ? 'bg-[#1E2025] border-[#E8A838] text-[#F4F3EF] font-semibold'
                           : 'bg-[#0E0F11] border-[#272A30] text-[#94969C] hover:text-[#F4F3EF] hover:border-[#343840]'
                       }`}
                       title={m.id}
                     >
-                      {m.id}
+                      <span className="truncate">{m.id}</span>
+                      <span
+                        className={`text-[10px] shrink-0 ${
+                          isGroqModel
+                            ? 'text-[#34D399]'
+                            : isGeminiModel
+                            ? 'text-[#38BDF8]'
+                            : 'text-[#E8A838]/80'
+                        }`}
+                      >
+                        {isGroqModel ? 'groq' : isGeminiModel ? 'gemini' : 'coa'}
+                      </span>
                     </button>
                   );
                 })}
@@ -968,8 +1343,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             ) : (
               <p className="text-xs text-[#94969C] py-1">
                 {isId
-                  ? 'Klik "Muat Ulang Model" setelah mengisi minimal 1 API key Coarena untuk menarik daftar model terbaru, atau ketik model ID langsung di kanan.'
-                  : 'Click "Fetch Live Models" after adding at least 1 Coarena API key, or type any model ID manually.'}
+                  ? 'Klik "Muat Ulang Model" setelah mengisi minimal 1 API key Google AI Studio, Coarena, atau Groq untuk menarik daftar model terbaru.'
+                  : 'Click "Fetch Live Models" after adding at least 1 Google AI Studio, Coarena, or Groq API key to load live models.'}
               </p>
             )}
           </div>

@@ -19,6 +19,11 @@ import { getDefaultIndicatorsForLikert } from '../constants/variability';
 import { DEFAULT_SLOT_MODEL_OVERRIDES } from '../constants/agentRoles';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 import { parseJsonResilient } from '../utils/jsonResilient';
+import {
+  getProviderDisplayName,
+  resolveEffectiveModelForProvider,
+  resolveSlotProvider,
+} from '../utils/aiProvider';
 
 export function getHealthySlots(slots: ApiKeySlot[]): ApiKeySlot[] {
   return slots.filter(
@@ -36,10 +41,20 @@ export function buildHeterogeneousRoster(
     return [];
   }
 
-  const pickModel = (slot: ApiKeySlot) =>
-    slotModelOverrides[slot.slotIndex]?.trim() ||
-    DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ||
-    defaultModel;
+  const pickModel = (slot: ApiKeySlot) => {
+    const provider = resolveSlotProvider(slot);
+    const requested =
+      slotModelOverrides[slot.slotIndex]?.trim() ||
+      DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ||
+      defaultModel;
+    return resolveEffectiveModelForProvider(
+      provider,
+      requested,
+      slotModelOverrides[slot.slotIndex],
+      undefined,
+      { slotIndex: slot.slotIndex }
+    );
+  };
 
   const assignments: ResearchRoleAssignment[] = [];
 
@@ -257,6 +272,15 @@ async function callSlotAgent(params: {
       throw new Error('Riset dibatalkan oleh pengguna.');
     }
 
+    const provider = resolveSlotProvider(candidate);
+    const effectiveModel = resolveEffectiveModelForProvider(
+      provider,
+      params.preferredModelId,
+      undefined,
+      undefined,
+      { slotIndex: candidate.slotIndex }
+    );
+
     try {
       const res = await fetch('/api/coarena/chat', {
         method: 'POST',
@@ -264,9 +288,10 @@ async function callSlotAgent(params: {
         headers: {
           'Content-Type': 'application/json',
           'x-coarena-key': candidate.apiKey.trim(),
+          'x-ai-provider': provider,
         },
         body: JSON.stringify({
-          model: params.preferredModelId,
+          model: effectiveModel,
           messages: [
             { role: 'system', content: params.systemPrompt },
             { role: 'user', content: params.userPrompt },
@@ -305,7 +330,7 @@ async function callSlotAgent(params: {
           return {
             content,
             usedSlotIndex: candidate.slotIndex,
-            modelId: params.preferredModelId,
+            modelId: effectiveModel,
           };
         }
         lastError = 'Respons agen kosong.';
@@ -331,7 +356,7 @@ async function callSlotAgent(params: {
           const nextSlot = ordered[i + 1];
           if (nextSlot && params.onRotationNotice) {
             params.onRotationNotice(
-              `Agen Slot ${candidate.slotIndex} gagal (${errMsg}) -> dialihkan ke Slot ${nextSlot.slotIndex}`
+              `Agen Slot ${candidate.slotIndex} (${getProviderDisplayName(provider)}) gagal (${errMsg}) -> dialihkan ke Slot ${nextSlot.slotIndex} (${getProviderDisplayName(resolveSlotProvider(nextSlot))})`
             );
           }
           continue;
@@ -948,7 +973,7 @@ export async function runDeepResearchMission(
 
   if (roster.length < 2) {
     throw new Error(
-      'Mode Deep Research mewajibkan minimal 2 Coarena API Key aktif agar Orchestrator, Wakil Pengawas, dan agen bawahan dapat saling mengawasi.'
+      'Mode Deep Research mewajibkan minimal 2 API Key aktif (Coarena / Groq / Google AI Studio) agar Orchestrator, Wakil Pengawas, dan agen bawahan dapat saling mengawasi.'
     );
   }
 

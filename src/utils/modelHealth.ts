@@ -3,6 +3,72 @@ import { ApiKeySlot, CoarenaModel, SlotModelHealthMetric, SlotModelOverrides } f
 const HEALTH_STORAGE_KEY = 'thealearn_model_health_v1';
 
 let memoryCache: Record<string, SlotModelHealthMetric> | null = null;
+const slotModelCooldowns = new Map<string, number>();
+
+export function setSlotModelCooldown(
+  slotIndex: number,
+  modelId: string,
+  durationMs: number
+): number {
+  const safeMs = Math.max(1_000, Math.min(300_000, Math.round(durationMs)));
+  const until = Date.now() + safeMs;
+  slotModelCooldowns.set(`${slotIndex}::${modelId}`, until);
+  return until;
+}
+
+export function getSlotModelCooldownUntil(slotIndex: number, modelId: string): number {
+  const key = `${slotIndex}::${modelId}`;
+  const until = slotModelCooldowns.get(key) || 0;
+  if (until > 0 && until <= Date.now()) {
+    slotModelCooldowns.delete(key);
+    return 0;
+  }
+  return until;
+}
+
+export function isSlotModelCoolingDown(
+  slotIndex: number,
+  modelId: string,
+  now = Date.now()
+): boolean {
+  const key = `${slotIndex}::${modelId}`;
+  const until = slotModelCooldowns.get(key) || 0;
+  if (until <= now) {
+    if (until > 0) slotModelCooldowns.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function clearSlotModelCooldowns(slotIndex?: number): void {
+  if (typeof slotIndex !== 'number') {
+    slotModelCooldowns.clear();
+    return;
+  }
+  const prefix = `${slotIndex}::`;
+  for (const key of Array.from(slotModelCooldowns.keys())) {
+    if (key.startsWith(prefix)) {
+      slotModelCooldowns.delete(key);
+    }
+  }
+}
+
+export function getSoonestCooldownWaitMs(
+  pairs: Array<{ slotIndex: number; modelId: string }>,
+  now = Date.now()
+): number | null {
+  let soonest: number | null = null;
+  for (const pair of pairs) {
+    const until = slotModelCooldowns.get(`${pair.slotIndex}::${pair.modelId}`) || 0;
+    if (until > now) {
+      const wait = until - now;
+      if (soonest === null || wait < soonest) {
+        soonest = wait;
+      }
+    }
+  }
+  return soonest;
+}
 
 function readStore(): Record<string, SlotModelHealthMetric> {
   if (memoryCache) return memoryCache;
@@ -210,8 +276,18 @@ export function rankHealthySlots(
     const scoreA = getSlotHealthBonus(a.slotIndex, modelA);
     const scoreB = getSlotHealthBonus(b.slotIndex, modelB);
 
-    if (Math.abs(scoreB - scoreA) > 0.08) {
+    if (Math.abs(scoreB - scoreA) > 0.15) {
       return scoreB - scoreA;
+    }
+    const lastA = a.lastUsedAt || 0;
+    const lastB = b.lastUsedAt || 0;
+    if (lastA !== lastB) {
+      return lastA - lastB;
+    }
+    const reqA = a.requestCount || 0;
+    const reqB = b.requestCount || 0;
+    if (reqA !== reqB) {
+      return reqA - reqB;
     }
     return a.slotIndex - b.slotIndex;
   });

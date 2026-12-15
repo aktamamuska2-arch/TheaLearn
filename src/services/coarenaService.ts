@@ -1,5 +1,6 @@
 import {
   ActivePassiveRewriteConfig,
+  AiProvider,
   ApiKeySlot,
   CategoricalMatrixConfig,
   CoarenaModel,
@@ -87,11 +88,14 @@ import {
 } from '../utils/localFallback';
 import {
   getModelFallbackChain,
+  getSoonestCooldownWaitMs,
   isJsonModeKnownUnsupported,
+  isSlotModelCoolingDown,
   markModelJsonModeUnsupported,
   rankHealthySlots,
   recordSlotModelAuditOutcome,
   recordSlotModelCall,
+  setSlotModelCooldown,
 } from '../utils/modelHealth';
 import {
   buildLearnerAdaptiveProfile,
@@ -100,8 +104,25 @@ import {
 } from '../utils/learnerProfile';
 import { filterSemanticDuplicates } from '../utils/questionDedupe';
 import { computeMaterialFingerprint } from '../utils/storage';
+import {
+  GEMINI_FALLBACK_MODELS,
+  getProviderDisplayName,
+  GROQ_FALLBACK_MODELS,
+  resolveEffectiveModelForProvider,
+  resolveSlotProvider,
+} from '../utils/aiProvider';
 
 const SLOT_COOLDOWN_MS = 45_000;
+const GROQ_MODEL_DEFAULT_COOLDOWN_MS = 12_000;
+const GROQ_MAX_AUTO_WAIT_MS = 18_000;
+const GROQ_HEAVY_OUTPUT_MODELS: readonly string[] = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+];
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 const MATH_AND_STABILO_JSON_RULES = `FORMATTING RULES FOR READABILITY, MATH & KEY HIGHLIGHTS:
 1. DESMOS-STYLE LATEX MATH & MATRICES: Write every formula, fraction, root, limit, integral, exponent, or derivative in clean LaTeX wrapped inside $...$ or $$...$$ (e.g., $\\\\frac{a}{b}$, $\\\\sqrt{x}$, $\\\\lim_{x \\\\to c}$, $2 \\\\times 3$, $x^{n-1}$). CRITICAL JSON ESCAPING: inside JSON strings ALWAYS double-escape LaTeX backslashes (write "\\\\times", "\\\\frac", "\\\\begin", NOT single "\\times" which becomes a tab character). For matrices ALWAYS use \\\\begin{pmatrix} a & b \\\\\\\\ c & d \\\\end{pmatrix} (or \\\\begin{vmatrix} for determinants). FORBIDDEN: NEVER write Python/JS bracket arrays like P = [[2, 0, 1], [4, -1, 3]] or [1, 2; 3, 4], unicode superscripts (xⁿ), or flat slash fractions.
@@ -165,6 +186,10 @@ function isQuotaOrAuthFailure(status: number, errorMsg: string): 'exhausted' | '
     status === 401 ||
     status === 403 ||
     lower.includes('invalid api key') ||
+    lower.includes('api key not valid') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key expired') ||
+    lower.includes('permission_denied') ||
     lower.includes('unauthorized') ||
     lower.includes('authentication')
   ) {
@@ -229,43 +254,77 @@ export async function fetchCoarenaModels(
   slots: ApiKeySlot[],
   activeSlotIndex: number
 ): Promise<CoarenaModel[]> {
-  const candidateSlot =
-    slots.find((s) => s.slotIndex === activeSlotIndex && s.apiKey.trim()) ||
-    slots.find((s) => s.apiKey.trim() && s.status !== 'invalid');
+  const healthySlots = slots.filter((s) => s.apiKey.trim() && s.status !== 'invalid');
+  const activeSlot = slots.find((s) => s.slotIndex === activeSlotIndex && s.apiKey.trim());
 
-  const headers: Record<string, string> = {};
-  if (candidateSlot?.apiKey.trim()) {
-    headers['x-coarena-key'] = candidateSlot.apiKey.trim();
+  // Pick up to one representative slot per configured provider so mixed Coarena + Groq + Google AI Studio setups load all lists
+  const candidatesByProvider = new Map<AiProvider, ApiKeySlot>();
+  if (activeSlot) {
+    candidatesByProvider.set(resolveSlotProvider(activeSlot), activeSlot);
+  }
+  for (const s of healthySlots) {
+    const p = resolveSlotProvider(s);
+    if (!candidatesByProvider.has(p)) {
+      candidatesByProvider.set(p, s);
+    }
   }
 
-  const res = await fetch('/api/coarena/models', { headers });
-  const parsed = await parseJsonResponseSafe<
-    | {
-        data?: CoarenaModel[];
-        error?: { message?: string };
+  const targets: Array<{ provider: AiProvider; apiKey: string }> =
+    candidatesByProvider.size > 0
+      ? Array.from(candidatesByProvider.entries()).map(([provider, s]) => ({
+          provider,
+          apiKey: s.apiKey.trim(),
+        }))
+      : [{ provider: 'coarena', apiKey: '' }];
+
+  const merged = new Map<string, CoarenaModel>();
+  let lastErr: string | null = null;
+
+  for (const target of targets) {
+    const headers: Record<string, string> = { 'x-ai-provider': target.provider };
+    if (target.apiKey) {
+      headers['x-coarena-key'] = target.apiKey;
+    }
+
+    const res = await fetch('/api/ai/models', { headers });
+    const parsed = await parseJsonResponseSafe<
+      | {
+          data?: CoarenaModel[];
+          error?: { message?: string };
+        }
+      | CoarenaModel[]
+    >(res);
+
+    if (parsed.isHtml) {
+      lastErr = formatHtmlBackendError('/api/ai/models', parsed.status);
+      continue;
+    }
+
+    if (!parsed.ok || !parsed.data) {
+      const errObj = !Array.isArray(parsed.data) ? parsed.data?.error : undefined;
+      lastErr = errObj?.message || `Gagal memuat model ${getProviderDisplayName(target.provider)} (${res.status})`;
+      continue;
+    }
+
+    const data = parsed.data;
+    const list: CoarenaModel[] = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.data)
+      ? data.data
+      : [];
+
+    for (const m of list) {
+      if (m && typeof m.id === 'string' && !merged.has(m.id)) {
+        merged.set(m.id, { ...m, provider: m.provider ?? target.provider });
       }
-    | CoarenaModel[]
-  >(res);
-
-  if (parsed.isHtml) {
-    throw new Error(formatHtmlBackendError('/api/coarena/models', parsed.status));
+    }
   }
 
-  if (!parsed.ok || !parsed.data) {
-    const errObj = !Array.isArray(parsed.data) ? parsed.data?.error : undefined;
-    throw new Error(errObj?.message || `Gagal memuat daftar model (${res.status})`);
+  if (merged.size === 0 && lastErr) {
+    throw new Error(lastErr);
   }
 
-  const data = parsed.data;
-  const list: CoarenaModel[] = Array.isArray(data)
-    ? data
-    : Array.isArray(data?.data)
-    ? data.data
-    : [];
-
-  return list
-    .filter((m) => m && typeof m.id === 'string')
-    .sort((a, b) => a.id.localeCompare(b.id));
+  return Array.from(merged.values()).sort((a, b) => a.id.localeCompare(b.id));
 }
 
 function makeTraceId(prefix = 'tr'): string {
@@ -398,9 +457,13 @@ export async function callCoarenaWithFailover({
   const configured = refreshedSlots.filter((s) => s.apiKey.trim().length > 0);
   if (configured.length === 0) {
     throw new Error(
-      'Belum ada API key Coarena yang diisi. Buka pengaturan API Keys (maks. 6 key) untuk menambahkan minimal 1 key.'
+      'Belum ada API key Coarena, Groq, atau Google AI Studio yang diisi. Buka pengaturan API Keys (maks. 6 slot) untuk menambahkan minimal 1 key.'
     );
   }
+
+  const hasVisionContent = messages.some(
+    (msg) => Array.isArray(msg.content) && msg.content.some((part) => part.type === 'image_url')
+  );
 
   // Rank healthy slots favoring preferred slot first, then best health/speed score
   let ordered = rankHealthySlots(
@@ -428,12 +491,21 @@ export async function callCoarenaWithFailover({
 
   if (ordered.length === 0) {
     throw new Error(
-      'Semua API key Coarena berstatus Tidak Valid (401/403). Periksa atau perbarui API key di pengaturan.'
+      'Semua API key berstatus Tidak Valid (401/403). Periksa atau perbarui API key Coarena / Groq / Google AI Studio di pengaturan.'
     );
   }
 
-  // Build model fallback chain (primary + diverse healthy backup models)
-  const modelChain = allowModelFallback
+  const hasGroqSlot = ordered.some((s) => resolveSlotProvider(s) === 'groq');
+  // Avoid burning qwen/qwen3.8-27b's strict 1,000 OTPM free-tier limit on long non-vision generations
+  const isHeavyNonVisionOutput = !hasVisionContent && maxTokens > 1600;
+  const eligibleGroqModels = hasVisionContent
+    ? ['qwen/qwen3.8-27b']
+    : isHeavyNonVisionOutput
+    ? GROQ_HEAVY_OUTPUT_MODELS
+    : GROQ_FALLBACK_MODELS;
+
+  // Build model fallback chain; always allow hopping across a Groq account's separate per-model buckets on 429
+  const baseChain = allowModelFallback
     ? getModelFallbackChain({
         primaryModel: model,
         availableModels,
@@ -442,37 +514,97 @@ export async function callCoarenaWithFailover({
       })
     : [model];
 
-  let workingSlots = refreshedSlots.map((s) => ({ ...s }));
-  let lastErrorMessage = 'Permintaan gagal pada Coarena API.';
-
-  for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
-    const currentBaseModel = modelChain[mIdx];
-    const isFallbackModelPass = mIdx > 0;
-
-    if (isFallbackModelPass) {
-      onRotationNotice?.(
-        `Model utama gagal merespons — beralih ke model cadangan: ${currentBaseModel}`
-      );
-      onTraceEvent?.({
-        id: makeTraceId(),
-        timestamp: Date.now(),
-        phase: 'model_fallback',
-        modelId: currentBaseModel,
-        title: `Fallback lintas model → ${currentBaseModel}`,
-        detail: `Model sebelumnya gagal/timeout di slot yang dicoba; beralih ke model cadangan.`,
-      });
+  const hasGeminiSlot = ordered.some((s) => resolveSlotProvider(s) === 'gemini');
+  let modelChain = baseChain;
+  if (hasGroqSlot && modelChain.length < eligibleGroqModels.length) {
+    modelChain = [...modelChain, ...eligibleGroqModels.slice(modelChain.length)];
+  }
+  if (hasGeminiSlot) {
+    for (const gm of GEMINI_FALLBACK_MODELS) {
+      if (!modelChain.includes(gm)) {
+        modelChain = [...modelChain, gm];
+      }
     }
+  }
 
-    for (let i = 0; i < ordered.length; i++) {
-      const candidate = ordered[i];
-      // On primary pass, honor per-slot override; on fallback model pass, force the backup model
-      const effectiveModel = isFallbackModelPass
-        ? currentBaseModel
-        : resolveModelForSlot(candidate.slotIndex, currentBaseModel, slotModelOverrides);
+  let workingSlots = refreshedSlots.map((s) => ({ ...s }));
+  let lastErrorMessage = 'Permintaan gagal pada penyedia AI.';
 
-      // Skip if this slot was just marked invalid earlier in loop
-      const latestSlotState = workingSlots.find((s) => s.slotIndex === candidate.slotIndex);
-      if (latestSlotState?.status === 'invalid') continue;
+  // Up to 2 brief auto-wait recovery rounds when all Groq (slot, model) buckets hit short rolling TPM limits
+  const maxWaitRounds = hasGroqSlot ? 2 : 0;
+
+  for (let waitRound = 0; waitRound <= maxWaitRounds; waitRound++) {
+    const attemptedPairs = new Set<string>();
+    const consideredGroqPairs: Array<{ slotIndex: number; modelId: string }> = [];
+
+    for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
+      const currentBaseModel = modelChain[mIdx];
+      const isFallbackModelPass = mIdx > 0;
+
+      if (isFallbackModelPass && allowModelFallback) {
+        onRotationNotice?.(
+          `Model utama gagal merespons — beralih ke model cadangan (tahap ${mIdx + 1})`
+        );
+        onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'model_fallback',
+          modelId: currentBaseModel,
+          title: `Fallback lintas model → ${currentBaseModel}`,
+          detail: `Model sebelumnya gagal/timeout di slot yang dicoba; beralih ke model cadangan.`,
+        });
+      }
+
+      for (let i = 0; i < ordered.length; i++) {
+        const candidate = ordered[i];
+        const provider = resolveSlotProvider(candidate);
+        const providerName = getProviderDisplayName(provider);
+
+        // If allowModelFallback is false, only expand cross-model passes for Groq/Gemini resilient model buckets
+        if (isFallbackModelPass && !allowModelFallback && provider !== 'groq' && provider !== 'gemini') {
+          continue;
+        }
+
+        const requestedForProvider =
+          provider === 'groq' && isFallbackModelPass
+            ? eligibleGroqModels[mIdx % eligibleGroqModels.length]
+            : provider === 'gemini' && isFallbackModelPass
+            ? GEMINI_FALLBACK_MODELS[mIdx % GEMINI_FALLBACK_MODELS.length]
+            : isFallbackModelPass
+            ? currentBaseModel
+            : resolveModelForSlot(candidate.slotIndex, currentBaseModel, slotModelOverrides);
+
+        let effectiveModel = resolveEffectiveModelForProvider(
+          provider,
+          requestedForProvider,
+          isFallbackModelPass ? undefined : slotModelOverrides?.[candidate.slotIndex],
+          undefined,
+          { slotIndex: candidate.slotIndex, hasVision: hasVisionContent }
+        );
+
+        // Protect qwen/qwen3.8-27b's 1,000 OTPM free cap from long Study Guide / Question Builder payloads
+        if (
+          provider === 'groq' &&
+          isHeavyNonVisionOutput &&
+          effectiveModel.toLowerCase().startsWith('qwen/qwen3')
+        ) {
+          effectiveModel = eligibleGroqModels[mIdx % eligibleGroqModels.length];
+        }
+
+        const attemptKey = `${candidate.slotIndex}:${provider}:${effectiveModel}`;
+        if (attemptedPairs.has(attemptKey)) continue;
+        attemptedPairs.add(attemptKey);
+
+        if (provider === 'groq') {
+          consideredGroqPairs.push({ slotIndex: candidate.slotIndex, modelId: effectiveModel });
+          if (isSlotModelCoolingDown(candidate.slotIndex, effectiveModel)) {
+            continue;
+          }
+        }
+
+        // Skip if this slot was just marked invalid earlier in loop
+        const latestSlotState = workingSlots.find((s) => s.slotIndex === candidate.slotIndex);
+        if (latestSlotState?.status === 'invalid') continue;
 
       workingSlots = workingSlots.map((s) =>
         s.slotIndex === candidate.slotIndex
@@ -494,6 +626,7 @@ export async function callCoarenaWithFailover({
           headers: {
             'Content-Type': 'application/json',
             'x-coarena-key': candidate.apiKey.trim(),
+            'x-ai-provider': provider,
           },
           body: JSON.stringify({
             model: effectiveModel,
@@ -503,6 +636,9 @@ export async function callCoarenaWithFailover({
             ...(shouldSendJsonFormat ? { response_format: { type: 'json_object' } } : {}),
           }),
         });
+
+        const headerRetryAfter = Number.parseFloat(response.headers.get('retry-after') || '');
+        const resolvedProviderLabel = `${providerName} · ${effectiveModel}`;
 
         const latencyMs = Date.now() - startedAt;
         const respContentType = (response.headers.get('content-type') || '').toLowerCase();
@@ -572,6 +708,7 @@ export async function callCoarenaWithFailover({
           }>;
           coarenaRequestId?: string;
           id?: string;
+          retryAfterSec?: number;
           error?: { message?: string };
         }>(response);
 
@@ -684,15 +821,43 @@ export async function callCoarenaWithFailover({
         });
 
         if (failureKind) {
+          const defaultCooldown =
+            provider === 'groq' && response.status === 429
+              ? GROQ_MODEL_DEFAULT_COOLDOWN_MS
+              : SLOT_COOLDOWN_MS;
+          const retryAfterMs =
+            typeof data?.retryAfterSec === 'number' && data.retryAfterSec > 0
+              ? data.retryAfterSec * 1000
+              : Number.isFinite(headerRetryAfter) && headerRetryAfter > 0
+              ? Math.min(180, Math.ceil(headerRetryAfter)) * 1000
+              : defaultCooldown;
+
+          let markEntireSlotExhausted = failureKind === 'exhausted';
+          let slotCooldownUntil = failureKind === 'exhausted' ? Date.now() + retryAfterMs : undefined;
+
+          if (provider === 'groq' && failureKind === 'exhausted' && response.status === 429) {
+            const until = setSlotModelCooldown(candidate.slotIndex, effectiveModel, retryAfterMs);
+            // Only lock out the whole Groq account if ALL of its eligible model buckets are currently cooling down
+            const hasFreshModelOnSameAccount = eligibleGroqModels.some(
+              (mId) => !isSlotModelCoolingDown(candidate.slotIndex, mId)
+            );
+            markEntireSlotExhausted = !hasFreshModelOnSameAccount;
+            slotCooldownUntil = hasFreshModelOnSameAccount ? undefined : until;
+          }
+
           workingSlots = workingSlots.map((s) =>
             s.slotIndex === candidate.slotIndex
               ? {
                   ...s,
-                  status: failureKind,
-                  lastError: errMsg,
+                  status:
+                    failureKind === 'invalid'
+                      ? 'invalid'
+                      : markEntireSlotExhausted
+                      ? 'exhausted'
+                      : 'ready',
+                  lastError: markEntireSlotExhausted || failureKind === 'invalid' ? errMsg : undefined,
                   lastUsedAt: Date.now(),
-                  cooldownUntil:
-                    failureKind === 'exhausted' ? Date.now() + SLOT_COOLDOWN_MS : undefined,
+                  cooldownUntil: slotCooldownUntil,
                 }
               : s
           );
@@ -700,10 +865,11 @@ export async function callCoarenaWithFailover({
 
           const nextCandidate = ordered[i + 1];
           if (nextCandidate && onRotationNotice) {
+            const nextProviderName = getProviderDisplayName(resolveSlotProvider(nextCandidate));
             onRotationNotice(
-              `Slot ${candidate.slotIndex} (${candidate.label}) ${
-                failureKind === 'invalid' ? 'tidak valid' : 'limit/timeout'
-              } -> otomatis beralih ke Slot ${nextCandidate.slotIndex} (${nextCandidate.label})`
+              `Slot ${candidate.slotIndex} (${resolvedProviderLabel}) ${
+                failureKind === 'invalid' ? 'tidak valid' : 'limit sementara'
+              } -> beralih ke Slot ${nextCandidate.slotIndex} (${nextProviderName})`
             );
           }
           continue;
@@ -756,7 +922,21 @@ export async function callCoarenaWithFailover({
           continue;
         }
       }
+      }
     }
+
+    if (waitRound < maxWaitRounds && consideredGroqPairs.length > 0) {
+      const soonestWait = getSoonestCooldownWaitMs(consideredGroqPairs);
+      if (soonestWait !== null && soonestWait <= GROQ_MAX_AUTO_WAIT_MS) {
+        const pauseMs = Math.min(GROQ_MAX_AUTO_WAIT_MS, soonestWait + 400);
+        onRotationNotice?.(
+          `Kuota per menit Groq padat sementara — menunggu ${Math.ceil(pauseMs / 1000)} detik lalu melanjutkan otomatis...`
+        );
+        await sleepMs(pauseMs);
+        continue;
+      }
+    }
+    break;
   }
 
   throw new Error(`Semua key/model cadangan gagal. Error terakhir: ${lastErrorMessage}`);
@@ -776,7 +956,12 @@ export async function sendCoarenaFeedback(params: {
       : undefined) || params.slots.find((s) => s.apiKey.trim() && s.status !== 'invalid');
 
   if (!slot?.apiKey.trim()) {
-    return { ok: false, error: 'Tidak ada API key aktif untuk mengirim feedback ke Coarena.' };
+    return { ok: false, error: 'Tidak ada API key aktif untuk mengirim feedback.' };
+  }
+
+  const slotProvider = resolveSlotProvider(slot);
+  if (slotProvider === 'groq' || slotProvider === 'gemini') {
+    return { ok: true };
   }
 
   const res = await fetch('/api/coarena/feedback', {
@@ -4149,8 +4334,11 @@ export async function generateStudyGuide(params: {
     }
   };
 
-  // Run multi-segment Study Guide architecture in parallel
-  const guideConcurrency = Math.min(segments.length, Math.max(1, healthyRanked.length >= 2 ? 3 : 2));
+  // Run multi-segment Study Guide architecture in parallel (gentler on Groq's 8,000 TPM rolling buckets)
+  const isAllGroq =
+    healthyRanked.length > 0 && healthyRanked.every((s) => resolveSlotProvider(s) === 'groq');
+  const maxGuideWorkers = isAllGroq ? 2 : healthyRanked.length >= 2 ? 3 : 2;
+  const guideConcurrency = Math.min(segments.length, Math.max(1, maxGuideWorkers));
   let segCursor = 0;
   await Promise.all(
     Array.from({ length: guideConcurrency }, async () => {

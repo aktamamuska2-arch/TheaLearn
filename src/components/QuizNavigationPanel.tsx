@@ -4,15 +4,18 @@ import { QuestionItem, UiLanguage } from '../types';
 import {
   buildQuizNavBarSlots,
   computeQuizNavStats,
+  countFlaggedQuestions,
   findNextPendingQuestionIndex,
   QuestionNavStatus,
 } from '../utils/questionHelpers';
+import { getQuestionFlagLabel } from '../constants/questionFlags';
 import {
   CheckCircle2,
   Circle,
   CircleDashed,
   Clock,
   Compass,
+  Flag,
   Plus,
   SkipForward,
   Star,
@@ -36,7 +39,7 @@ interface QuizNavigationPanelProps {
   onClose?: () => void;
 }
 
-type NavFilter = 'all' | 'pending' | 'wrong';
+type NavFilter = 'all' | 'pending' | 'wrong' | 'flagged';
 
 export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
   questions,
@@ -57,6 +60,7 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
   const isId = uiLang === 'id';
 
   const stats = useMemo(() => computeQuizNavStats(questions), [questions]);
+  const flaggedCount = useMemo(() => countFlaggedQuestions(questions), [questions]);
   const barProjection = useMemo(
     () => buildQuizNavBarSlots(questions, totalInBar),
     [questions, totalInBar]
@@ -76,6 +80,9 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
       }
       if (filter === 'wrong') {
         return entry.kind === 'generated' && entry.status === 'wrong';
+      }
+      if (filter === 'flagged') {
+        return entry.kind === 'generated' && Boolean(entry.question.userFlag);
       }
       return true;
     });
@@ -207,6 +214,15 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
           <span>{isId ? 'Belum' : 'Unanswered'}</span>
           <span className="font-semibold">{stats.unanswered}</span>
         </div>
+        {flaggedCount > 0 && (
+          <div className="col-span-2 flex items-center justify-between text-[#F87171] pt-0.5 border-t border-[#272A30]/70">
+            <span className="inline-flex items-center gap-1">
+              <Flag className="w-3 h-3" />
+              {isId ? 'Diflag Pengguna' : 'User Flagged'}
+            </span>
+            <span className="font-semibold">{flaggedCount}</span>
+          </div>
+        )}
       </div>
 
       {/* Interactive Filter Segmented Control */}
@@ -214,7 +230,7 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
         <button
           type="button"
           onClick={() => setFilter('all')}
-          className={`flex-1 py-1.5 px-2 rounded-md text-[11px] font-medium transition-colors ${
+          className={`flex-1 py-1.5 px-1.5 rounded-md text-[11px] font-medium transition-colors ${
             filter === 'all'
               ? 'bg-[#1E2025] text-[#F4F3EF]'
               : 'text-[#94969C] hover:text-[#D4D3CE]'
@@ -225,7 +241,7 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
         <button
           type="button"
           onClick={() => setFilter('pending')}
-          className={`flex-1 py-1.5 px-2 rounded-md text-[11px] font-medium transition-colors ${
+          className={`flex-1 py-1.5 px-1.5 rounded-md text-[11px] font-medium transition-colors ${
             filter === 'pending'
               ? 'bg-[#1E2025] text-[#E8A838]'
               : 'text-[#94969C] hover:text-[#D4D3CE]'
@@ -238,7 +254,7 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
         <button
           type="button"
           onClick={() => setFilter('wrong')}
-          className={`flex-1 py-1.5 px-2 rounded-md text-[11px] font-medium transition-colors ${
+          className={`flex-1 py-1.5 px-1.5 rounded-md text-[11px] font-medium transition-colors ${
             filter === 'wrong'
               ? 'bg-[#1E2025] text-[#F87171]'
               : 'text-[#94969C] hover:text-[#D4D3CE]'
@@ -246,6 +262,21 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
         >
           {isId ? `Salah (${stats.wrong})` : `Wrong (${stats.wrong})`}
         </button>
+        {flaggedCount > 0 && (
+          <button
+            type="button"
+            onClick={() => setFilter('flagged')}
+            className={`py-1.5 px-2 rounded-md text-[11px] font-medium transition-colors inline-flex items-center gap-1 ${
+              filter === 'flagged'
+                ? 'bg-[#261214] text-[#F87171]'
+                : 'text-[#94969C] hover:text-[#F87171]'
+            }`}
+            title={isId ? 'Filter soal yang diflag' : 'Filter flagged questions'}
+          >
+            <Flag className="w-3 h-3" />
+            <span>{flaggedCount}</span>
+          </button>
+        )}
       </div>
 
       {/* Full Star-Bar Numbered Question Tile Grid (p-1.5 clears outer 3px ring offset on col 1 & col 5) */}
@@ -291,10 +322,12 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
                   type="button"
                   onClick={() => onSelectIndex(idx)}
                   aria-label={`${isId ? 'Soal' : 'Question'} ${idx + 1}: ${statusText}${
-                    isCurrent ? (isId ? ' (Sedang dibuka)' : ' (Current)') : ''
-                  }`}
+                    q.userFlag ? ` (${getQuestionFlagLabel(q.userFlag.reason, uiLang)})` : ''
+                  }${isCurrent ? (isId ? ' (Sedang dibuka)' : ' (Current)') : ''}`}
                   aria-current={isCurrent ? 'step' : undefined}
-                  title={`#${idx + 1} · ${statusText}${q.isRemedial ? ' · Remedial' : ''}`}
+                  title={`#${idx + 1} · ${statusText}${q.isRemedial ? ' · Remedial' : ''}${
+                    q.userFlag ? ` · Flag: ${getQuestionFlagLabel(q.userFlag.reason, uiLang)}` : ''
+                  }`}
                   className={`relative h-11 rounded-lg border flex flex-col items-center justify-center gap-0.5 transition-all cursor-pointer select-none ${
                     style.tile
                   } ${
@@ -303,6 +336,12 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
                       : ''
                   }`}
                 >
+                  {q.userFlag && (
+                    <Flag
+                      className="absolute top-0.5 left-1 w-2.5 h-2.5 text-[#F87171] fill-[#F87171]"
+                      aria-hidden="true"
+                    />
+                  )}
                   {q.isRemedial && (
                     <span
                       className="absolute top-0.5 right-1 text-[9px] font-mono font-bold text-[#FBBF24]"

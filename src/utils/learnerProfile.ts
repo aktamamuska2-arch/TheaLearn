@@ -4,6 +4,7 @@ import {
   StudyGuideChecklistItem,
   StudySet,
 } from '../types';
+import { QUESTION_FLAG_OPTIONS } from '../constants/questionFlags';
 import { isQuestionAnswered, isQuestionCorrect } from './questionHelpers';
 
 /**
@@ -77,13 +78,21 @@ export function buildLearnerAdaptiveProfile(
     .map((f) => f.front.trim())
     .filter(Boolean);
 
-  // Negative user ratings as concrete anti-patterns for Question Builder
+  // Negative user ratings & explicit user flags as concrete anti-patterns for Question Builder
   const downvotedSet = new Set<string>();
+  const flaggedIssues: NonNullable<LearnerAdaptiveProfile['flaggedIssues']> = [];
   for (const q of [...studySet.questions].reverse()) {
-    if (q.userRating === 'down' && q.question?.trim()) {
+    if (q.userFlag && flaggedIssues.length < 5) {
+      flaggedIssues.push({
+        reason: q.userFlag.reason,
+        note: q.userFlag.note,
+        questionPreview: (q.question || '').trim().slice(0, 120),
+      });
+    }
+    if (q.userRating === 'down' && q.question?.trim() && downvotedSet.size < 5) {
       downvotedSet.add(q.question.trim().slice(0, 120));
     }
-    if (downvotedSet.size >= 5) break;
+    if (downvotedSet.size >= 5 && flaggedIssues.length >= 5) break;
   }
   if (downvotedSet.size < 5 && Array.isArray(feedbackLogs)) {
     for (const log of feedbackLogs) {
@@ -134,6 +143,7 @@ export function buildLearnerAdaptiveProfile(
     feynmanGaps,
     strugglingFlashcardFronts,
     downvotedQuestionPreviews: Array.from(downvotedSet),
+    flaggedIssues,
     correctStreak,
     wrongStreak,
     pacingDirective,
@@ -255,6 +265,17 @@ export function formatLearnerProfilePromptBlock(
         `USER DOWNVOTED ANTI-PATTERNS (NEVER imitate phrasing, ambiguity, or style of these rejected questions):\n${profile.downvotedQuestionPreviews
           .map((p, idx) => `${idx + 1}. "${p}"`)
           .join('\n')}`
+      );
+    }
+    if (profile.flaggedIssues && profile.flaggedIssues.length > 0) {
+      const hintLines = profile.flaggedIssues.map((issue, idx) => {
+        const meta = QUESTION_FLAG_OPTIONS.find((o) => o.id === issue.reason);
+        const hint = meta?.aiHint || '';
+        const noteText = issue.note ? ` | Note: "${issue.note}"` : '';
+        return `${idx + 1}. [${meta?.labelEn || issue.reason}]${noteText} (${hint}) — Question: "${issue.questionPreview}"`;
+      });
+      blocks.push(
+        `USER-FLAGGED QUALITY ISSUES (HIGHEST AUTHORITY — DO NOT REPEAT THESE BUGS):\n${hintLines.join('\n')}`
       );
     }
   }

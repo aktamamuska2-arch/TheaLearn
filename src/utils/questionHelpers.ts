@@ -607,21 +607,32 @@ export function findNextPendingQuestionIndex(
   if (questions.length === 0) return -1;
   const n = questions.length;
 
-  // 1. Prefer unanswered & unskipped forward from currentIndex
+  // 1. Prefer unanswered, unskipped, unflagged forward from currentIndex
   for (let offset = 1; offset < n; offset++) {
     const idx = (currentIndex + offset) % n;
     const q = questions[idx];
-    if (!isQuestionAnswered(q) && !q.isSkipped) return idx;
+    if (!isQuestionAnswered(q) && !q.isSkipped && !q.userFlag) return idx;
   }
 
-  // 2. Otherwise jump to next skipped question forward
+  // 2. Otherwise jump to next skipped (unflagged) question forward
   for (let offset = 1; offset < n; offset++) {
     const idx = (currentIndex + offset) % n;
     const q = questions[idx];
-    if (!isQuestionAnswered(q) && q.isSkipped) return idx;
+    if (!isQuestionAnswered(q) && q.isSkipped && !q.userFlag) return idx;
+  }
+
+  // 3. Fallback to any remaining unanswered (even if flagged) other than current
+  for (let offset = 1; offset < n; offset++) {
+    const idx = (currentIndex + offset) % n;
+    const q = questions[idx];
+    if (!isQuestionAnswered(q)) return idx;
   }
 
   return -1;
+}
+
+export function countFlaggedQuestions(questions: QuestionItem[]): number {
+  return questions.reduce((acc, q) => acc + (q.userFlag ? 1 : 0), 0);
 }
 
 export interface QuizNavStats {

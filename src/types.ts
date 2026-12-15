@@ -233,12 +233,15 @@ export interface VariabilityIndicator {
   minRecommendedLikert: LikertLevel;
 }
 
+export type AiProvider = 'coarena' | 'groq' | 'gemini';
+
 export type ApiKeyStatus = 'empty' | 'ready' | 'active' | 'exhausted' | 'invalid';
 
 export interface ApiKeySlot {
   slotIndex: number; // 1 to 6
   label: string;
   apiKey: string;
+  provider?: AiProvider;
   status: ApiKeyStatus;
   lastError?: string;
   lastUsedAt?: number;
@@ -248,6 +251,7 @@ export interface ApiKeySlot {
 
 export interface CoarenaModel {
   id: string;
+  provider?: AiProvider;
   object?: string;
   owned_by?: string;
   created?: number;
@@ -522,6 +526,7 @@ export interface QuestionItem {
   answeredAt?: number;
   isSkipped?: boolean;
   skippedAt?: number;
+  userFlag?: QuestionUserFlag | null;
   isRemedial?: boolean;
   remedialOfId?: string;
   coveredChecklistIds?: string[];
@@ -534,6 +539,22 @@ export interface QuestionItem {
   modelThinking?: string;
   verificationDerivation?: string;
   auditSummary?: QuestionAuditSummary;
+}
+
+export type QuestionFlagReason =
+  | 'katex_unreadable'
+  | 'wrong_answer_key'
+  | 'off_topic_irrelevant'
+  | 'ambiguous_broken_logic'
+  | 'broken_visual_or_media'
+  | 'typo_or_language'
+  | 'other';
+
+export interface QuestionUserFlag {
+  reason: QuestionFlagReason;
+  note?: string;
+  flaggedAt: number;
+  flaggedInMode?: 'smart_study' | 'test';
 }
 
 export type CriticVerdict = 'pass' | 'revise' | 'reject' | 'unverified';
@@ -1039,6 +1060,11 @@ export interface LearnerAdaptiveProfile {
   }>;
   strugglingFlashcardFronts: string[];
   downvotedQuestionPreviews: string[];
+  flaggedIssues?: Array<{
+    reason: QuestionFlagReason;
+    note?: string;
+    questionPreview: string;
+  }>;
   correctStreak: number;
   wrongStreak: number;
   pacingDirective: 'stretch_challenge' | 'reinforce_scaffold' | 'balanced';

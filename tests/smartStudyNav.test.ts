@@ -154,3 +154,70 @@ test('buildQuizNavBarSlots projects full 20+ dynamic Star Bar slots alongside 5-
   assert.equal(projOverflow.slots.every((s) => s.kind === 'generated'), true);
 });
 
+import { countFlaggedQuestions } from '../src/utils/questionHelpers';
+import {
+  buildLearnerAdaptiveProfile,
+  formatLearnerProfilePromptBlock,
+} from '../src/utils/learnerProfile';
+import type { StudySet } from '../src/types';
+
+test('findNextPendingQuestionIndex skips user-flagged broken questions before clean pending ones', () => {
+  const qs: QuestionItem[] = [
+    makeQ('q1', {
+      userFlag: { reason: 'katex_unreadable', flaggedAt: 1000, flaggedInMode: 'smart_study' },
+    }),
+    makeQ('q2', {
+      userFlag: { reason: 'wrong_answer_key', flaggedAt: 1100, flaggedInMode: 'smart_study' },
+    }),
+    makeQ('q3'), // Clean unanswered question
+  ];
+
+  assert.equal(countFlaggedQuestions(qs), 2);
+  // From q1 (just flagged), it should jump past flagged q2 directly to clean q3 (index 2)
+  assert.equal(findNextPendingQuestionIndex(qs, 0), 2);
+});
+
+test('buildLearnerAdaptiveProfile propagates userFlag issues into AI prompt guidance', () => {
+  const studySet: StudySet = {
+    id: 'set-flag-test',
+    title: 'Kalkulus Dasar',
+    promptTopic: 'Limit & Turunan',
+    language: 'id',
+    materials: [],
+    questions: [
+      makeQ('q1', {
+        question: 'Hitung nilai $\\frac{1}{0}$ dengan KaTeX rusak',
+        userFlag: {
+          reason: 'katex_unreadable',
+          note: 'Tag $ terpotong dan simbol pecahan tidak terbaca',
+          flaggedAt: Date.now(),
+          flaggedInMode: 'smart_study',
+        },
+      }),
+    ],
+    flashcards: [],
+    studyGuide: null,
+    mindMap: null,
+    mistakes: [],
+    weakSpotAnalysis: null,
+    level: 1,
+    xpPercent: 0,
+    masteryStars: 0,
+    barCompleted: 0,
+    barBaseTarget: 20,
+    barRemedialAdded: 0,
+    likertLevel: 3,
+    enabledIndicators: [],
+    updatedAt: Date.now(),
+  };
+
+  const profile = buildLearnerAdaptiveProfile(studySet);
+  assert.equal(profile.flaggedIssues?.length, 1);
+  assert.equal(profile.flaggedIssues?.[0].reason, 'katex_unreadable');
+
+  const promptBlock = formatLearnerProfilePromptBlock(profile);
+  assert.ok(promptBlock.includes('USER-FLAGGED QUALITY ISSUES'));
+  assert.ok(promptBlock.includes('Tag $ terpotong'));
+});
+
+
