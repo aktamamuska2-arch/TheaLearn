@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ApiKeySlot,
   Calculus3DSpec,
@@ -19,6 +19,7 @@ import { Calculus3DVisualPanel } from './Calculus3DVisualPanel';
 import { MatrixVisualPanel } from './MatrixVisualPanel';
 import { FeynmanCoachPanel } from './FeynmanCoachPanel';
 import { generateCalculus3DFromPrompt, generateGraphFromPrompt } from '../services/coarenaService';
+import { isAbortError } from '../utils/abort';
 import { determinant } from '../utils/matrixEngine';
 import {
   AlertTriangle,
@@ -347,6 +348,16 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
   const [collapsedExamples, setCollapsedExamples] = useState<Record<string, boolean>>({});
   const [openFeynmanBySection, setOpenFeynmanBySection] = useState<Record<number, boolean>>({});
 
+  const handleNavigateToSection = (sectionIndex: number) => {
+    setSubTab('guide');
+    setTimeout(() => {
+      const el = document.getElementById(`guide-section-${sectionIndex}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 100);
+  };
+
   // AI Graph Lab state
   const [labMode, setLabMode] = useState<'scientific_graph' | 'calculus_3d' | 'matrix_sandbox'>('scientific_graph');
   const [graphPrompt, setGraphPrompt] = useState('');
@@ -361,6 +372,14 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
     [1, 1],
     [0, 1],
   ]);
+  const visualLabAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      visualLabAbortRef.current?.abort();
+      visualLabAbortRef.current = null;
+    };
+  }, [studySet.id]);
 
   const isId = uiLang === 'id';
   const guide = studySet.studyGuide;
@@ -458,6 +477,10 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
   const handleGenerateGraph = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!graphPrompt.trim() || isGraphLoading) return;
+    visualLabAbortRef.current?.abort();
+    const controller = new AbortController();
+    visualLabAbortRef.current = controller;
+
     setGraphError(null);
     setIsGraphLoading(true);
     try {
@@ -468,21 +491,31 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
         activeSlotIndex,
         model: selectedModel,
         slotModelOverrides,
+        signal: controller.signal,
         onSlotsChange,
         onActiveSlotChange,
         onRotationNotice,
       });
+      if (controller.signal.aborted) return;
       setLabGraph(spec);
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       setGraphError(err instanceof Error ? err.message : 'Gagal membuat grafik.');
     } finally {
-      setIsGraphLoading(false);
+      if (visualLabAbortRef.current === controller) {
+        visualLabAbortRef.current = null;
+        setIsGraphLoading(false);
+      }
     }
   };
 
   const handleGenerateCalc3D = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!calc3DPrompt.trim() || isCalc3DLoading) return;
+    visualLabAbortRef.current?.abort();
+    const controller = new AbortController();
+    visualLabAbortRef.current = controller;
+
     setCalc3DError(null);
     setIsCalc3DLoading(true);
     try {
@@ -493,15 +526,21 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
         activeSlotIndex,
         model: selectedModel,
         slotModelOverrides,
+        signal: controller.signal,
         onSlotsChange,
         onActiveSlotChange,
         onRotationNotice,
       });
+      if (controller.signal.aborted) return;
       setLab3D(spec);
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       setCalc3DError(err instanceof Error ? err.message : 'Gagal membuat visualisasi 3D.');
     } finally {
-      setIsCalc3DLoading(false);
+      if (visualLabAbortRef.current === controller) {
+        visualLabAbortRef.current = null;
+        setIsCalc3DLoading(false);
+      }
     }
   };
 
@@ -934,6 +973,40 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                               )}
                             </div>
                           )}
+
+                          {/* Knowledge Graph Concept Grounding */}
+                          {section.conceptIds && section.conceptIds.length > 0 && studySet.knowledgeGraph && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                              <span className="text-[11px] font-mono text-[#E8A838] flex items-center gap-1">
+                                <Network className="w-3 h-3" />
+                                {isId ? 'Konsep KG:' : 'KG Concepts:'}
+                              </span>
+                              {section.conceptIds.map((cId) => {
+                                const kn = studySet.knowledgeGraph?.nodes.find((n) => n.id === cId);
+                                if (!kn) return null;
+                                return (
+                                  <span
+                                    key={cId}
+                                    className="px-2 py-0.5 rounded bg-[#0E0F11] border border-[#272A30] text-[11px] font-mono text-[#D4D3CE]"
+                                    title={kn.summary}
+                                  >
+                                    {kn.label}
+                                  </span>
+                                );
+                              })}
+                              {section.prerequisiteIds && section.prerequisiteIds.length > 0 && (
+                                <span className="text-[10px] font-mono text-[#34D399]">
+                                  (↳ {isId ? 'Prasyarat' : 'Prereq'}:{' '}
+                                  {section.prerequisiteIds
+                                    .map((pId) => studySet.knowledgeGraph?.nodes.find((n) => n.id === pId)?.label)
+                                    .filter(Boolean)
+                                    .slice(0, 2)
+                                    .join(', ')}
+                                  )
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -947,6 +1020,12 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                                   sourceMaterialId: section.sourceMaterialId,
                                   sourcePageNumber: section.sourcePageNumber,
                                   sourceExcerpt: section.sourceExcerpt,
+                                  conceptId: section.conceptIds?.[0],
+                                  conceptLabel: section.title,
+                                  relatedSectionIndex: sIdx,
+                                  prerequisiteLabels: section.prerequisiteIds
+                                    ?.map((pId) => studySet.knowledgeGraph?.nodes.find((n) => n.id === pId)?.label)
+                                    .filter((lbl): lbl is string => Boolean(lbl)),
                                   keywords: [section.title, ...section.keyPoints.slice(0, 2)],
                                 })
                               }
@@ -1265,10 +1344,13 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
       {subTab === 'mindmap' && (
         <MindMapView
           mindMap={studySet.mindMap}
+          knowledgeGraph={studySet.knowledgeGraph}
           uiLang={uiLang}
           isGenerating={isGeneratingMindMap}
           onGenerateMindMap={onGenerateMindMap}
           onDrillConcept={onDrillMindMapNode}
+          onNavigateToStudyGuideSection={handleNavigateToSection}
+          onOpenGrounding={onOpenGrounding}
         />
       )}
 

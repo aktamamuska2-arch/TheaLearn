@@ -714,6 +714,10 @@ export interface QuestionItem {
   sourcePageNumber?: number;
   sourceExcerpt?: string;
   isLocalFallback?: boolean;
+  targetConceptIds?: string[];
+  prerequisiteConceptIds?: string[];
+  relatedSectionIndices?: number[];
+  evidenceIds?: string[];
   reasoningScratchpad?: string;
   modelThinking?: string;
   verificationDerivation?: string;
@@ -825,6 +829,9 @@ export interface StudyGuideSection {
   commonPitfalls?: StudyGuidePitfall[];
   synthesisNote?: string;
   glossary: GlossaryTerm[];
+  conceptIds?: string[];
+  prerequisiteIds?: string[];
+  evidenceIds?: string[];
   visualGraph?: ScientificGraphSpec;
   calculus3D?: Calculus3DSpec;
   matrixVisual?: MatrixVisualSpec;
@@ -869,18 +876,152 @@ export interface StudyGuideData {
   isLocalFallback?: boolean;
 }
 
+export type KnowledgeEntityType =
+  | 'domain'
+  | 'subject'
+  | 'chapter'
+  | 'section'
+  | 'subsection'
+  | 'concept'
+  | 'subconcept'
+  | 'principle'
+  | 'formula'
+  | 'procedure'
+  | 'phenomenon';
+
+export type KnowledgeRelationshipType =
+  | 'IS_A'
+  | 'PART_OF'
+  | 'PREREQUISITE_OF'
+  | 'DEPENDS_ON'
+  | 'CAUSES'
+  | 'CONTRASTS_WITH'
+  | 'RELATED_TO'
+  | 'APPLIED_IN'
+  | 'DERIVED_FROM'
+  | 'EXPLAINS';
+
+export type KnowledgeLayer = 'hierarchy' | 'conceptual' | 'learning_dependency' | 'evidence';
+
+export type ExtractionMethod = 'direct' | 'inferred';
+
+export interface KnowledgeEvidence {
+  id: string;
+  kind:
+    | 'definition'
+    | 'fact'
+    | 'formula'
+    | 'equation'
+    | 'principle'
+    | 'procedure'
+    | 'example'
+    | 'exception'
+    | 'explanation';
+  title: string;
+  content: string;
+  sourceMaterialId?: string;
+  sourceMaterialTitle?: string;
+  sourcePageNumber?: number;
+  sourceExcerpt?: string;
+  extractionMethod: ExtractionMethod;
+  confidence: number; // 0..1
+  verified: boolean;
+}
+
+export interface KnowledgeNode {
+  id: string; // stable identifier e.g. "kg_c_chain_rule"
+  label: string;
+  layer: KnowledgeLayer;
+  entityType: KnowledgeEntityType;
+  summary: string;
+  detailedDescription?: string;
+  chapterTitle?: string;
+  sectionTitle?: string;
+  stage: number; // 0..4 left-to-right cognitive depth
+  keywords: string[];
+  evidenceIds: string[];
+  sourceMaterialId?: string;
+  sourcePageNumber?: number;
+  sourceExcerpt?: string;
+  extractionMethod: ExtractionMethod;
+  confidence: number;
+  masteryScore?: number; // 0..100
+  misconceptionNotes?: string[];
+  relatedStudyGuideSectionIndex?: number;
+}
+
+export interface KnowledgeEdge {
+  id: string;
+  from: string; // node id
+  to: string; // node id
+  relationType: KnowledgeRelationshipType;
+  layer: KnowledgeLayer;
+  label?: string;
+  description?: string;
+  pedagogicalWeight?: number; // 1..5 for learning order
+  evidenceIds?: string[];
+  sourceExcerpt?: string;
+  extractionMethod: ExtractionMethod;
+  confidence: number;
+}
+
+export interface KnowledgeGraphCoverageAudit {
+  overallStatus: 'pass' | 'reconciled' | 'unverified';
+  auditedAt: number;
+  auditorSlot?: number;
+  auditorModel?: string;
+  missingConceptsDetected: string[];
+  missingRelationshipsDetected: string[];
+  unsupportedRelationshipsRemoved: string[];
+  reconciledIssues: string[];
+  coverageScorePercent: number; // 0..100
+  notes?: string;
+}
+
+export interface KnowledgeGraphOutline {
+  id: string;
+  title: string;
+  pageStart: number;
+  pageEnd: number;
+  nodeIds: string[];
+}
+
+export interface KnowledgeGraphData {
+  id: string;
+  title: string;
+  subjectFocus?: SubjectFocus;
+  rootNodeId: string;
+  nodes: KnowledgeNode[];
+  edges: KnowledgeEdge[];
+  evidence: KnowledgeEvidence[];
+  hierarchyOutlines?: KnowledgeGraphOutline[];
+  coverageAudit?: KnowledgeGraphCoverageAudit;
+  generatedAt: number;
+  updatedAt: number;
+  modelId?: string;
+  isLocalFallback?: boolean;
+}
+
 export interface MindMapNode {
   id: string;
   label: string;
   category?: string;
   summary: string;
   stage?: number;
+  kgNodeId?: string;
+  entityType?: KnowledgeEntityType;
+  layer?: KnowledgeLayer;
+  evidenceCount?: number;
+  prerequisiteIds?: string[];
+  studyGuideSectionIndex?: number;
 }
 
 export interface MindMapEdge {
   from: string;
   to: string;
   label?: string;
+  relationType?: KnowledgeRelationshipType;
+  layer?: KnowledgeLayer;
 }
 
 export interface MindMapData {
@@ -890,6 +1031,7 @@ export interface MindMapData {
   edges: MindMapEdge[];
   generatedAt: number;
   modelId?: string;
+  kgGraphId?: string;
 }
 
 export interface MistakeRecord {
@@ -948,6 +1090,7 @@ export interface StudySet {
   flashcards: FlashcardItem[];
   studyGuide: StudyGuideData | null;
   mindMap: MindMapData | null;
+  knowledgeGraph?: KnowledgeGraphData | null;
   mistakes: MistakeRecord[];
   weakSpotAnalysis: WeakSpotAnalysis | null;
   level: number;
@@ -1220,6 +1363,26 @@ export interface GroundingRequest {
   sourcePageNumber?: number;
   sourceExcerpt?: string;
   keywords?: string[];
+  conceptId?: string;
+  conceptLabel?: string;
+  relatedSectionIndex?: number;
+  evidenceIds?: string[];
+  prerequisiteLabels?: string[];
+}
+
+export interface ConceptMasteryRecord {
+  score: number; // 0..100
+  attempts: number;
+  correctCount: number;
+  lastTestedAt: number;
+}
+
+export interface RootPrerequisiteGap {
+  conceptId: string;
+  conceptLabel: string;
+  failedPrerequisiteId: string;
+  failedPrerequisiteLabel: string;
+  reason: string;
 }
 
 export interface LearnerAdaptiveProfile {
@@ -1242,5 +1405,8 @@ export interface LearnerAdaptiveProfile {
   wrongStreak: number;
   pacingDirective: 'stretch_challenge' | 'reinforce_scaffold' | 'balanced';
   pacingRationale: string;
+  conceptMastery?: Record<string, ConceptMasteryRecord>;
+  rootPrerequisiteGaps?: RootPrerequisiteGap[];
 }
+
 

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ApiKeySlot,
@@ -19,6 +19,7 @@ import { VARIABILITY_INDICATORS } from '../constants/variability';
 import { computeMaterialFingerprint } from '../utils/storage';
 import { computeOverallAuditStatus } from '../utils/questionAudit';
 import { sanitizeAndLintQuestion } from '../utils/questionLayoutLinter';
+import { resolveQuestionKnowledgeContext } from '../utils/knowledgeGraph';
 import {
   computeQuizNavStats,
   getQuestionStatus,
@@ -42,8 +43,10 @@ import { FeynmanCoachPanel } from './FeynmanCoachPanel';
 import { QuestionFlagModal } from './QuestionFlagModal';
 import { QuizNavigationPanel } from './QuizNavigationPanel';
 import { askLearnMoreTutor } from '../services/coarenaService';
+import { isAbortError } from '../utils/abort';
 import {
   Award,
+  BookOpen,
   BookOpenCheck,
   Check,
   ChevronDown,
@@ -58,6 +61,7 @@ import {
   Languages,
   Lightbulb,
   Loader2,
+  Network,
   Play,
   Plus,
   RefreshCw,
@@ -108,6 +112,7 @@ interface SmartStudyViewProps {
   onFeedbackTutorReply: (requestId: string, rating: 'up' | 'down') => Promise<void>;
   onDismissCelebration: () => void;
   onOpenGrounding?: (req: GroundingRequest) => void;
+  onOpenStudyGuideSection?: (sectionIndex: number) => void;
   onSaveFeynmanSession?: (sessionKey: string, session: FeynmanSession) => void;
 }
 
@@ -141,6 +146,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   onFeedbackTutorReply,
   onDismissCelebration,
   onOpenGrounding,
+  onOpenStudyGuideSection,
   onSaveFeynmanSession,
   onFlagQuestion,
 }) => {
@@ -173,6 +179,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
     () => (rawActiveQuestion ? sanitizeAndLintQuestion(rawActiveQuestion).question : undefined),
     [rawActiveQuestion]
   );
+
+  const tutorAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    return () => {
+      tutorAbortRef.current?.abort();
+      tutorAbortRef.current = null;
+    };
+  }, [studySet.id, activeQuestion?.id]);
 
   const barBase = studySet.barBaseTarget || 20;
   const barRemedial = studySet.barRemedialAdded || 0;
@@ -220,6 +234,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
       const hasKey = slots.some((s) => s.apiKey.trim().length > 0);
       if (!hasKey) return;
 
+      tutorAbortRef.current?.abort();
+      const controller = new AbortController();
+      tutorAbortRef.current = controller;
+
       setIsTutorLoading(true);
       try {
         const prompt = isId
@@ -234,10 +252,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
           activeSlotIndex,
           model: selectedModel,
           slotModelOverrides,
+          signal: controller.signal,
           onSlotsChange,
           onActiveSlotChange,
           onRotationNotice,
         });
+        if (controller.signal.aborted) return;
         setTutorByQuestion((prev) => ({
           ...prev,
           [activeQuestion.id]: [
@@ -254,6 +274,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
           ],
         }));
       } catch (err) {
+        if (isAbortError(err, controller.signal)) return;
         setTutorByQuestion((prev) => ({
           ...prev,
           [activeQuestion.id]: [
@@ -266,7 +287,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
           ],
         }));
       } finally {
-        setIsTutorLoading(false);
+        if (tutorAbortRef.current === controller) {
+          tutorAbortRef.current = null;
+          setIsTutorLoading(false);
+        }
       }
     }
   };
@@ -274,6 +298,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   const sendTutorPromptText = async (rawText: string) => {
     if (!activeQuestion || !rawText.trim() || isTutorLoading) return;
     const text = rawText.trim();
+
+    tutorAbortRef.current?.abort();
+    const controller = new AbortController();
+    tutorAbortRef.current = controller;
 
     const currentHistory = tutorByQuestion[activeQuestion.id] ?? [];
     const userMsg: TutorMessage = {
@@ -297,10 +325,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
         activeSlotIndex,
         model: selectedModel,
         slotModelOverrides,
+        signal: controller.signal,
         onSlotsChange,
         onActiveSlotChange,
         onRotationNotice,
       });
+
+      if (controller.signal.aborted) return;
 
       setTutorByQuestion((prev) => ({
         ...prev,
@@ -319,6 +350,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
         ],
       }));
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       setTutorByQuestion((prev) => ({
         ...prev,
         [activeQuestion.id]: [
@@ -332,7 +364,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
         ],
       }));
     } finally {
-      setIsTutorLoading(false);
+      if (tutorAbortRef.current === controller) {
+        tutorAbortRef.current = null;
+        setIsTutorLoading(false);
+      }
     }
   };
 
@@ -1001,7 +1036,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                         {studySet.materials.length > 0 && onOpenGrounding && (
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              const kgCtx = resolveQuestionKnowledgeContext(studySet, activeQuestion);
                               onOpenGrounding({
                                 title: activeQuestion.question.slice(0, 80),
                                 queryText: activeQuestion.question,
@@ -1012,8 +1048,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                                   activeQuestion.question,
                                   ...(activeQuestion.coveredChecklistLabels || []),
                                 ],
-                              })
-                            }
+                                ...kgCtx,
+                              });
+                            }}
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[11px] font-sans font-medium text-[#E8A838] transition-colors"
                             title={
                               isId
@@ -1515,6 +1552,47 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                     </ul>
                   </div>
 
+                  {(() => {
+                    const kgCtx = resolveQuestionKnowledgeContext(studySet, activeQuestion);
+                    if (!kgCtx.conceptLabel && kgCtx.relatedSectionIndex === undefined && !kgCtx.prerequisiteLabels?.length) {
+                      return null;
+                    }
+                    return (
+                      <div className="rounded-lg bg-[#0E0F11]/90 border border-[#272A30] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-mono text-[#E8A838] font-semibold">
+                            <Network className="w-3.5 h-3.5" />
+                            {isId ? 'Konsep KG:' : 'KG Concept:'}
+                          </span>
+                          {kgCtx.conceptLabel && (
+                            <span className="px-2 py-0.5 rounded bg-[#17191C] border border-[#E8A838]/40 text-[#F4F3EF] font-medium">
+                              {kgCtx.conceptLabel}
+                            </span>
+                          )}
+                          {kgCtx.prerequisiteLabels && kgCtx.prerequisiteLabels.length > 0 && (
+                            <span className="text-[11px] text-[#34D399]">
+                              {isId ? 'Prasyarat:' : 'Prereq:'} {kgCtx.prerequisiteLabels.join(' · ')}
+                            </span>
+                          )}
+                        </div>
+                        {kgCtx.relatedSectionIndex !== undefined && onOpenStudyGuideSection && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenStudyGuideSection(kgCtx.relatedSectionIndex!)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#34D399]/50 text-[11px] font-medium text-[#34D399] transition-colors"
+                          >
+                            <BookOpen className="w-3 h-3" />
+                            <span>
+                              {isId
+                                ? `Study Guide #${kgCtx.relatedSectionIndex + 1}`
+                                : `Study Guide #${kgCtx.relatedSectionIndex + 1}`}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
                     <button
                       type="button"
@@ -1546,7 +1624,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                     {studySet.materials.length > 0 && onOpenGrounding && (
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          const kgCtx = resolveQuestionKnowledgeContext(studySet, activeQuestion);
                           onOpenGrounding({
                             title: activeQuestion.question.slice(0, 80),
                             queryText: activeQuestion.question,
@@ -1558,12 +1637,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                               ...(activeQuestion.coveredChecklistLabels || []),
                               ...activeQuestion.explanationBullets.slice(0, 1),
                             ],
-                          })
-                        }
+                            ...kgCtx,
+                          });
+                        }}
                         className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[#E8A838] text-xs font-semibold transition-colors"
                       >
                         <FileSearch className="w-3.5 h-3.5" />
-                        <span>{isId ? 'Cek di Halaman Materi' : 'Check Source Page'}</span>
+                        <span>{isId ? 'Lihat Asal Soal & Materi' : 'Check Source & Context'}</span>
                       </button>
                     )}
                   </div>
@@ -1592,7 +1672,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                         onSaveSession={onSaveFeynmanSession}
                         onOpenGrounding={
                           onOpenGrounding
-                            ? () =>
+                            ? () => {
+                                const kgCtx = resolveQuestionKnowledgeContext(studySet, activeQuestion);
                                 onOpenGrounding({
                                   title: activeQuestion.question.slice(0, 80),
                                   queryText: activeQuestion.question,
@@ -1603,7 +1684,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                                     activeQuestion.question,
                                     ...(activeQuestion.coveredChecklistLabels || []),
                                   ],
-                                })
+                                  ...kgCtx,
+                                });
+                              }
                             : undefined
                         }
                       />

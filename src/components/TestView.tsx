@@ -5,6 +5,7 @@ import {
   ExamSession,
   FeedbackLogEntry,
   GenerationTraceEvent,
+  GroundingRequest,
   LikertLevel,
   MistakeRecord,
   QuestionItem,
@@ -31,7 +32,10 @@ import {
 } from '../utils/questionHelpers';
 import { sanitizeAndLintQuestion } from '../utils/questionLayoutLinter';
 import { computeOverallAuditStatus } from '../utils/questionAudit';
+import { resolveQuestionKnowledgeContext } from '../utils/knowledgeGraph';
 import { generateAdaptiveQuestions } from '../services/coarenaService';
+import { isAbortError } from '../utils/abort';
+import { SlotMutateFn } from '../utils/slotState';
 import { inferMisconceptionTagsForMistake } from '../constants/misconceptions';
 import { InteractiveQuestionBody } from './InteractiveQuestionBody';
 import { RichStudyText } from './RichStudyText';
@@ -46,6 +50,7 @@ import {
   BarChart3,
   Check,
   Clock,
+  FileSearch,
   Flag,
   Lightbulb,
   Loader2,
@@ -67,6 +72,7 @@ interface TestViewProps {
   feedbackLogs?: FeedbackLogEntry[];
   onEnsureArchitect?: () => void;
   onSlotsChange: (slots: ApiKeySlot[]) => void;
+  onSlotMutate?: SlotMutateFn;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice: (msg: string) => void;
   onTraceEvent?: (evt: GenerationTraceEvent) => void;
@@ -74,6 +80,7 @@ interface TestViewProps {
   onSaveExamResult: (session: ExamSession) => void;
   onRecordExamMistakes?: (mistakes: MistakeRecord[]) => void;
   onSyncQuestionFlag?: (questionId: string, flag: QuestionUserFlag | null) => void;
+  onOpenGrounding?: (req: GroundingRequest) => void;
 }
 
 export const TestView: React.FC<TestViewProps> = ({
@@ -88,6 +95,7 @@ export const TestView: React.FC<TestViewProps> = ({
   feedbackLogs,
   onEnsureArchitect,
   onSlotsChange,
+  onSlotMutate,
   onActiveSlotChange,
   onRotationNotice,
   onTraceEvent,
@@ -95,6 +103,7 @@ export const TestView: React.FC<TestViewProps> = ({
   onSaveExamResult,
   onRecordExamMistakes,
   onSyncQuestionFlag,
+  onOpenGrounding,
 }) => {
   const isId = uiLang === 'id';
 
@@ -115,6 +124,14 @@ export const TestView: React.FC<TestViewProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showFlagModal, setShowFlagModal] = useState(false);
   const finalizedSessionsRef = useRef<Set<string>>(new Set());
+  const examGenAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      examGenAbortRef.current?.abort();
+      examGenAbortRef.current = null;
+    };
+  }, [studySet.id]);
 
   const sanitizedSessionQuestions = useMemo(
     () => (session ? session.questions.map((item) => sanitizeAndLintQuestion(item).question) : []),
@@ -193,6 +210,10 @@ export const TestView: React.FC<TestViewProps> = ({
   };
 
   const handleStartExam = async () => {
+    examGenAbortRef.current?.abort();
+    const controller = new AbortController();
+    examGenAbortRef.current = controller;
+
     setErrorMsg(null);
     setIsStarting(true);
 
@@ -214,13 +235,15 @@ export const TestView: React.FC<TestViewProps> = ({
           model: selectedModel,
           slotModelOverrides,
           availableModels,
+          signal: controller.signal,
+          onSlotMutate,
           onSlotsChange,
           onActiveSlotChange,
           onRotationNotice,
           onTraceEvent,
           onLiveThinking,
           onBatchReady: (batchQuestions) => {
-            if (batchQuestions.length === 0) return;
+            if (controller.signal.aborted || batchQuestions.length === 0) return;
             if (!sessionStarted) {
               sessionStarted = true;
               const newSession: ExamSession = {
@@ -254,6 +277,8 @@ export const TestView: React.FC<TestViewProps> = ({
             }
           },
         });
+
+        if (controller.signal.aborted) return;
 
         if (!sessionStarted) {
           const newSession: ExamSession = {
@@ -306,10 +331,14 @@ export const TestView: React.FC<TestViewProps> = ({
         setActiveIdx(0);
       }
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       setErrorMsg(err instanceof Error ? err.message : 'Gagal memulai ujian.');
       setExpectedTotalCount(0);
     } finally {
-      setIsStarting(false);
+      if (examGenAbortRef.current === controller) {
+        examGenAbortRef.current = null;
+        setIsStarting(false);
+      }
     }
   };
 
@@ -1054,14 +1083,40 @@ export const TestView: React.FC<TestViewProps> = ({
                       );
                     })()}
                   </span>
-                  <span
-                    className={`inline-flex items-center gap-1 font-semibold ${
-                      isCorrect ? 'text-[#34D399]' : 'text-[#F87171]'
-                    }`}
-                  >
-                    {isCorrect ? <Check className="w-3.5 h-3.5" /> : <X className="w-3.5 h-3.5" />}
-                    {isCorrect ? (isId ? 'Benar' : 'Correct') : isId ? 'Salah' : 'Incorrect'}
-                  </span>
+                  <div className="flex items-center gap-3">
+                    {studySet.materials.length > 0 && onOpenGrounding && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const kgCtx = resolveQuestionKnowledgeContext(studySet, q);
+                          onOpenGrounding({
+                            title: q.question.slice(0, 80),
+                            queryText: q.question,
+                            sourceMaterialId: q.sourceMaterialId,
+                            sourcePageNumber: q.sourcePageNumber,
+                            sourceExcerpt: q.sourceExcerpt,
+                            keywords: [
+                              q.question,
+                              ...(q.coveredChecklistLabels || []),
+                            ],
+                            ...kgCtx,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[11px] font-sans font-medium text-[#E8A838] transition-colors"
+                      >
+                        <FileSearch className="w-3 h-3" />
+                        <span>{isId ? 'Lihat Asal Soal' : 'Source'}</span>
+                      </button>
+                    )}
+                    <span
+                      className={`inline-flex items-center gap-1 font-semibold ${
+                        isCorrect ? 'text-[#34D399]' : 'text-[#F87171]'
+                      }`}
+                    >
+                      {isCorrect ? <Check className="w-3.5 h-3.5" /> : <X className="w-3.5 h-3.5" />}
+                      {isCorrect ? (isId ? 'Benar' : 'Correct') : isId ? 'Salah' : 'Incorrect'}
+                    </span>
+                  </div>
                 </div>
                 <div className="text-sm font-semibold text-[#F4F3EF] prose-measure">
                   <RichStudyText text={q.question} terms={q.glossaryTerms} />

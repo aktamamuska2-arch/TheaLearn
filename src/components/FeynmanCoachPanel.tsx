@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ApiKeySlot,
   FeynmanDiagnosisStatus,
@@ -12,6 +12,7 @@ import {
   evaluateFeynmanExplanation,
   startFeynmanChallenge,
 } from '../services/coarenaService';
+import { isAbortError } from '../utils/abort';
 import { RichStudyText } from './RichStudyText';
 import {
   AlertTriangle,
@@ -70,13 +71,25 @@ export const FeynmanCoachPanel: React.FC<FeynmanCoachPanelProps> = ({
   const [isStarting, setIsStarting] = useState(false);
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const feynmanAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     setSession(studySet.feynmanSessions?.[sessionKey] ?? null);
   }, [sessionKey, studySet.feynmanSessions]);
 
+  useEffect(() => {
+    return () => {
+      feynmanAbortRef.current?.abort();
+      feynmanAbortRef.current = null;
+    };
+  }, [sessionKey]);
+
   const initChallenge = async (forceReset = false) => {
     if (!forceReset && session) return;
+    feynmanAbortRef.current?.abort();
+    const controller = new AbortController();
+    feynmanAbortRef.current = controller;
+
     setErrorMsg(null);
     setIsStarting(true);
     try {
@@ -88,10 +101,13 @@ export const FeynmanCoachPanel: React.FC<FeynmanCoachPanelProps> = ({
         activeSlotIndex,
         model: selectedModel,
         slotModelOverrides,
+        signal: controller.signal,
         onSlotsChange,
         onActiveSlotChange,
         onRotationNotice,
       });
+
+      if (controller.signal.aborted) return;
 
       const created: FeynmanSession = {
         id: `fey-${Date.now()}`,
@@ -115,6 +131,7 @@ export const FeynmanCoachPanel: React.FC<FeynmanCoachPanelProps> = ({
       setSession(created);
       onSaveSession(sessionKey, created);
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       setErrorMsg(
         err instanceof Error
           ? err.message
@@ -123,7 +140,10 @@ export const FeynmanCoachPanel: React.FC<FeynmanCoachPanelProps> = ({
           : 'Failed to start Feynman challenge.'
       );
     } finally {
-      setIsStarting(false);
+      if (feynmanAbortRef.current === controller) {
+        feynmanAbortRef.current = null;
+        setIsStarting(false);
+      }
     }
   };
 
@@ -162,6 +182,10 @@ export const FeynmanCoachPanel: React.FC<FeynmanCoachPanelProps> = ({
       turns: updatedTurns,
       updatedAt: Date.now(),
     };
+    feynmanAbortRef.current?.abort();
+    const controller = new AbortController();
+    feynmanAbortRef.current = controller;
+
     setSession(optimistic);
     setInput('');
     setIsEvaluating(true);
@@ -177,10 +201,13 @@ export const FeynmanCoachPanel: React.FC<FeynmanCoachPanelProps> = ({
         activeSlotIndex,
         model: selectedModel,
         slotModelOverrides,
+        signal: controller.signal,
         onSlotsChange,
         onActiveSlotChange,
         onRotationNotice,
       });
+
+      if (controller.signal.aborted) return;
 
       const aiTurn: FeynmanTurn = {
         id: `ft-a-${Date.now()}`,
@@ -198,11 +225,15 @@ export const FeynmanCoachPanel: React.FC<FeynmanCoachPanelProps> = ({
       setSession(completed);
       onSaveSession(sessionKey, completed);
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       setErrorMsg(
         err instanceof Error ? err.message : isId ? 'Gagal menganalisis penjelasan.' : 'Evaluation failed.'
       );
     } finally {
-      setIsEvaluating(false);
+      if (feynmanAbortRef.current === controller) {
+        feynmanAbortRef.current = null;
+        setIsEvaluating(false);
+      }
     }
   };
 

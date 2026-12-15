@@ -1514,6 +1514,15 @@ async function startServer() {
         ? (body.response_format as Record<string, unknown>)
         : undefined;
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 85000);
+    const onResClose = () => {
+      if (!res.writableEnded) {
+        controller.abort(new Error('client_closed'));
+      }
+    };
+    res.on('close', onResClose);
+
     if (cfg.provider === 'gemini') {
       const resolvedModel = resolveGeminiModelId(body.model);
       const { systemInstruction, input } = convertMessagesToGeminiInput(body.messages);
@@ -1533,7 +1542,7 @@ async function startServer() {
               : {}),
             store: false,
           },
-          { timeout: 85000 }
+          { signal: controller.signal, timeout: 85000 }
         );
       };
 
@@ -1572,6 +1581,10 @@ async function startServer() {
         });
         return;
       } catch (err) {
+        if (controller.signal.aborted && (controller.signal.reason as Error | undefined)?.message === 'client_closed') {
+          if (!res.writableEnded) res.end();
+          return;
+        }
         const mapped = parseGeminiSdkError(err);
         if (mapped.retryAfterSec) {
           res.setHeader('Retry-After', String(mapped.retryAfterSec));
@@ -1582,6 +1595,9 @@ async function startServer() {
           ...(mapped.retryAfterSec ? { retryAfterSec: mapped.retryAfterSec } : {}),
         });
         return;
+      } finally {
+        clearTimeout(timeoutId);
+        res.off('close', onResClose);
       }
     }
 
@@ -1600,7 +1616,7 @@ async function startServer() {
 
       const upstream = await fetch(`${cfg.baseUrl}/chat/completions`, {
         method: 'POST',
-        signal: AbortSignal.timeout(85000),
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${cfg.apiKey}`,
@@ -1651,6 +1667,10 @@ async function startServer() {
         });
       }
     } catch (error) {
+      if (controller.signal.aborted && (controller.signal.reason as Error | undefined)?.message === 'client_closed') {
+        if (!res.writableEnded) res.end();
+        return;
+      }
       const isTimeout =
         error instanceof Error &&
         (error.name === 'TimeoutError' ||
@@ -1668,6 +1688,9 @@ async function startServer() {
         },
         provider: cfg.provider,
       });
+    } finally {
+      clearTimeout(timeoutId);
+      res.off('close', onResClose);
     }
   });
 

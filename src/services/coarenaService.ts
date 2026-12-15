@@ -13,6 +13,11 @@ import {
   FeedbackLogEntry,
   FlashcardItem,
   GenerationTraceEvent,
+  KnowledgeEdge,
+  KnowledgeEvidence,
+  KnowledgeGraphCoverageAudit,
+  KnowledgeGraphData,
+  KnowledgeNode,
   LearnerAdaptiveProfile,
   LikertLevel,
   MatrixVisualSpec,
@@ -75,6 +80,7 @@ import {
   buildDocumentHierarchy,
   buildEvidenceBoundAuditContext,
   buildHierarchicalContextForPrompt,
+  DocumentChapterOutline,
 } from '../utils/documentHierarchy';
 import {
   extractThinkingFromRaw,
@@ -103,6 +109,19 @@ import {
   selectDynamicChecklistTargets,
 } from '../utils/learnerProfile';
 import { filterSemanticDuplicates } from '../utils/questionDedupe';
+import {
+  auditKnowledgeGraphCoverage,
+  buildFallbackKnowledgeGraph,
+  buildKnowledgeGraphPromptContext,
+  convertKnowledgeGraphToMindMap,
+  convertOutlinesToHierarchyOutlines,
+  findPrerequisiteAncestors,
+  generateKgEdgeId,
+  generateKgEvidenceId,
+  generateKgNodeId,
+  identifyRootPrerequisiteGap,
+  validateKnowledgeGraphIntegrity,
+} from '../utils/knowledgeGraph';
 import { computeMaterialFingerprint } from '../utils/storage';
 import {
   GEMINI_FALLBACK_MODELS,
@@ -111,6 +130,17 @@ import {
   resolveEffectiveModelForProvider,
   resolveSlotProvider,
 } from '../utils/aiProvider';
+import {
+  createAbortError,
+  isAbortError,
+  sleepWithAbort,
+  throwIfAborted,
+} from '../utils/abort';
+import {
+  createSlotCoordinator,
+  SlotMutateFn,
+  SlotPoolCoordinator,
+} from '../utils/slotState';
 
 const SLOT_COOLDOWN_MS = 45_000;
 const GROQ_MODEL_DEFAULT_COOLDOWN_MS = 12_000;
@@ -119,10 +149,6 @@ const GROQ_HEAVY_OUTPUT_MODELS: readonly string[] = [
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
 ];
-
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 const MATH_AND_STABILO_JSON_RULES = `FORMATTING RULES FOR READABILITY, MATH & KEY HIGHLIGHTS:
 1. DESMOS-STYLE LATEX MATH & MATRICES: Write every formula, fraction, root, limit, integral, exponent, or derivative in clean LaTeX wrapped inside $...$ or $$...$$ (e.g., $\\\\frac{a}{b}$, $\\\\sqrt{x}$, $\\\\lim_{x \\\\to c}$, $2 \\\\times 3$, $x^{n-1}$). CRITICAL JSON ESCAPING: inside JSON strings ALWAYS double-escape LaTeX backslashes (write "\\\\times", "\\\\frac", "\\\\begin", NOT single "\\times" which becomes a tab character). For matrices ALWAYS use \\\\begin{pmatrix} a & b \\\\\\\\ c & d \\\\end{pmatrix} (or \\\\begin{vmatrix} for determinants). FORBIDDEN: NEVER write Python/JS bracket arrays like P = [[2, 0, 1], [4, -1, 3]] or [1, 2; 3, 4], unicode superscripts (xⁿ), or flat slash fractions.
@@ -159,6 +185,9 @@ interface FailoverCallOptions {
   maxTokens?: number;
   useJsonMode?: boolean;
   stream?: boolean;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
+  _slotCoordinator?: SlotPoolCoordinator;
   onStreamUpdate?: (evt: {
     thinkingText: string;
     contentPreview: string;
@@ -335,11 +364,14 @@ async function readSseChatResponse(params: {
   response: Response;
   slotIndex: number;
   modelId: string;
+  signal?: AbortSignal;
   onStreamUpdate?: FailoverCallOptions['onStreamUpdate'];
 }): Promise<{ content: string; reasoning: string; requestId: string }> {
   if (!params.response.body) {
     throw new Error('Streaming response body tidak tersedia.');
   }
+
+  throwIfAborted(params.signal);
 
   const reader = params.response.body.getReader();
   const decoder = new TextDecoder();
@@ -348,6 +380,11 @@ async function readSseChatResponse(params: {
   let reasoning = '';
   let requestId = '';
   let lastNotifyAt = 0;
+
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  params.signal?.addEventListener('abort', onAbort, { once: true });
 
   const notifyIfReady = (force = false) => {
     if (!params.onStreamUpdate) return;
@@ -363,10 +400,12 @@ async function readSseChatResponse(params: {
     });
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    while (true) {
+      throwIfAborted(params.signal);
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
@@ -422,16 +461,21 @@ async function readSseChatResponse(params: {
           notifyIfReady(false);
         }
       } catch (err) {
+        if (isAbortError(err, params.signal)) throw err;
         if (err instanceof Error && !err.message.includes('JSON')) {
           throw err;
         }
         // Ignore partial non-JSON SSE control frames
       }
     }
-  }
+    }
 
-  notifyIfReady(true);
-  return { content, reasoning, requestId };
+    throwIfAborted(params.signal);
+    notifyIfReady(true);
+    return { content, reasoning, requestId };
+  } finally {
+    params.signal?.removeEventListener('abort', onAbort);
+  }
 }
 
 export async function callCoarenaWithFailover({
@@ -447,14 +491,27 @@ export async function callCoarenaWithFailover({
   maxTokens = 2600,
   useJsonMode = false,
   stream = false,
+  signal,
+  onSlotMutate,
+  _slotCoordinator,
   onStreamUpdate,
   onTraceEvent,
   onSlotsChange,
   onActiveSlotChange,
   onRotationNotice,
 }: FailoverCallOptions): Promise<CoarenaCallResult> {
+  throwIfAborted(signal);
+
   const refreshedSlots = refreshCooledDownSlots(slots);
-  const configured = refreshedSlots.filter((s) => s.apiKey.trim().length > 0);
+  const coordinator =
+    _slotCoordinator ??
+    createSlotCoordinator({
+      initialSlots: refreshedSlots,
+      onSlotsChange,
+      onSlotMutate,
+    });
+  const currentSlotsSnapshot = refreshCooledDownSlots(coordinator.getSlots());
+  const configured = currentSlotsSnapshot.filter((s) => s.apiKey.trim().length > 0);
   if (configured.length === 0) {
     throw new Error(
       'Belum ada API key Coarena, Groq, atau Google AI Studio yang diisi. Buka pengaturan API Keys (maks. 6 slot) untuk menambahkan minimal 1 key.'
@@ -467,7 +524,7 @@ export async function callCoarenaWithFailover({
 
   // Rank healthy slots favoring preferred slot first, then best health/speed score
   let ordered = rankHealthySlots(
-    refreshedSlots,
+    currentSlotsSnapshot,
     activeSlotIndex,
     model,
     slotModelOverrides
@@ -475,7 +532,7 @@ export async function callCoarenaWithFailover({
 
   // Soft recovery: if all non-invalid keys are currently in cooldown, try the oldest-cooldown slots
   if (ordered.length === 0) {
-    const cooldownCandidates = refreshedSlots
+    const cooldownCandidates = currentSlotsSnapshot
       .filter((s) => s.apiKey.trim().length > 0 && s.status !== 'invalid')
       .sort(
         (a, b) =>
@@ -527,17 +584,18 @@ export async function callCoarenaWithFailover({
     }
   }
 
-  let workingSlots = refreshedSlots.map((s) => ({ ...s }));
   let lastErrorMessage = 'Permintaan gagal pada penyedia AI.';
 
   // Up to 2 brief auto-wait recovery rounds when all Groq (slot, model) buckets hit short rolling TPM limits
   const maxWaitRounds = hasGroqSlot ? 2 : 0;
 
   for (let waitRound = 0; waitRound <= maxWaitRounds; waitRound++) {
+    throwIfAborted(signal);
     const attemptedPairs = new Set<string>();
     const consideredGroqPairs: Array<{ slotIndex: number; modelId: string }> = [];
 
     for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
+      throwIfAborted(signal);
       const currentBaseModel = modelChain[mIdx];
       const isFallbackModelPass = mIdx > 0;
 
@@ -602,18 +660,12 @@ export async function callCoarenaWithFailover({
           }
         }
 
+        throwIfAborted(signal);
         // Skip if this slot was just marked invalid earlier in loop
-        const latestSlotState = workingSlots.find((s) => s.slotIndex === candidate.slotIndex);
+        const latestSlotState = coordinator.getSlot(candidate.slotIndex);
         if (latestSlotState?.status === 'invalid') continue;
 
-      workingSlots = workingSlots.map((s) =>
-        s.slotIndex === candidate.slotIndex
-          ? { ...s, status: 'active', cooldownUntil: undefined }
-          : s.status === 'active'
-          ? { ...s, status: s.apiKey.trim() ? 'ready' : 'empty' }
-          : s
-      );
-      onSlotsChange(workingSlots);
+      coordinator.acquireSlot(candidate.slotIndex);
       onActiveSlotChange(candidate.slotIndex);
 
       const shouldSendJsonFormat = useJsonMode && !isJsonModeKnownUnsupported(effectiveModel);
@@ -623,6 +675,7 @@ export async function callCoarenaWithFailover({
         const endpoint = stream ? '/api/coarena/chat/stream' : '/api/coarena/chat';
         const response = await fetch(endpoint, {
           method: 'POST',
+          signal,
           headers: {
             'Content-Type': 'application/json',
             'x-coarena-key': candidate.apiKey.trim(),
@@ -649,6 +702,7 @@ export async function callCoarenaWithFailover({
             response,
             slotIndex: candidate.slotIndex,
             modelId: effectiveModel,
+            signal,
             onStreamUpdate,
           });
           const totalLatency = Date.now() - startedAt;
@@ -661,6 +715,7 @@ export async function callCoarenaWithFailover({
               ok: false,
               latencyMs: totalLatency,
             });
+            coordinator.releaseSlot(candidate.slotIndex);
             continue;
           }
 
@@ -672,19 +727,15 @@ export async function callCoarenaWithFailover({
             latencyMs: totalLatency,
           });
 
-          workingSlots = workingSlots.map((s) =>
-            s.slotIndex === candidate.slotIndex
-              ? {
-                  ...s,
-                  status: 'active',
-                  lastError: undefined,
-                  cooldownUntil: undefined,
-                  lastUsedAt: Date.now(),
-                  requestCount: (s.requestCount || 0) + 1,
-                }
-              : s
-          );
-          onSlotsChange(workingSlots);
+          coordinator.mutateSlot(candidate.slotIndex, (s) => ({
+            ...s,
+            status: 'active',
+            lastError: undefined,
+            cooldownUntil: undefined,
+            lastUsedAt: Date.now(),
+            requestCount: (s.requestCount || 0) + 1,
+          }));
+          coordinator.releaseSlot(candidate.slotIndex, { keepActiveOnSuccess: true });
 
           return {
             content: sseRes.content,
@@ -736,6 +787,7 @@ export async function callCoarenaWithFailover({
               ok: false,
               latencyMs,
             });
+            coordinator.releaseSlot(candidate.slotIndex);
             if (i < ordered.length - 1) {
               const nextCandidate = ordered[i + 1];
               onRotationNotice?.(
@@ -765,19 +817,15 @@ export async function callCoarenaWithFailover({
 
           const requestId = data?.coarenaRequestId || data?.id || '';
 
-          workingSlots = workingSlots.map((s) =>
-            s.slotIndex === candidate.slotIndex
-              ? {
-                  ...s,
-                  status: 'active',
-                  lastError: undefined,
-                  cooldownUntil: undefined,
-                  lastUsedAt: Date.now(),
-                  requestCount: (s.requestCount || 0) + 1,
-                }
-              : s
-          );
-          onSlotsChange(workingSlots);
+          coordinator.mutateSlot(candidate.slotIndex, (s) => ({
+            ...s,
+            status: 'active',
+            lastError: undefined,
+            cooldownUntil: undefined,
+            lastUsedAt: Date.now(),
+            requestCount: (s.requestCount || 0) + 1,
+          }));
+          coordinator.releaseSlot(candidate.slotIndex, { keepActiveOnSuccess: true });
 
           return {
             content,
@@ -845,23 +893,21 @@ export async function callCoarenaWithFailover({
             slotCooldownUntil = hasFreshModelOnSameAccount ? undefined : until;
           }
 
-          workingSlots = workingSlots.map((s) =>
-            s.slotIndex === candidate.slotIndex
-              ? {
-                  ...s,
-                  status:
-                    failureKind === 'invalid'
-                      ? 'invalid'
-                      : markEntireSlotExhausted
-                      ? 'exhausted'
-                      : 'ready',
-                  lastError: markEntireSlotExhausted || failureKind === 'invalid' ? errMsg : undefined,
-                  lastUsedAt: Date.now(),
-                  cooldownUntil: slotCooldownUntil,
-                }
-              : s
-          );
-          onSlotsChange(workingSlots);
+          coordinator.mutateSlot(candidate.slotIndex, (s) => ({
+            ...s,
+            status:
+              failureKind === 'invalid'
+                ? 'invalid'
+                : markEntireSlotExhausted
+                ? 'exhausted'
+                : 'ready',
+            lastError: markEntireSlotExhausted || failureKind === 'invalid' ? errMsg : undefined,
+            lastUsedAt: Date.now(),
+            cooldownUntil: slotCooldownUntil
+              ? Math.max(s.cooldownUntil ?? 0, slotCooldownUntil)
+              : undefined,
+          }));
+          coordinator.releaseSlot(candidate.slotIndex);
 
           const nextCandidate = ordered[i + 1];
           if (nextCandidate && onRotationNotice) {
@@ -875,6 +921,8 @@ export async function callCoarenaWithFailover({
           continue;
         }
 
+        coordinator.releaseSlot(candidate.slotIndex);
+
         // Model-specific 400/404/422 error -> rotate slot
         if (i < ordered.length - 1) {
           const nextCandidate = ordered[i + 1];
@@ -884,6 +932,11 @@ export async function callCoarenaWithFailover({
           continue;
         }
       } catch (err) {
+        if (isAbortError(err, signal)) {
+          coordinator.releaseSlot(candidate.slotIndex);
+          throw err instanceof Error && err.name === 'AbortError' ? err : createAbortError();
+        }
+
         const latencyMs = Date.now() - startedAt;
         const msg = err instanceof Error ? err.message : 'Network error';
         lastErrorMessage = msg;
@@ -896,21 +949,19 @@ export async function callCoarenaWithFailover({
         });
 
         if (msg.includes('mengembalikan halaman HTML bukan JSON')) {
+          coordinator.releaseSlot(candidate.slotIndex);
           throw err instanceof Error ? err : new Error(msg);
         }
 
-        workingSlots = workingSlots.map((s) =>
-          s.slotIndex === candidate.slotIndex
-            ? {
-                ...s,
-                status: 'exhausted',
-                lastError: msg,
-                lastUsedAt: Date.now(),
-                cooldownUntil: Date.now() + SLOT_COOLDOWN_MS,
-              }
-            : s
-        );
-        onSlotsChange(workingSlots);
+        const nextCooldownUntil = Date.now() + SLOT_COOLDOWN_MS;
+        coordinator.mutateSlot(candidate.slotIndex, (s) => ({
+          ...s,
+          status: 'exhausted',
+          lastError: msg,
+          lastUsedAt: Date.now(),
+          cooldownUntil: Math.max(s.cooldownUntil ?? 0, nextCooldownUntil),
+        }));
+        coordinator.releaseSlot(candidate.slotIndex);
 
         if (i < ordered.length - 1) {
           const nextCandidate = ordered[i + 1];
@@ -932,7 +983,7 @@ export async function callCoarenaWithFailover({
         onRotationNotice?.(
           `Kuota per menit Groq padat sementara — menunggu ${Math.ceil(pauseMs / 1000)} detik lalu melanjutkan otomatis...`
         );
-        await sleepMs(pauseMs);
+        await sleepWithAbort(pauseMs, signal);
         continue;
       }
     }
@@ -1001,11 +1052,16 @@ async function repairJsonWithAi<T>(params: {
   model: string;
   slotModelOverrides?: SlotModelOverrides;
   maxTokens?: number;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
+  _slotCoordinator?: SlotPoolCoordinator;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
 }): Promise<T | null> {
-  const refreshed = refreshCooledDownSlots(params.slots);
+  throwIfAborted(params.signal);
+
+  const refreshed = refreshCooledDownSlots(params._slotCoordinator?.getSlots() ?? params.slots);
   const standby =
     refreshed.find(
       (s) =>
@@ -1029,6 +1085,9 @@ async function repairJsonWithAi<T>(params: {
       temperature: 0.1,
       maxTokens: params.maxTokens ?? 3200,
       useJsonMode: true,
+      signal: params.signal,
+      onSlotMutate: params.onSlotMutate,
+      _slotCoordinator: params._slotCoordinator,
       messages: [
         {
           role: 'system',
@@ -1051,7 +1110,8 @@ async function repairJsonWithAi<T>(params: {
     });
 
     return parseJsonResilient<T>(repairRes.content);
-  } catch {
+  } catch (err) {
+    if (isAbortError(err, params.signal)) throw err;
     return null;
   }
 }
@@ -1230,6 +1290,7 @@ interface RawAiQuestion {
     cueWords?: unknown[];
   } | null;
   optionMisconceptions?: Record<string, string>;
+  targetConceptIds?: unknown[];
   sourcePageNumber?: number;
   sourceExcerpt?: string;
 }
@@ -1661,6 +1722,46 @@ function normalizeAiQuestionList(params: {
           )
         : undefined;
 
+    // Knowledge Graph Concept & Learning Dependency Grounding
+    let matchedConceptIds: string[] | undefined;
+    let matchedPrereqIds: string[] | undefined;
+    let matchedEvidenceIds: string[] | undefined;
+    let matchedSectionIndices: number[] | undefined;
+
+    if (params.studySet.knowledgeGraph?.nodes) {
+      const kg = params.studySet.knowledgeGraph;
+      const qLower = qText.toLowerCase();
+      const explicitIds = Array.isArray(raw.targetConceptIds)
+        ? (raw.targetConceptIds as unknown[]).filter(
+            (cid): cid is string => typeof cid === 'string' && kg.nodes.some((kn) => kn.id === cid)
+          )
+        : [];
+
+      const matchedNodes =
+        explicitIds.length > 0
+          ? kg.nodes.filter((kn) => explicitIds.includes(kn.id))
+          : kg.nodes.filter((kn) => {
+              const knLower = kn.label.toLowerCase();
+              return (
+                qLower.includes(knLower) ||
+                kn.keywords.some((kw) => kw.length >= 4 && qLower.includes(kw))
+              );
+            });
+
+      if (matchedNodes.length > 0) {
+        matchedConceptIds = matchedNodes.slice(0, 3).map((n) => n.id);
+        const prereqs = matchedNodes.flatMap((n) => findPrerequisiteAncestors(kg, n.id, 2));
+        matchedPrereqIds = Array.from(new Set(prereqs.map((p) => p.id)));
+        matchedEvidenceIds = Array.from(new Set(matchedNodes.flatMap((n) => n.evidenceIds)));
+        const secIdxs = matchedNodes
+          .map((n) => n.relatedStudyGuideSectionIndex)
+          .filter((sIdx): sIdx is number => typeof sIdx === 'number');
+        if (secIdxs.length > 0) {
+          matchedSectionIndices = Array.from(new Set(secIdxs));
+        }
+      }
+    }
+
     const baseQuestion: QuestionItem = {
       id: qId,
       questionType: finalType,
@@ -1718,6 +1819,10 @@ function normalizeAiQuestionList(params: {
       userRating: null,
       coveredChecklistIds: resolvedChecklistIds,
       coveredChecklistLabels: resolvedChecklistLabels,
+      targetConceptIds: matchedConceptIds,
+      prerequisiteConceptIds: matchedPrereqIds,
+      evidenceIds: matchedEvidenceIds,
+      relatedSectionIndices: matchedSectionIndices,
       sourcePageNumber:
         typeof raw.sourcePageNumber === 'number' && raw.sourcePageNumber >= 1
           ? Math.round(raw.sourcePageNumber)
@@ -1833,12 +1938,16 @@ async function generateSingleQuestionSubBatch(params: {
   model: string;
   slotModelOverrides?: SlotModelOverrides;
   availableModels?: CoarenaModel[];
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
+  _slotCoordinator?: SlotPoolCoordinator;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
   onTraceEvent?: (evt: GenerationTraceEvent) => void;
   onStreamUpdate?: FailoverCallOptions['onStreamUpdate'];
 }): Promise<{ questions: QuestionItem[]; usedSlotIndex: number; requestId: string; modelId: string }> {
+  throwIfAborted(params.signal);
   const { studySet, count, likertLevel, activeIndicators, targetChecklistItems, leanMode } = params;
   const likertMeta = getLikertMeta(likertLevel);
   const selectedIndObjs = VARIABILITY_INDICATORS.filter((v) => activeIndicators.includes(v.id));
@@ -1852,6 +1961,11 @@ async function generateSingleQuestionSubBatch(params: {
       ? `\nTARGET SYLLABUS TOPICS TO COVER:\n${targetChecklistItems
           .map((item) => `- [${item.id}] (${item.sectionTitle}) ${item.topic}`)
           .join('\n')}\nInclude "coveredChecklistIds": ["chk-..."] on each question.`
+      : '';
+
+  const kgMandate =
+    studySet.knowledgeGraph?.nodes && studySet.knowledgeGraph.nodes.length > 0
+      ? `\n\n${buildKnowledgeGraphPromptContext(studySet.knowledgeGraph, 12)}\nInclude "targetConceptIds": ["kg_..."] referencing the exact concept ID(s) each question tests.`
       : '';
 
   const adaptiveBlock = params.adaptiveDirectivesBlock?.trim()
@@ -1870,7 +1984,8 @@ async function generateSingleQuestionSubBatch(params: {
       "explanationBullets": ["Inti konsep..."],
       "glossaryTerms": [{ "term": "istilah", "definition": "definisi" }],
       "appliedIndicators": ["bloom_depth"],
-      "coveredChecklistIds": ["chk-1"]
+      "coveredChecklistIds": ["chk-1"],
+      "targetConceptIds": ["kg_c_example"]
     }
   ]
 }`
@@ -1890,6 +2005,7 @@ async function generateSingleQuestionSubBatch(params: {
       "glossaryTerms": [{ "term": "istilah", "definition": "definisi singkat" }],
       "appliedIndicators": ["bloom_depth"],
       "coveredChecklistIds": ["chk-1"],
+      "targetConceptIds": ["kg_c_example"],
       "sourcePageNumber": 1,
       "sourceExcerpt": "Short verbatim phrase from the material page",
       "visualGraph": null
@@ -1993,7 +2109,7 @@ Displaying the clear, concrete step-by-step solving path (e.g., worked calculati
 
 VARIABILITY INDICATORS:
 ${indicatorBlock || '- Ensure clear conceptual variation across questions.'}
-${checklistMandate}${adaptiveBlock}
+${checklistMandate}${kgMandate}${adaptiveBlock}
 
 OUTPUT FORMAT — Return ONLY a single valid JSON object (no markdown fences, no commentary, escape backslashes like \\\\frac in LaTeX):
 ${schemaExample}
@@ -2116,6 +2232,9 @@ ${
     maxTokens: leanMode ? 3600 : 6000,
     useJsonMode: true,
     stream: true,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
+    _slotCoordinator: params._slotCoordinator,
     onStreamUpdate: params.onStreamUpdate,
     onTraceEvent: params.onTraceEvent,
     messages: [
@@ -2145,6 +2264,7 @@ ${
 
   // Tier 2: AI JSON Repair pass if 0 questions salvaged
   if (rawQuestions.length === 0) {
+    throwIfAborted(params.signal);
     params.onRotationNotice?.(
       'Output JSON soal terpotong/tidak valid — menjalankan pemulihan JSON otomatis...'
     );
@@ -2167,6 +2287,9 @@ ${
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
       maxTokens: 4500,
+      signal: params.signal,
+      onSlotMutate: params.onSlotMutate,
+      _slotCoordinator: params._slotCoordinator,
       onSlotsChange: params.onSlotsChange,
       onActiveSlotChange: params.onActiveSlotChange,
       onRotationNotice: params.onRotationNotice,
@@ -2239,10 +2362,14 @@ async function auditQuestionsWithSixAgentCouncil(params: {
   availableModels?: CoarenaModel[];
   lintWarningsByQId?: Map<string, string[]>;
   labelPrefix?: string;
+  signal?: AbortSignal;
+  coordinator?: SlotPoolCoordinator;
   syncSlots: (next: ApiKeySlot[]) => void;
   onRotationNotice?: (msg: string) => void;
   onTraceEvent?: (evt: GenerationTraceEvent) => void;
 }) {
+  throwIfAborted(params.signal);
+
   const {
     studySet,
     candidates,
@@ -2271,7 +2398,7 @@ async function auditQuestionsWithSixAgentCouncil(params: {
     isPostReconcile = false
   ) => {
     const res = await callCoarenaWithFailover({
-      slots: liveSlots,
+      slots: params.coordinator?.getSlots() ?? liveSlots,
       activeSlotIndex: subSlot,
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
@@ -2280,6 +2407,8 @@ async function auditQuestionsWithSixAgentCouncil(params: {
       temperature: 0.12,
       maxTokens: isPostReconcile ? 1600 : 2200,
       useJsonMode: true,
+      signal: params.signal,
+      _slotCoordinator: params.coordinator,
       messages: [
         {
           role: 'system',
@@ -2350,7 +2479,7 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${substancePay
     invokePostReconcileCheck: (recheckPayload) => invokeBlindSubstance(recheckPayload, true),
     invokePsychometricCritic: async (psychometricPayload) => {
       const res = await callCoarenaWithFailover({
-        slots: liveSlots,
+        slots: params.coordinator?.getSlots() ?? liveSlots,
         activeSlotIndex: psySlot,
         model: params.model,
         slotModelOverrides: params.slotModelOverrides,
@@ -2359,6 +2488,8 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${substancePay
         temperature: 0.2,
         maxTokens: 1800,
         useJsonMode: true,
+        signal: params.signal,
+        _slotCoordinator: params.coordinator,
         messages: [
           {
             role: 'system',
@@ -2399,7 +2530,7 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
     },
     invokeEditorialCritic: async (editorialPayload) => {
       const res = await callCoarenaWithFailover({
-        slots: liveSlots,
+        slots: params.coordinator?.getSlots() ?? liveSlots,
         activeSlotIndex: edSlot,
         model: params.model,
         slotModelOverrides: params.slotModelOverrides,
@@ -2408,6 +2539,8 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
         temperature: 0.2,
         maxTokens: 2400,
         useJsonMode: true,
+        signal: params.signal,
+        _slotCoordinator: params.coordinator,
         messages: [
           {
             role: 'system',
@@ -2449,7 +2582,7 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
     },
     invokeArbitrator: async (arbPayload) => {
       const res = await callCoarenaWithFailover({
-        slots: liveSlots,
+        slots: params.coordinator?.getSlots() ?? liveSlots,
         activeSlotIndex: arbSlot,
         model: params.model,
         slotModelOverrides: params.slotModelOverrides,
@@ -2458,6 +2591,8 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
         temperature: 0.15,
         maxTokens: 2800,
         useJsonMode: true,
+        signal: params.signal,
+        _slotCoordinator: params.coordinator,
         messages: [
           {
             role: 'system',
@@ -2636,12 +2771,16 @@ async function runEnglishPostAuditChecks(params: {
   model: string;
   slotModelOverrides?: SlotModelOverrides;
   availableModels?: CoarenaModel[];
+  signal?: AbortSignal;
+  coordinator?: SlotPoolCoordinator;
   syncSlots: (next: ApiKeySlot[]) => void;
   onRotationNotice?: (msg: string) => void;
   onTraceEvent?: (evt: GenerationTraceEvent) => void;
 }): Promise<QuestionItem[]> {
+  throwIfAborted(params.signal);
   let finalQuestions = [...params.questions];
-  const standbySlot = params.liveSlots.find(
+  const currentSlots = params.coordinator?.getSlots() ?? params.liveSlots;
+  const standbySlot = currentSlots.find(
     (s) =>
       s.slotIndex !== params.lastUsedSlot &&
       s.apiKey.trim().length > 0 &&
@@ -2688,7 +2827,7 @@ async function runEnglishPostAuditChecks(params: {
     if (englishGrammarMcqs.length === 0) return;
     try {
       const gramRes = await callCoarenaWithFailover({
-        slots: params.liveSlots,
+        slots: params.coordinator?.getSlots() ?? params.liveSlots,
         activeSlotIndex: standbySlot.slotIndex,
         model: params.model,
         slotModelOverrides: params.slotModelOverrides,
@@ -2697,6 +2836,8 @@ async function runEnglishPostAuditChecks(params: {
         temperature: 0.1,
         maxTokens: 1500,
         useJsonMode: true,
+        signal: params.signal,
+        _slotCoordinator: params.coordinator,
         messages: [
           {
             role: 'system',
@@ -2775,7 +2916,8 @@ Return ONLY valid JSON:
           latencyMs: gramRes.latencyMs,
         });
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, params.signal)) throw err;
       // Non-blocking audit
     }
   };
@@ -2784,7 +2926,7 @@ Return ONLY valid JSON:
     if (englishReadingMcqs.length === 0) return;
     try {
       const readRes = await callCoarenaWithFailover({
-        slots: params.liveSlots,
+        slots: params.coordinator?.getSlots() ?? params.liveSlots,
         activeSlotIndex: standbySlot.slotIndex,
         model: params.model,
         slotModelOverrides: params.slotModelOverrides,
@@ -2793,6 +2935,8 @@ Return ONLY valid JSON:
         temperature: 0.1,
         maxTokens: 1800,
         useJsonMode: true,
+        signal: params.signal,
+        _slotCoordinator: params.coordinator,
         messages: [
           {
             role: 'system',
@@ -2901,7 +3045,8 @@ Return ONLY valid JSON:
           latencyMs: readRes.latencyMs,
         });
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, params.signal)) throw err;
       // Non-blocking audit
     }
   };
@@ -2923,6 +3068,8 @@ export async function generateAdaptiveQuestions(params: {
   model: string;
   slotModelOverrides?: SlotModelOverrides;
   availableModels?: CoarenaModel[];
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -2933,6 +3080,7 @@ export async function generateAdaptiveQuestions(params: {
     meta: { batchIndex: number; totalBatches: number; usedSlotIndex: number; requestId: string }
   ) => void;
 }): Promise<{ questions: QuestionItem[]; usedSlotIndex: number; requestId: string }> {
+  throwIfAborted(params.signal);
   const { studySet, count, likertLevel, activeIndicators } = params;
 
   const learnerProfile =
@@ -2952,6 +3100,7 @@ export async function generateAdaptiveQuestions(params: {
   let autonomousGroundingBlock = '';
   if (studySet.materials.length === 0) {
     const searchRes = await fetchAutonomousTopicGrounding(studySet);
+    throwIfAborted(params.signal);
     if (searchRes) {
       autonomousGroundingBlock = searchRes.contextBlock;
       fullContext = [fullContext, autonomousGroundingBlock].filter(Boolean).join('\n\n');
@@ -2974,21 +3123,28 @@ export async function generateAdaptiveQuestions(params: {
     );
   }
 
-  let liveSlots = refreshCooledDownSlots(params.slots);
+  throwIfAborted(params.signal);
+
+  const initialRefreshed = refreshCooledDownSlots(params.slots);
+  const coordinator = createSlotCoordinator({
+    initialSlots: initialRefreshed,
+    onSlotsChange: params.onSlotsChange,
+    onSlotMutate: params.onSlotMutate,
+  });
   let liveActiveSlot = params.activeSlotIndex;
-  const syncSlots = (next: ApiKeySlot[]) => {
-    liveSlots = liveSlots.map((prev) => {
-      const updated = next.find((n) => n.slotIndex === prev.slotIndex);
-      return updated ?? prev;
-    });
-    params.onSlotsChange(liveSlots);
+  const syncSlots = (_next: ApiKeySlot[]) => {
+    // Coordinator already synchronizes atomic mutations via onSlotMutate or onSlotsChange
+    if (!params.onSlotMutate) {
+      params.onSlotsChange(coordinator.getSlots());
+    }
   };
   const syncActiveSlot = (idx: number) => {
     liveActiveSlot = idx;
     params.onActiveSlotChange(idx);
   };
 
-  const configuredCount = liveSlots.filter((s) => s.apiKey.trim().length > 0).length;
+  const liveSlotsSnapshot = coordinator.getSlots();
+  const configuredCount = liveSlotsSnapshot.filter((s) => s.apiKey.trim().length > 0).length;
   if (configuredCount === 0) {
     throw new Error(
       'Belum ada API key Coarena yang diisi. Buka pengaturan API Keys (maks. 6 key) untuk menambahkan minimal 1 key.'
@@ -2996,14 +3152,14 @@ export async function generateAdaptiveQuestions(params: {
   }
 
   const healthyRanked = rankHealthySlots(
-    liveSlots,
+    liveSlotsSnapshot,
     liveActiveSlot,
     params.model,
     params.slotModelOverrides
   );
 
   const roleMap = resolveSixRoleAssignments(
-    liveSlots,
+    liveSlotsSnapshot,
     liveActiveSlot,
     params.model,
     params.slotModelOverrides
@@ -3068,6 +3224,8 @@ export async function generateAdaptiveQuestions(params: {
   let lastRequestId = '';
 
   const processAndAuditChunk = async (bIdx: number, assignedSlotIndex: number) => {
+    throwIfAborted(params.signal);
+
     const batchTarget = chunkSizes[bIdx];
     const startTargetOffset = chunkSizes.slice(0, bIdx).reduce((acc, v) => acc + v, 0);
     const batchChecklist =
@@ -3102,11 +3260,14 @@ export async function generateAdaptiveQuestions(params: {
         adaptiveDirectivesBlock: adaptiveBlock,
         leanMode: false,
         batchLabel,
-        slots: liveSlots,
+        slots: coordinator.getSlots(),
         activeSlotIndex: assignedSlotIndex,
         model: params.model,
         slotModelOverrides: params.slotModelOverrides,
         availableModels: params.availableModels,
+        signal: params.signal,
+        onSlotMutate: params.onSlotMutate,
+        _slotCoordinator: coordinator,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: params.onRotationNotice,
@@ -3118,9 +3279,12 @@ export async function generateAdaptiveQuestions(params: {
       chunkRequestId = res.requestId;
       lastUsedSlot = res.usedSlotIndex;
       lastRequestId = res.requestId;
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, params.signal)) throw err;
       batchQuestions = [];
     }
+
+    throwIfAborted(params.signal);
 
     // Tier 3: Adaptive Split-Batch Halving inside this chunk if shortfall
     const shortfall = batchTarget - batchQuestions.length;
@@ -3144,6 +3308,7 @@ export async function generateAdaptiveQuestions(params: {
       }
 
       for (const sc of subCounts) {
+        throwIfAborted(params.signal);
         try {
           const subRes = await generateSingleQuestionSubBatch({
             studySet,
@@ -3156,11 +3321,14 @@ export async function generateAdaptiveQuestions(params: {
             adaptiveDirectivesBlock: adaptiveBlock,
             leanMode: true,
             batchLabel: `${batchLabel} · Sub ${sc}`,
-            slots: liveSlots,
+            slots: coordinator.getSlots(),
             activeSlotIndex: assignedSlotIndex,
             model: params.model,
             slotModelOverrides: params.slotModelOverrides,
             availableModels: params.availableModels,
+            signal: params.signal,
+            onSlotMutate: params.onSlotMutate,
+            _slotCoordinator: coordinator,
             onSlotsChange: syncSlots,
             onActiveSlotChange: syncActiveSlot,
             onRotationNotice: params.onRotationNotice,
@@ -3172,7 +3340,8 @@ export async function generateAdaptiveQuestions(params: {
           chunkRequestId = subRes.requestId;
           lastUsedSlot = subRes.usedSlotIndex;
           lastRequestId = subRes.requestId;
-        } catch {
+        } catch (err) {
+          if (isAbortError(err, params.signal)) throw err;
           // Proceed to next sub-batch or local fallback
         }
       }
@@ -3244,7 +3413,8 @@ export async function generateAdaptiveQuestions(params: {
     }
 
     // Stage 3 & 4: Fail-Closed 3-Critic + Arbitrator + Post-Reconcile Blind Check on this chunk!
-    const configuredHealthySlots = liveSlots.filter(
+    throwIfAborted(params.signal);
+    const configuredHealthySlots = coordinator.getSlots().filter(
       (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid'
     );
     chunkFinal = chunkFinal.map((q) => (q.isLocalFallback ? stampLocalFallbackAudit(q) : q));
@@ -3265,13 +3435,15 @@ export async function generateAdaptiveQuestions(params: {
         candidates: aiCandidates,
         context: chunkContext,
         likertLevel,
-        liveSlots,
+        liveSlots: coordinator.getSlots(),
         roleMap,
         model: params.model,
         slotModelOverrides: params.slotModelOverrides,
         availableModels: params.availableModels,
         lintWarningsByQId,
         labelPrefix: batchLabel,
+        signal: params.signal,
+        coordinator,
         syncSlots,
         onRotationNotice: params.onRotationNotice,
         onTraceEvent: params.onTraceEvent,
@@ -3294,6 +3466,7 @@ export async function generateAdaptiveQuestions(params: {
 
       // Rebuild rejected questions inside chunk using session feedback + audit the rebuilt ones!
       if (rejectedIds.size > 0) {
+        throwIfAborted(params.signal);
         try {
           const rebuildRes = await generateSingleQuestionSubBatch({
             studySet,
@@ -3308,11 +3481,14 @@ export async function generateAdaptiveQuestions(params: {
             adaptiveDirectivesBlock: formatLearnerProfilePromptBlock(learnerProfile, sessionLessons),
             leanMode: false,
             batchLabel: `Rebuild ${batchLabel}`,
-            slots: liveSlots,
+            slots: coordinator.getSlots(),
             activeSlotIndex: roleMap.builder.assignedSlotIndex,
             model: params.model,
             slotModelOverrides: params.slotModelOverrides,
             availableModels: params.availableModels,
+            signal: params.signal,
+            onSlotMutate: params.onSlotMutate,
+            _slotCoordinator: coordinator,
             onSlotsChange: syncSlots,
             onActiveSlotChange: syncActiveSlot,
             onRotationNotice: params.onRotationNotice,
@@ -3327,12 +3503,14 @@ export async function generateAdaptiveQuestions(params: {
               candidates: lintedRebuilt,
               context: chunkContext,
               likertLevel,
-              liveSlots,
+              liveSlots: coordinator.getSlots(),
               roleMap,
               model: params.model,
               slotModelOverrides: params.slotModelOverrides,
               availableModels: params.availableModels,
               labelPrefix: `Audit Rebuild ${batchLabel}`,
+              signal: params.signal,
+              coordinator,
               syncSlots,
               onRotationNotice: params.onRotationNotice,
               onTraceEvent: params.onTraceEvent,
@@ -3348,7 +3526,8 @@ export async function generateAdaptiveQuestions(params: {
             seenQuestionsPool.push(...verifiedRebuilt);
             chunkFinal = [...chunkFinal, ...verifiedRebuilt].slice(0, batchTarget);
           }
-        } catch {
+        } catch (err) {
+          if (isAbortError(err, params.signal)) throw err;
           // Handled below by fallback fill
         }
 
@@ -3375,16 +3554,19 @@ export async function generateAdaptiveQuestions(params: {
     chunkFinal = await runEnglishPostAuditChecks({
       questions: chunkFinal,
       studySet,
-      liveSlots,
+      liveSlots: coordinator.getSlots(),
       lastUsedSlot: chunkSlot,
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
       availableModels: params.availableModels,
+      signal: params.signal,
+      coordinator,
       syncSlots,
       onRotationNotice: params.onRotationNotice,
       onTraceEvent: params.onTraceEvent,
     });
 
+    throwIfAborted(params.signal);
     batchResults[bIdx] = chunkFinal;
 
     // ZERO-WAIT STREAMING DELIVERY: Emit this audited chunk to UI immediately!
@@ -3416,6 +3598,7 @@ export async function generateAdaptiveQuestions(params: {
     let cursor = 0;
     const workers = Array.from({ length: concurrency }, async () => {
       while (cursor < chunkSizes.length) {
+        if (params.signal?.aborted) break;
         const bIdx = cursor++;
         const assignedSlot =
           bIdx === 0
@@ -3425,8 +3608,10 @@ export async function generateAdaptiveQuestions(params: {
       }
     });
     await Promise.all(workers);
+    throwIfAborted(params.signal);
   } else {
     for (let bIdx = 0; bIdx < chunkSizes.length; bIdx++) {
+      throwIfAborted(params.signal);
       const assignedSlot =
         bIdx === 0
           ? roleMap.builder.assignedSlotIndex
@@ -3456,14 +3641,22 @@ export async function reauditUnverifiedQuestions(params: {
   model: string;
   slotModelOverrides?: SlotModelOverrides;
   availableModels?: CoarenaModel[];
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onTraceEvent?: (evt: GenerationTraceEvent) => void;
 }): Promise<{ updatedById: Map<string, QuestionItem> }> {
+  throwIfAborted(params.signal);
   const aiOnly = params.candidates.filter((q) => !q.isLocalFallback).slice(0, 4);
   const updatedById = new Map<string, QuestionItem>();
   if (aiOnly.length === 0) return { updatedById };
 
-  let liveSlots = refreshCooledDownSlots(params.slots);
+  const coordinator = createSlotCoordinator({
+    initialSlots: refreshCooledDownSlots(params.slots),
+    onSlotsChange: params.onSlotsChange,
+    onSlotMutate: params.onSlotMutate,
+  });
+  const liveSlots = coordinator.getSlots();
   const healthy = rankHealthySlots(
     liveSlots,
     params.activeSlotIndex,
@@ -3472,9 +3665,10 @@ export async function reauditUnverifiedQuestions(params: {
   );
   if (healthy.length === 0) return { updatedById };
 
-  const syncSlots = (next: ApiKeySlot[]) => {
-    liveSlots = liveSlots.map((prev) => next.find((n) => n.slotIndex === prev.slotIndex) ?? prev);
-    params.onSlotsChange(liveSlots);
+  const syncSlots = (_next: ApiKeySlot[]) => {
+    if (!params.onSlotMutate) {
+      params.onSlotsChange(coordinator.getSlots());
+    }
   };
 
   const roleMap = resolveSixRoleAssignments(
@@ -3496,6 +3690,8 @@ export async function reauditUnverifiedQuestions(params: {
     slotModelOverrides: params.slotModelOverrides,
     availableModels: params.availableModels,
     labelPrefix: 'Auto Re-Audit Latar',
+    signal: params.signal,
+    coordinator,
     syncSlots,
     onTraceEvent: params.onTraceEvent,
   });
@@ -3518,10 +3714,13 @@ export async function gradeActivePassiveRewriteWithAi(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
 }): Promise<RewriteEvaluationResult> {
+  throwIfAborted(params.signal);
   const deterministic = evaluateActivePassiveRewrite(params.userAnswer, params.config);
   if (deterministic.isCorrect) return deterministic;
 
@@ -3538,6 +3737,8 @@ export async function gradeActivePassiveRewriteWithAi(params: {
       temperature: 0.1,
       maxTokens: 700,
       useJsonMode: true,
+      signal: params.signal,
+      onSlotMutate: params.onSlotMutate,
       messages: [
         {
           role: 'system',
@@ -3592,7 +3793,8 @@ Return ONLY valid JSON:
         gradedBy: 'ai_rubric',
       };
     }
-  } catch {
+  } catch (err) {
+    if (isAbortError(err, params.signal)) throw err;
     // Fall back safely to deterministic result
   }
 
@@ -3606,10 +3808,13 @@ export async function generateParaphrasedRemedialQuestion(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
 }): Promise<QuestionItem> {
+  throwIfAborted(params.signal);
   const { studySet, originalQuestion } = params;
 
   const systemPrompt = `You are an adaptive remediation tutor creating a reinforcement follow-up question.
@@ -3635,11 +3840,29 @@ The student just answered the original question INCORRECTLY. Generate 1 NEW ques
   "glossaryTerms": [{ "term": "exact term in text", "definition": "concise definition" }]
 }`;
 
+  const kgConceptHint =
+    studySet.knowledgeGraph?.nodes && originalQuestion.targetConceptIds?.length
+      ? (() => {
+          const matched = studySet.knowledgeGraph!.nodes.filter((n) =>
+            originalQuestion.targetConceptIds!.includes(n.id)
+          );
+          if (matched.length === 0) return '';
+          const prereqs = matched.flatMap((m) =>
+            findPrerequisiteAncestors(studySet.knowledgeGraph!, m.id, 1)
+          );
+          return `\nKnowledge Graph Concept: ${matched.map((m) => m.label).join(', ')}${
+            prereqs.length > 0
+              ? `\nPrerequisite Concept(s) to reinforce: ${prereqs.map((p) => p.label).join(', ')}`
+              : ''
+          }`;
+        })()
+      : '';
+
   const userPrompt = `Original missed question:
 Question: ${originalQuestion.question}
 Options: ${originalQuestion.options.map((o, i) => `${i}) ${o}`).join(' | ')}
 Correct Option (${originalQuestion.correctIndex}): ${originalQuestion.options[originalQuestion.correctIndex]}
-Explanation: ${originalQuestion.explanationBullets.join(' ')}`;
+Explanation: ${originalQuestion.explanationBullets.join(' ')}${kgConceptHint}`;
 
   const result = await callCoarenaWithFailover({
     slots: params.slots,
@@ -3649,6 +3872,8 @@ Explanation: ${originalQuestion.explanationBullets.join(' ')}`;
     temperature: 0.55,
     maxTokens: 2100,
     useJsonMode: true,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
@@ -3713,6 +3938,13 @@ Explanation: ${originalQuestion.explanationBullets.join(' ')}`;
     remedialOfId: originalQuestion.id,
     coveredChecklistIds: originalQuestion.coveredChecklistIds,
     coveredChecklistLabels: originalQuestion.coveredChecklistLabels,
+    targetConceptIds: originalQuestion.targetConceptIds,
+    prerequisiteConceptIds: originalQuestion.prerequisiteConceptIds,
+    evidenceIds: originalQuestion.evidenceIds,
+    relatedSectionIndices: originalQuestion.relatedSectionIndices,
+    sourceMaterialId: originalQuestion.sourceMaterialId,
+    sourcePageNumber: originalQuestion.sourcePageNumber,
+    sourceExcerpt: originalQuestion.sourceExcerpt,
   };
 }
 
@@ -3979,12 +4211,16 @@ async function generateStudyGuideChunkResilient(params: {
   totalSegments: number;
   language: StudyLanguage;
   subjectFocus?: SubjectFocus;
+  knowledgeGraph?: KnowledgeGraphData | null;
   leanMode: boolean;
   slots: ApiKeySlot[];
   preferredSlot: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
   availableModels?: CoarenaModel[];
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
+  _slotCoordinator?: SlotPoolCoordinator;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -3998,6 +4234,7 @@ async function generateStudyGuideChunkResilient(params: {
   modelId: string;
   requestId: string;
 }> {
+  throwIfAborted(params.signal);
   const schemaBlock = params.leanMode
     ? `{
   "overview": "3-sentence thorough executive framing",
@@ -4081,6 +4318,14 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
       : ''
   }`;
 
+  const kgBlueprint =
+    params.knowledgeGraph?.nodes && params.knowledgeGraph.nodes.length > 0
+      ? `\n\n${buildKnowledgeGraphPromptContext(
+          params.knowledgeGraph,
+          params.leanMode ? 10 : 16
+        )}\nAlign section titles, concept explanations, prerequisites, and checklistTopics directly with these canonical Knowledge Graph nodes and evidence.`
+      : '';
+
   const result = await callCoarenaWithFailover({
     slots: params.slots,
     activeSlotIndex: params.preferredSlot,
@@ -4093,6 +4338,9 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
     maxTokens: params.leanMode ? 4500 : 8200,
     useJsonMode: true,
     stream: true,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
+    _slotCoordinator: params._slotCoordinator,
     onStreamUpdate: params.onStreamUpdate,
     onTraceEvent: params.onTraceEvent,
     messages: [
@@ -4101,7 +4349,7 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
         role: 'user',
         content: `Write deep, non-oversimplified Study Guide sections from Segment ${
           params.segmentIndex + 1
-        }/${params.totalSegments}:\n\n${params.segmentText}`,
+        }/${params.totalSegments}:${kgBlueprint}\n\n${params.segmentText}`,
       },
     ],
     onSlotsChange: params.onSlotsChange,
@@ -4127,6 +4375,7 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
 
   // Tier 2: AI JSON Repair if 0 sections salvaged
   if (!parsed.sections || parsed.sections.length === 0) {
+    throwIfAborted(params.signal);
     params.onRotationNotice?.(
       'JSON Study Guide tidak valid/terpotong — menjalankan auto-repair JSON...'
     );
@@ -4149,6 +4398,9 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
       maxTokens: 5600,
+      signal: params.signal,
+      onSlotMutate: params.onSlotMutate,
+      _slotCoordinator: params._slotCoordinator,
       onSlotsChange: params.onSlotsChange,
       onActiveSlotChange: params.onActiveSlotChange,
       onRotationNotice: params.onRotationNotice,
@@ -4180,6 +4432,8 @@ export async function generateStudyGuide(params: {
   model: string;
   slotModelOverrides?: SlotModelOverrides;
   availableModels?: CoarenaModel[];
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -4187,6 +4441,7 @@ export async function generateStudyGuide(params: {
   onTraceEvent?: (evt: GenerationTraceEvent) => void;
   onLiveThinking?: (text: string) => void;
 }): Promise<StudyGuideData> {
+  throwIfAborted(params.signal);
   let segments = segmentAllMaterialsForArchitect(params.studySet);
   if (segments.length === 0) {
     throw new Error('Tambahkan materi atau topik terlebih dahulu untuk membuat Study Guide.');
@@ -4196,6 +4451,7 @@ export async function generateStudyGuide(params: {
   if (params.studySet.materials.length === 0) {
     params.onProgress?.('Mencari referensi otoritatif Wikipedia & Web untuk memperdalam topik...');
     const searchRes = await fetchAutonomousTopicGrounding(params.studySet);
+    throwIfAborted(params.signal);
     if (searchRes) {
       segments = segments.map((seg) => `${seg}\n\n${searchRes.contextBlock}`);
       params.onTraceEvent?.({
@@ -4212,7 +4468,12 @@ export async function generateStudyGuide(params: {
     }
   }
 
-  let liveSlots = refreshCooledDownSlots(params.slots);
+  const coordinator = createSlotCoordinator({
+    initialSlots: refreshCooledDownSlots(params.slots),
+    onSlotsChange: params.onSlotsChange,
+    onSlotMutate: params.onSlotMutate,
+  });
+  const liveSlots = coordinator.getSlots();
   const configuredCount = liveSlots.filter((s) => s.apiKey.trim().length > 0).length;
   if (configuredCount === 0) {
     throw new Error(
@@ -4220,9 +4481,10 @@ export async function generateStudyGuide(params: {
     );
   }
 
-  const syncSlots = (next: ApiKeySlot[]) => {
-    liveSlots = next;
-    params.onSlotsChange(next);
+  const syncSlots = (_next: ApiKeySlot[]) => {
+    if (!params.onSlotMutate) {
+      params.onSlotsChange(coordinator.getSlots());
+    }
   };
   const keepPrimarySlot = () => {
     // Separate Study-Guide Council preserves user's active Question-Generator slot
@@ -4279,6 +4541,7 @@ export async function generateStudyGuide(params: {
   };
 
   const runSegmentWorker = async (i: number, preferredSlot: number) => {
+    throwIfAborted(params.signal);
     const segMsg =
       segments.length > 1
         ? `Agen 1 Penulis (Slot ${preferredSlot}) menyusun Study Guide mendalam Segmen ${i + 1}/${segments.length}...`
@@ -4303,12 +4566,16 @@ export async function generateStudyGuide(params: {
         totalSegments: segments.length,
         language: params.studySet.language,
         subjectFocus: params.studySet.subjectFocus,
+        knowledgeGraph: params.studySet.knowledgeGraph,
         leanMode: false,
-        slots: liveSlots,
+        slots: coordinator.getSlots(),
         preferredSlot,
         model: params.model,
         slotModelOverrides: params.slotModelOverrides,
         availableModels: params.availableModels,
+        signal: params.signal,
+        onSlotMutate: params.onSlotMutate,
+        _slotCoordinator: coordinator,
         onSlotsChange: syncSlots,
         onActiveSlotChange: keepPrimarySlot,
         onRotationNotice: params.onRotationNotice,
@@ -4320,12 +4587,14 @@ export async function generateStudyGuide(params: {
         segmentResults[i] = chunkRes;
         chunkSuccess = true;
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, params.signal)) throw err;
       chunkSuccess = false;
     }
 
     // Tier 3: Split segment into 2 smaller lean sub-batches if primary segment call failed
     if (!chunkSuccess) {
+      throwIfAborted(params.signal);
       params.onRotationNotice?.(
         `Segmen ${i + 1} dipecah menjadi 2 sub-batch agar Study Guide tetap berhasil...`
       );
@@ -4344,6 +4613,7 @@ export async function generateStudyGuide(params: {
       let subReqId = '';
 
       for (let subIdx = 0; subIdx < subChunks.length; subIdx++) {
+        throwIfAborted(params.signal);
         try {
           const subRes = await generateStudyGuideChunkResilient({
             segmentText: subChunks[subIdx],
@@ -4351,12 +4621,16 @@ export async function generateStudyGuide(params: {
             totalSegments: segments.length,
             language: params.studySet.language,
             subjectFocus: params.studySet.subjectFocus,
+            knowledgeGraph: params.studySet.knowledgeGraph,
             leanMode: true,
-            slots: liveSlots,
+            slots: coordinator.getSlots(),
             preferredSlot,
             model: params.model,
             slotModelOverrides: params.slotModelOverrides,
             availableModels: params.availableModels,
+            signal: params.signal,
+            onSlotMutate: params.onSlotMutate,
+            _slotCoordinator: coordinator,
             onSlotsChange: syncSlots,
             onActiveSlotChange: keepPrimarySlot,
             onRotationNotice: params.onRotationNotice,
@@ -4371,7 +4645,8 @@ export async function generateStudyGuide(params: {
             subModelId = subRes.modelId;
             subReqId = subRes.requestId;
           }
-        } catch {
+        } catch (err) {
+          if (isAbortError(err, params.signal)) throw err;
           // Proceed to next sub-chunk
         }
       }
@@ -4399,6 +4674,7 @@ export async function generateStudyGuide(params: {
   await Promise.all(
     Array.from({ length: guideConcurrency }, async () => {
       while (segCursor < segments.length) {
+        if (params.signal?.aborted) break;
         const segIdx = segCursor++;
         const assignedSlot =
           segIdx === 0 || healthyRanked.length === 0
@@ -4408,6 +4684,7 @@ export async function generateStudyGuide(params: {
       }
     })
   );
+  throwIfAborted(params.signal);
 
   const allSections: StudyGuideSection[] = [];
   const checklist: StudyGuideChecklistItem[] = [];
@@ -4430,6 +4707,7 @@ export async function generateStudyGuide(params: {
 
   // Tier 4: Deterministic Local Fallback if all AI segments failed completely
   if (allSections.length === 0) {
+    throwIfAborted(params.signal);
     params.onRotationNotice?.(
       'Semua jalur AI Study Guide gagal/limit — menyusun Study Guide Cadangan Lokal langsung dari materi Anda.'
     );
@@ -4451,6 +4729,7 @@ export async function generateStudyGuide(params: {
     new Set(allConnections.map(sanitizeStudyGuideText).filter(Boolean))
   );
 
+  throwIfAborted(params.signal);
   // Check & Balance Council: Agent 2 (Depth Critic) + Agent 3 (Pedagogy Critic) -> Conditional Agent 4 (Chief Editor Reconciler)
   const councilResult = await runStudyGuideAuditCouncil({
     overview: initialOverview,
@@ -4477,6 +4756,7 @@ export async function generateStudyGuide(params: {
     onProgress: params.onProgress,
     onTraceEvent: params.onTraceEvent,
     callAgent: async ({ role, preferredSlot, systemPrompt, userPrompt, maxTokens, temperature }) => {
+      throwIfAborted(params.signal);
       const roleLabel =
         role === 'depth_critic'
           ? 'Kritikus Kedalaman'
@@ -4484,7 +4764,7 @@ export async function generateStudyGuide(params: {
           ? 'Kritikus Pedagogi'
           : 'Editor Utama Study Guide';
       const callRes = await callCoarenaWithFailover({
-        slots: liveSlots,
+        slots: coordinator.getSlots(),
         activeSlotIndex: preferredSlot,
         model: params.model,
         slotModelOverrides: params.slotModelOverrides,
@@ -4495,6 +4775,9 @@ export async function generateStudyGuide(params: {
         maxTokens,
         useJsonMode: true,
         stream: true,
+        signal: params.signal,
+        onSlotMutate: params.onSlotMutate,
+        _slotCoordinator: coordinator,
         onStreamUpdate: (evt) => {
           if (!params.onLiveThinking) return;
           if (evt.thinkingText) {
@@ -4527,6 +4810,35 @@ export async function generateStudyGuide(params: {
     },
   });
 
+  // Link Study Guide sections to Knowledge Graph entities if KG exists
+  if (params.studySet.knowledgeGraph?.nodes) {
+    const kg = params.studySet.knowledgeGraph;
+    councilResult.sections.forEach((sec, idx) => {
+      const secHay = `${sec.title} ${sec.summary} ${sec.keyPoints.join(' ')}`.toLowerCase();
+      const matched = kg.nodes.filter((kn) => {
+        const knLower = kn.label.toLowerCase();
+        return (
+          (knLower.length >= 3 && secHay.includes(knLower)) ||
+          kn.keywords.some((kw) => kw.length >= 4 && secHay.includes(kw.toLowerCase())) ||
+          (kn.chapterTitle && sec.title.toLowerCase().includes(kn.chapterTitle.toLowerCase()))
+        );
+      });
+      if (matched.length > 0) {
+        sec.conceptIds = matched.map((m) => m.id);
+        const prereqs: string[] = [];
+        matched.forEach((m) => {
+          const ancestors = findPrerequisiteAncestors(kg, m.id, 2);
+          prereqs.push(...ancestors.map((a) => a.id));
+        });
+        sec.prerequisiteIds = Array.from(new Set(prereqs));
+        sec.evidenceIds = Array.from(new Set(matched.flatMap((m) => m.evidenceIds)));
+        matched.forEach((m) => {
+          m.relatedStudyGuideSectionIndex = idx;
+        });
+      }
+    });
+  }
+
   return {
     overview: councilResult.overview,
     conceptConnections: councilResult.conceptConnections,
@@ -4550,10 +4862,13 @@ export async function generateFlashcards(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
 }): Promise<FlashcardItem[]> {
+  throwIfAborted(params.signal);
   const context = buildMaterialContext(params.studySet);
   if (!context.trim()) {
     throw new Error('Tambahkan materi atau topik terlebih dahulu untuk membuat Flashcards.');
@@ -4575,6 +4890,8 @@ export async function generateFlashcards(params: {
       temperature: 0.6,
       maxTokens: 3800,
       useJsonMode: true,
+      signal: params.signal,
+      onSlotMutate: params.onSlotMutate,
       messages: [
         {
           role: 'system',
@@ -4619,6 +4936,7 @@ Return ONLY valid JSON:
     }
 
     if (rawCards.length === 0) {
+      throwIfAborted(params.signal);
       const repaired = await repairJsonWithAi<{
         flashcards?: Array<{ front?: string; back?: string; hint?: string }>;
       }>({
@@ -4628,6 +4946,8 @@ Return ONLY valid JSON:
         preferredSlotIndex: result.usedSlotIndex,
         model: params.model,
         slotModelOverrides: params.slotModelOverrides,
+        signal: params.signal,
+        onSlotMutate: params.onSlotMutate,
         onSlotsChange: params.onSlotsChange,
         onActiveSlotChange: params.onActiveSlotChange,
         onRotationNotice: params.onRotationNotice,
@@ -4652,7 +4972,8 @@ Return ONLY valid JSON:
     if (mapped.length > 0) {
       return mapped;
     }
-  } catch {
+  } catch (err) {
+    if (isAbortError(err, params.signal)) throw err;
     // Fall through to local fallback
   }
 
@@ -4671,10 +4992,13 @@ export async function askLearnMoreTutor(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
 }): Promise<{ reply: string; requestId: string; visualGraph?: ScientificGraphSpec; calculus3D?: Calculus3DSpec }> {
+  throwIfAborted(params.signal);
   const { studySet, question, history, userPrompt } = params;
 
   const explLang = studySet.explanationLanguage || studySet.language;
@@ -4722,6 +5046,8 @@ If the student asks for a 3D Calculus visualization (3D surface z=f(x,y), tangen
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.6,
     maxTokens: 2800,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
     messages,
     onSlotsChange: params.onSlotsChange,
     onActiveSlotChange: params.onActiveSlotChange,
@@ -4783,10 +5109,13 @@ export async function generateGraphFromPrompt(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
 }): Promise<ScientificGraphSpec> {
+  throwIfAborted(params.signal);
   const result = await callCoarenaWithFailover({
     slots: params.slots,
     activeSlotIndex: params.activeSlotIndex,
@@ -4795,6 +5124,8 @@ export async function generateGraphFromPrompt(params: {
     temperature: 0.35,
     maxTokens: 1800,
     useJsonMode: true,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
     messages: [
       {
         role: 'system',
@@ -4860,10 +5191,13 @@ export async function generateCalculus3DFromPrompt(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
 }): Promise<Calculus3DSpec> {
+  throwIfAborted(params.signal);
   const result = await callCoarenaWithFailover({
     slots: params.slots,
     activeSlotIndex: params.activeSlotIndex,
@@ -4872,6 +5206,8 @@ export async function generateCalculus3DFromPrompt(params: {
     temperature: 0.35,
     maxTokens: 1800,
     useJsonMode: true,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
     messages: [
       {
         role: 'system',
@@ -4908,95 +5244,313 @@ Include ONLY the sub-object matching "kind". Allowed math tokens: x, y, z, t, +,
   return parsed;
 }
 
+export async function generateKnowledgeGraph(params: {
+  studySet: StudySet;
+  slots: ApiKeySlot[];
+  activeSlotIndex: number;
+  model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+  onProgress?: (msg: string) => void;
+  onTraceEvent?: (evt: GenerationTraceEvent) => void;
+}): Promise<KnowledgeGraphData> {
+  throwIfAborted(params.signal);
+  const context = buildMaterialContext(params.studySet);
+  if (!context.trim()) {
+    throw new Error('Tambahkan materi atau isi topik terlebih dahulu untuk membangun Knowledge Graph.');
+  }
+
+  params.onProgress?.('Mendekomposisi struktur materi & mengekstrak entitas Knowledge Graph 4-Layer...');
+  params.onTraceEvent?.({
+    id: makeTraceId(),
+    timestamp: Date.now(),
+    phase: 'architect',
+    agentRole: 'architect',
+    title: 'Dekomposisi Dokumen & Ekstraksi Granular',
+    detail: 'Memetakan 4 lapisan: Hierarki, Hubungan Semantik, Prasyarat Belajar, dan Bukti Pembuktian.',
+  });
+
+  // Extract outlines from document hierarchies
+  const outlines: DocumentChapterOutline[] = [];
+  for (const m of params.studySet.materials || []) {
+    try {
+      const h = buildDocumentHierarchy(m.id, m.title, m.content, m.pageNotes);
+      outlines.push(...h.docMap.outlines);
+    } catch {
+      // continue
+    }
+  }
+
+  const coordinator = createSlotCoordinator({
+    initialSlots: refreshCooledDownSlots(params.slots),
+    onSlotsChange: params.onSlotsChange,
+    onSlotMutate: params.onSlotMutate,
+  });
+
+  const roleMap = resolveSixRoleAssignments(
+    coordinator.getSlots(),
+    params.activeSlotIndex,
+    params.model,
+    params.slotModelOverrides
+  );
+  const builderSlot = roleMap.builder.assignedSlotIndex;
+  const auditorSlot = roleMap.editorial_critic.assignedSlotIndex;
+
+  try {
+    const result = await callCoarenaWithFailover({
+      slots: coordinator.getSlots(),
+      activeSlotIndex: builderSlot,
+      model: params.model,
+      slotModelOverrides: params.slotModelOverrides,
+      temperature: 0.35,
+      maxTokens: 5500,
+      useJsonMode: true,
+      signal: params.signal,
+      onSlotMutate: params.onSlotMutate,
+      _slotCoordinator: coordinator,
+      messages: [
+        {
+          role: 'system',
+          content: `You are the Knowledge Graph Architect & Substance Builder for TheaLearn.
+${buildLanguageInstruction(params.studySet.language)}
+Construct a canonical, rigorous 4-Layer Knowledge Graph from the provided study material.
+The 4 Layers are:
+1. Content Hierarchy: Structure of Domain/Subject/Chapter/Section/Topic (preserving document flow).
+2. Conceptual Relationships: Typed semantic edges (IS_A, PART_OF, PREREQUISITE_OF, DEPENDS_ON, CAUSES, CONTRASTS_WITH, RELATED_TO, APPLIED_IN, DERIVED_FROM, EXPLAINS).
+3. Learning Dependencies: Prerequisites for mastery (e.g. A is PREREQUISITE_OF B with pedagogicalWeight 1..5).
+4. Knowledge Evidence: Specific definitions, formulas, principles, worked examples, and exceptions with source page/excerpt.
+
+Return strictly valid JSON:
+{
+  "title": "Title of the subject/graph",
+  "rootNodeId": "kg_root_subject",
+  "nodes": [
+    {
+      "id": "kg_c_concept_slug",
+      "label": "Short Canonical Concept Label",
+      "layer": "hierarchy" | "conceptual" | "learning_dependency" | "evidence",
+      "entityType": "chapter" | "section" | "concept" | "principle" | "formula" | "procedure",
+      "summary": "1-2 sentence core definition/intuition",
+      "detailedDescription": "Thorough explanation of mechanics and conditions",
+      "chapterTitle": "Chapter Name",
+      "stage": 0,
+      "keywords": ["key1", "key2"],
+      "sourcePageNumber": 1,
+      "sourceExcerpt": "verbatim citation from document",
+      "extractionMethod": "direct",
+      "confidence": 0.95
+    }
+  ],
+  "edges": [
+    {
+      "from": "kg_c_node_a",
+      "to": "kg_c_node_b",
+      "relationType": "PREREQUISITE_OF" | "DEPENDS_ON" | "IS_A" | "PART_OF" | "CAUSES" | "CONTRASTS_WITH" | "RELATED_TO" | "APPLIED_IN" | "DERIVED_FROM" | "EXPLAINS",
+      "layer": "hierarchy" | "conceptual" | "learning_dependency",
+      "label": "short label verb",
+      "pedagogicalWeight": 5,
+      "sourceExcerpt": "supporting quote if direct"
+    }
+  ],
+  "evidence": [
+    {
+      "id": "ev_1",
+      "kind": "definition" | "formula" | "principle" | "example" | "exception",
+      "title": "Short evidence title",
+      "content": "Specific equation, definition, or empirical fact",
+      "sourcePageNumber": 1,
+      "sourceExcerpt": "citation phrase"
+    }
+  ]
+}
+RULES:
+- Extract 8 to 18 dense, non-superficial concept nodes spanning across stages (stage 0 to stage 4).
+- Establish genuine learning dependencies: identify foundational concepts as stage 0/1 and prerequisites for downstream concepts.
+- Provide typed edges with valid relationTypes.
+- Attach evidence items to concept nodes where applicable.
+- Do NOT output markdown code fences or conversational text.`,
+        },
+        {
+          role: 'user',
+          content: `Build the canonical 4-Layer Knowledge Graph from:\n\n${context.slice(0, 26000)}`,
+        },
+      ],
+      onSlotsChange: params.onSlotsChange,
+      onActiveSlotChange: params.onActiveSlotChange,
+      onRotationNotice: params.onRotationNotice,
+    });
+
+    let rawParsed: Partial<KnowledgeGraphData> = {};
+    try {
+      rawParsed = parseJsonResilient(result.content);
+    } catch {
+      const salvagedNodes = salvageArrayItems<KnowledgeNode>(result.content, 'nodes');
+      const salvagedEdges = salvageArrayItems<KnowledgeEdge>(result.content, 'edges');
+      const salvagedEvidence = salvageArrayItems<KnowledgeEvidence>(result.content, 'evidence');
+      rawParsed = { nodes: salvagedNodes, edges: salvagedEdges, evidence: salvagedEvidence };
+    }
+
+    params.onProgress?.('Melakukan validasi integritas struktur & Audit Cakupan Independen...');
+    const hierarchyOutlines = convertOutlinesToHierarchyOutlines(outlines);
+    let validation = validateKnowledgeGraphIntegrity({
+      ...rawParsed,
+      title: rawParsed.title || params.studySet.title,
+      subjectFocus: params.studySet.subjectFocus,
+      hierarchyOutlines,
+      modelId: result.modelId,
+    });
+
+    // Stage E: Independent Coverage Audit against document outlines
+    let coverageAudit = auditKnowledgeGraphCoverage(validation.graph, outlines, context);
+    validation.graph.coverageAudit = coverageAudit;
+
+    // Stage F: Targeted refinement pass if Coverage Audit flags missing chapters/terms or isolated nodes
+    if (
+      coverageAudit.overallStatus !== 'pass' &&
+      (coverageAudit.missingConceptsDetected.length > 0 ||
+        coverageAudit.missingRelationshipsDetected.length > 0)
+    ) {
+      throwIfAborted(params.signal);
+      try {
+        params.onProgress?.('Menjalankan rekonsiliasi cakupan Knowledge Graph (menambal simpul/relasi yang terlewat)...');
+        const refineRes = await callCoarenaWithFailover({
+          slots: coordinator.getSlots(),
+          activeSlotIndex: auditorSlot,
+          model: params.model,
+          slotModelOverrides: params.slotModelOverrides,
+          temperature: 0.25,
+          maxTokens: 2800,
+          useJsonMode: true,
+          signal: params.signal,
+          onSlotMutate: params.onSlotMutate,
+          _slotCoordinator: coordinator,
+          messages: [
+            {
+              role: 'system',
+              content: `You are the Knowledge Graph Coverage Auditor & Reconciler.
+${buildLanguageInstruction(params.studySet.language)}
+Add ONLY missing nodes, edges, and evidence to fill detected coverage gaps in the existing graph.
+Return ONLY valid JSON:
+{
+  "nodes": [{ "id": "kg_c_...", "label": "...", "layer": "hierarchy|conceptual|learning_dependency", "entityType": "concept|chapter|formula|principle", "summary": "...", "chapterTitle": "...", "stage": 1, "keywords": ["..."], "extractionMethod": "direct", "confidence": 0.9 }],
+  "edges": [{ "from": "existing_or_new_id", "to": "existing_or_new_id", "relationType": "PART_OF|PREREQUISITE_OF|CAUSES|APPLIED_IN|EXPLAINS", "layer": "hierarchy|conceptual|learning_dependency", "label": "..." }],
+  "evidence": [{ "id": "ev_ref_1", "kind": "definition|formula|principle", "title": "...", "content": "..." }]
+}`,
+            },
+            {
+              role: 'user',
+              content: `Existing node IDs: ${validation.graph.nodes
+                .map((n) => `${n.id} (${n.label})`)
+                .join(', ')}\n\nMissing concepts detected:\n${coverageAudit.missingConceptsDetected.join(
+                '\n'
+              )}\n\nIsolated nodes needing edges:\n${coverageAudit.missingRelationshipsDetected.join(
+                '\n'
+              )}\n\nSource excerpt:\n${context.slice(0, 12000)}`,
+            },
+          ],
+          onSlotsChange: params.onSlotsChange,
+          onActiveSlotChange: params.onActiveSlotChange,
+          onRotationNotice: params.onRotationNotice,
+        });
+
+        const patchParsed = parseJsonResilient<Partial<KnowledgeGraphData>>(refineRes.content);
+        const addedNodesCount = Array.isArray(patchParsed.nodes) ? patchParsed.nodes.length : 0;
+        const addedEdgesCount = Array.isArray(patchParsed.edges) ? patchParsed.edges.length : 0;
+
+        if (addedNodesCount > 0 || addedEdgesCount > 0) {
+          validation = validateKnowledgeGraphIntegrity({
+            ...validation.graph,
+            nodes: [...validation.graph.nodes, ...(patchParsed.nodes || [])],
+            edges: [...validation.graph.edges, ...(patchParsed.edges || [])],
+            evidence: [...validation.graph.evidence, ...(patchParsed.evidence || [])],
+            hierarchyOutlines,
+          });
+          const postAudit = auditKnowledgeGraphCoverage(validation.graph, outlines, context);
+          postAudit.reconciledIssues = [
+            `Menambahkan ${addedNodesCount} simpul & ${addedEdgesCount} relasi hasil rekonsiliasi cakupan.`,
+          ];
+          coverageAudit = postAudit;
+          validation.graph.coverageAudit = coverageAudit;
+        }
+      } catch (err) {
+        if (isAbortError(err, params.signal)) throw err;
+        // Proceed cleanly with initial validated graph
+      }
+    }
+
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'critic_editorial',
+      agentRole: 'editorial_critic',
+      slotIndex: auditorSlot,
+      title: `Audit Cakupan Knowledge Graph: Skor ${coverageAudit.coverageScorePercent}% (${coverageAudit.overallStatus.toUpperCase()})`,
+      detail: coverageAudit.notes,
+    });
+
+    return validation.graph;
+  } catch (err) {
+    if (isAbortError(err, params.signal)) throw err;
+    params.onRotationNotice?.(
+      'Gagal menghasilkan Knowledge Graph via AI — mengaktifkan Knowledge Graph Cadangan Lokal.'
+    );
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'local_fallback',
+      title: 'Knowledge Graph disusun oleh Cadangan Lokal',
+      detail: 'Menyusun simpul 4-layer dan relasi prasyarat secara deterministik.',
+    });
+    return buildFallbackKnowledgeGraph(params.studySet);
+  }
+}
+
+export async function generateKnowledgeGraphAndMindMap(params: {
+  studySet: StudySet;
+  slots: ApiKeySlot[];
+  activeSlotIndex: number;
+  model: string;
+  slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
+  onSlotsChange: (s: ApiKeySlot[]) => void;
+  onActiveSlotChange: (idx: number) => void;
+  onRotationNotice?: (msg: string) => void;
+  onProgress?: (msg: string) => void;
+  onTraceEvent?: (evt: GenerationTraceEvent) => void;
+}): Promise<{ knowledgeGraph: KnowledgeGraphData; mindMap: MindMapData }> {
+  throwIfAborted(params.signal);
+  const existingKg = params.studySet.knowledgeGraph;
+  const kg =
+    existingKg && Array.isArray(existingKg.nodes) && existingKg.nodes.length >= 3
+      ? existingKg
+      : await generateKnowledgeGraph(params);
+  return {
+    knowledgeGraph: kg,
+    mindMap: convertKnowledgeGraphToMindMap(kg),
+  };
+}
+
 export async function generateConceptMindMap(params: {
   studySet: StudySet;
   slots: ApiKeySlot[];
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
+  onProgress?: (msg: string) => void;
+  onTraceEvent?: (evt: GenerationTraceEvent) => void;
 }): Promise<MindMapData> {
-  const context = buildMaterialContext(params.studySet);
-  if (!context.trim()) {
-    throw new Error('Tambahkan materi atau isi topik terlebih dahulu untuk membuat Peta Konsep.');
-  }
-
-  const result = await callCoarenaWithFailover({
-    slots: params.slots,
-    activeSlotIndex: params.activeSlotIndex,
-    model: params.model,
-    slotModelOverrides: params.slotModelOverrides,
-    temperature: 0.45,
-    maxTokens: 3800,
-    useJsonMode: true,
-    messages: [
-      {
-        role: 'system',
-        content: `You convert study materials into a clean, pedagogical concept flowchart / mind map.
-${buildLanguageInstruction(params.studySet.language)}
-Return ONLY valid JSON:
-{
-  "title": "Concept Flow Title",
-  "rootId": "n1",
-  "nodes": [
-    { "id": "n1", "label": "Short Node Label", "category": "Stage / Category", "summary": "1-2 sentence explanation", "stage": 0 }
-  ],
-  "edges": [
-    { "from": "n1", "to": "n2", "label": "short relationship verb" }
-  ]
-}
-Rules:
-- Create 6 to 10 meaningful nodes organized progressively across stages (stage 0, 1, 2, 3, 4) so the flow reads clearly left-to-right.
-- Every edge from/to must reference valid node ids.`,
-      },
-      {
-        role: 'user',
-        content: `Build an interactive Concept Mind Map from:\n\n${context.slice(0, 24000)}`,
-      },
-    ],
-    onSlotsChange: params.onSlotsChange,
-    onActiveSlotChange: params.onActiveSlotChange,
-    onRotationNotice: params.onRotationNotice,
-  });
-
-  let parsed: {
-    title?: string;
-    rootId?: string;
-    nodes?: Array<{ id: string; label: string; category?: string; summary: string; stage?: number }>;
-    edges?: Array<{ from: string; to: string; label?: string }>;
-  } = {};
-
-  try {
-    parsed = parseJsonResilient(result.content);
-  } catch {
-    const salvagedNodes = salvageArrayItems<{
-      id: string;
-      label: string;
-      category?: string;
-      summary: string;
-      stage?: number;
-    }>(result.content, 'nodes');
-    const salvagedEdges = salvageArrayItems<{ from: string; to: string; label?: string }>(
-      result.content,
-      'edges'
-    );
-    parsed = { nodes: salvagedNodes, edges: salvagedEdges };
-  }
-
-  if (!Array.isArray(parsed?.nodes) || parsed.nodes.length === 0) {
-    throw new Error('Format Peta Konsep dari AI tidak valid.');
-  }
-
-  return {
-    title: parsed.title || params.studySet.title,
-    rootId: parsed.rootId || parsed.nodes[0].id,
-    nodes: parsed.nodes,
-    edges: Array.isArray(parsed.edges) ? parsed.edges : [],
-    generatedAt: Date.now(),
-    modelId: result.modelId,
-  };
+  const { mindMap } = await generateKnowledgeGraphAndMindMap(params);
+  return mindMap;
 }
 
 export async function analyzeMistakePatterns(params: {
@@ -5006,10 +5560,13 @@ export async function analyzeMistakePatterns(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
 }): Promise<WeakSpotAnalysis> {
+  throwIfAborted(params.signal);
   const targetMistakes = params.mistakes.slice(0, 20);
   if (targetMistakes.length === 0) {
     throw new Error('Belum ada data soal salah untuk dianalisis.');
@@ -5042,6 +5599,8 @@ export async function analyzeMistakePatterns(params: {
     temperature: 0.4,
     maxTokens: 2200,
     useJsonMode: true,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
     messages: [
       {
         role: 'system',
@@ -5100,10 +5659,13 @@ export async function generateWeakSpotDrillQuestions(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
 }): Promise<{ questions: QuestionItem[]; usedSlotIndex: number }> {
+  throwIfAborted(params.signal);
   const unresolved = params.mistakes.filter((m) => !m.resolved);
   const pool = (unresolved.length > 0 ? unresolved : params.mistakes).slice(0, 12);
 
@@ -5126,22 +5688,50 @@ export async function generateWeakSpotDrillQuestions(params: {
 
   const likertLevel = params.studySet.likertLevel;
   const activeIndicators = params.studySet.enabledIndicators;
+  const learnerProfile = buildLearnerAdaptiveProfile(params.studySet);
+  const kgGapBlock =
+    learnerProfile.rootPrerequisiteGaps && learnerProfile.rootPrerequisiteGaps.length > 0
+      ? `\n\nKNOWLEDGE GRAPH PREREQUISITE GAPS DETECTED:\n${learnerProfile.rootPrerequisiteGaps
+          .map(
+            (g) =>
+              `- Target "${g.conceptLabel}" (${g.conceptId}) -> Missing foundational prerequisite "${g.failedPrerequisiteLabel}" (${g.failedPrerequisiteId}): ${g.reason}`
+          )
+          .join('\n')}\nInclude scaffolded questions that rebuild the foundational prerequisite first.`
+      : '';
+  const kgContext =
+    params.studySet.knowledgeGraph?.nodes && params.studySet.knowledgeGraph.nodes.length > 0
+      ? `\n\n${buildKnowledgeGraphPromptContext(params.studySet.knowledgeGraph, 10)}`
+      : '';
+
+  const coordinator = createSlotCoordinator({
+    initialSlots: refreshCooledDownSlots(params.slots),
+    onSlotsChange: params.onSlotsChange,
+    onSlotMutate: params.onSlotMutate,
+  });
+  const syncSlots = (_next: ApiKeySlot[]) => {
+    if (!params.onSlotMutate) {
+      params.onSlotsChange(coordinator.getSlots());
+    }
+  };
 
   const result = await callCoarenaWithFailover({
-    slots: params.slots,
+    slots: coordinator.getSlots(),
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.55,
     maxTokens: 4800,
     useJsonMode: true,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
+    _slotCoordinator: coordinator,
     messages: [
       {
         role: 'system',
         content: `You are an adaptive remediation designer creating a Weak-Spot Drill.
 ${buildLanguageInstruction(params.studySet.language)}
 Target difficulty: Likert ${likertLevel}/6.
-Generate ${params.count} fresh questions targeting the misconceptions below (keep single_choice dominant, include solutionSteps):
+Generate ${params.count} fresh questions targeting the misconceptions and Knowledge Graph prerequisite gaps below (keep single_choice dominant, include solutionSteps and targetConceptIds):
 ${MATH_AND_STABILO_JSON_RULES}
 Return ONLY valid JSON:
 {
@@ -5152,6 +5742,7 @@ Return ONLY valid JSON:
       "question": "Question text...",
       "options": ["Option 1", "Option 2", "Option 3", "Option 4"],
       "correctIndex": 0,
+      "targetConceptIds": ["kg_c_..."],
       "solutionSteps": ["Langkah 1: ...", "Langkah 2: ..."],
       "explanationBullets": ["Point 1", "Point 2"],
       "glossaryTerms": [{ "term": "keyword", "definition": "definition" }],
@@ -5162,13 +5753,15 @@ Return ONLY valid JSON:
       },
       {
         role: 'user',
-        content: `Study Set: ${params.studySet.title}\n\nMissed Questions to Drill:\n${weakPrompt}`,
+        content: `Study Set: ${params.studySet.title}\n\nMissed Questions to Drill:\n${weakPrompt}${kgGapBlock}${kgContext}`,
       },
     ],
-    onSlotsChange: params.onSlotsChange,
+    onSlotsChange: syncSlots,
     onActiveSlotChange: params.onActiveSlotChange,
     onRotationNotice: params.onRotationNotice,
   });
+
+  throwIfAborted(params.signal);
 
   const rawQuestions = parseQuestionsWithSalvage(result.content);
   const normalized = normalizeAiQuestionList({
@@ -5187,11 +5780,7 @@ Return ONLY valid JSON:
     throw new Error('Gagal membangkitkan soal Weak-Spot Drill.');
   }
 
-  let liveSlots = refreshCooledDownSlots(params.slots);
-  const syncSlots = (next: ApiKeySlot[]) => {
-    liveSlots = liveSlots.map((prev) => next.find((n) => n.slotIndex === prev.slotIndex) ?? prev);
-    params.onSlotsChange(liveSlots);
-  };
+  const liveSlots = coordinator.getSlots();
   const roleMap = resolveSixRoleAssignments(
     liveSlots,
     params.activeSlotIndex,
@@ -5210,6 +5799,8 @@ Return ONLY valid JSON:
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     labelPrefix: 'Weak-Spot Drill',
+    signal: params.signal,
+    coordinator,
     syncSlots,
     onRotationNotice: params.onRotationNotice,
   });
@@ -5238,10 +5829,13 @@ export async function extractImageTextWithVision(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
 }): Promise<string> {
+  throwIfAborted(params.signal);
   const result = await callCoarenaWithFailover({
     slots: params.slots,
     activeSlotIndex: params.activeSlotIndex,
@@ -5249,6 +5843,8 @@ export async function extractImageTextWithVision(params: {
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.2,
     maxTokens: 2000,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
     messages: [
       {
         role: 'system',
@@ -5290,6 +5886,8 @@ export async function analyzePdfPageWithVision(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -5298,6 +5896,7 @@ export async function analyzePdfPageWithVision(params: {
   scribbleTranscript: string;
   aiSummaryNote: string;
 }> {
+  throwIfAborted(params.signal);
   const hintSnippet = params.selectableTextHint?.trim()
     ? params.selectableTextHint.trim().slice(0, 1800)
     : '(Tidak ada lapisan teks terdeteksi atau sangat minim)';
@@ -5310,6 +5909,8 @@ export async function analyzePdfPageWithVision(params: {
     temperature: 0.2,
     maxTokens: 2200,
     useJsonMode: true,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
     messages: [
       {
         role: 'system',
@@ -5373,10 +5974,13 @@ export async function summarizeDigitalPdfPagesBatch(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
 }): Promise<Record<number, string>> {
+  throwIfAborted(params.signal);
   if (params.pages.length === 0) return {};
 
   const inputBlocks = params.pages
@@ -5391,6 +5995,8 @@ export async function summarizeDigitalPdfPagesBatch(params: {
     temperature: 0.25,
     maxTokens: 2200,
     useJsonMode: true,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
     messages: [
       {
         role: 'system',
@@ -5448,10 +6054,13 @@ export async function startFeynmanChallenge(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
 }): Promise<{ promptQuestion: string; requestId: string }> {
+  throwIfAborted(params.signal);
   const isEn = params.studySet.language === 'en';
   const hasKey = params.slots.some(
     (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid'
@@ -5476,6 +6085,8 @@ export async function startFeynmanChallenge(params: {
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.65,
     maxTokens: 600,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
     messages: [
       {
         role: 'system',
@@ -5511,6 +6122,8 @@ export async function evaluateFeynmanExplanation(params: {
   activeSlotIndex: number;
   model: string;
   slotModelOverrides?: SlotModelOverrides;
+  signal?: AbortSignal;
+  onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
   onRotationNotice?: (msg: string) => void;
@@ -5519,6 +6132,7 @@ export async function evaluateFeynmanExplanation(params: {
   evaluation: FeynmanEvaluation;
   requestId: string;
 }> {
+  throwIfAborted(params.signal);
   const personaHint = `Respond in the voice of a Curious Critical Beginner Student ("Siswa Pemula yang Kritis") probing the user's explanation gently but incisively.`;
 
   const historyText = params.history
@@ -5534,6 +6148,8 @@ export async function evaluateFeynmanExplanation(params: {
     temperature: 0.4,
     maxTokens: 1600,
     useJsonMode: true,
+    signal: params.signal,
+    onSlotMutate: params.onSlotMutate,
     messages: [
       {
         role: 'system',

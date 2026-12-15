@@ -5,6 +5,7 @@ import {
   formatUserAnswerSummary,
   getQuestionTypeLabel,
 } from '../utils/questionHelpers';
+import { resolveQuestionKnowledgeContext } from '../utils/knowledgeGraph';
 import { RichStudyText } from './RichStudyText';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
 import { Calculus3DVisualPanel } from './Calculus3DVisualPanel';
@@ -306,7 +307,8 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
                     {studySet.materials.length > 0 && onOpenGrounding && (
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          const kgCtx = resolveQuestionKnowledgeContext(studySet, item.question);
                           onOpenGrounding({
                             title: item.question.question.slice(0, 80),
                             queryText: item.question.question,
@@ -317,12 +319,13 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
                               item.question.question,
                               ...(item.question.coveredChecklistLabels || []),
                             ],
-                          })
-                        }
+                            ...kgCtx,
+                          });
+                        }}
                         className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-xs font-medium text-[#E8A838] transition-colors whitespace-nowrap shrink-0"
                       >
                         <FileSearch className="w-3.5 h-3.5" />
-                        {isId ? 'Cek di Halaman Materi' : 'Check Source Page'}
+                        {isId ? 'Lihat Asal Soal & Materi' : 'Check Source & Context'}
                       </button>
                     )}
                     <button

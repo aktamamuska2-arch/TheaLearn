@@ -59,7 +59,9 @@ function openAppStoreDb(): Promise<IDBDatabase> {
   });
 }
 
-async function writeCompressedIdb(key: string, data: unknown): Promise<void> {
+const idbWriteQueues: Map<string, Promise<void>> = new Map();
+
+async function writeCompressedIdbNow(key: string, data: unknown): Promise<void> {
   try {
     const compressed = await compressGzip(data);
     const db = await openAppStoreDb();
@@ -81,21 +83,45 @@ async function writeCompressedIdb(key: string, data: unknown): Promise<void> {
   }
 }
 
-async function readCompressedIdb<T>(key: string): Promise<T | null> {
+function writeCompressedIdb(key: string, data: unknown): Promise<void> {
+  const prev = idbWriteQueues.get(key) ?? Promise.resolve();
+  const next = prev
+    .catch(() => undefined)
+    .then(() => writeCompressedIdbNow(key, data));
+  const tracked = next.finally(() => {
+    if (idbWriteQueues.get(key) === tracked) {
+      idbWriteQueues.delete(key);
+    }
+  });
+  idbWriteQueues.set(key, tracked);
+  return tracked;
+}
+
+export async function flushPendingStorageWrites(): Promise<void> {
+  await Promise.all(Array.from(idbWriteQueues.values()));
+}
+
+type IdbReadResult<T> =
+  | { status: 'found'; data: T }
+  | { status: 'missing' }
+  | { status: 'error' };
+
+async function readCompressedIdbResult<T>(key: string): Promise<IdbReadResult<T>> {
   try {
     const db = await openAppStoreDb();
-    const record = await new Promise<{ key: string; data: Uint8Array } | null>((resolve) => {
+    const record = await new Promise<{ key: string; data: Uint8Array } | null>((resolve, reject) => {
       const tx = db.transaction(IDB_STORE_TABLE, 'readonly');
       const store = tx.objectStore(IDB_STORE_TABLE);
       const req = store.get(key);
       req.onsuccess = () => resolve((req.result as { key: string; data: Uint8Array } | undefined) ?? null);
-      req.onerror = () => resolve(null);
+      req.onerror = () => reject(req.error || new Error('IndexedDB read failed'));
     });
     db.close();
-    if (!record || !record.data) return null;
-    return await decompressGzip<T>(record.data);
+    if (!record || !record.data) return { status: 'missing' };
+    const decoded = await decompressGzip<T>(record.data);
+    return { status: 'found', data: decoded };
   } catch {
-    return null;
+    return { status: 'error' };
   }
 }
 
@@ -105,6 +131,21 @@ let cachedExamHistory: ExamSession[] | null = null;
 let cachedResearchProjects: ResearchProject[] | null = null;
 const hydrationListeners: Set<() => void> = new Set();
 let isStorageHydrated = false;
+let initStoragePromise: Promise<void> | null = null;
+
+export function isAppStorageHydrated(): boolean {
+  return isStorageHydrated;
+}
+
+export function resetAppStorageStateForTests(): void {
+  cachedStudySets = null;
+  cachedExamHistory = null;
+  cachedResearchProjects = null;
+  isStorageHydrated = false;
+  initStoragePromise = null;
+  hydrationListeners.clear();
+  idbWriteQueues.clear();
+}
 
 export function onStorageHydrated(cb: () => void): () => void {
   hydrationListeners.add(cb);
@@ -119,69 +160,89 @@ export function onStorageHydrated(cb: () => void): () => void {
 /**
  * Initialize high-capacity storage:
  * Loads compressed data from IndexedDB, migrates legacy localStorage data,
- * and notifies subscribers once hydrated.
+ * and notifies subscribers once hydrated (single-flight).
  */
 export async function initAppStorage(): Promise<void> {
-  try {
-    // 1. Study sets
-    const idbSets = await readCompressedIdb<StudySet[]>(KEYS.STUDY_SETS);
-    if (idbSets && Array.isArray(idbSets) && idbSets.length > 0) {
-      cachedStudySets = sanitizeLoadedStudySets(idbSets);
-    } else {
-      // Check legacy localStorage
-      const legacy = safeRead<StudySet[] | null>(KEYS.STUDY_SETS, null);
-      if (legacy && Array.isArray(legacy) && legacy.length > 0) {
-        cachedStudySets = sanitizeLoadedStudySets(legacy);
-        // Migrate to compressed IndexedDB
-        await writeCompressedIdb(KEYS.STUDY_SETS, cachedStudySets);
+  if (isStorageHydrated) return;
+  if (initStoragePromise) return initStoragePromise;
+
+  initStoragePromise = (async () => {
+    try {
+      // 1. Study sets
+      const idbSetsRes = await readCompressedIdbResult<StudySet[]>(KEYS.STUDY_SETS);
+      if (idbSetsRes.status === 'found' && Array.isArray(idbSetsRes.data) && idbSetsRes.data.length > 0) {
+        cachedStudySets = sanitizeLoadedStudySets(idbSetsRes.data);
       } else {
-        cachedStudySets = [...CATALOG_STUDY_SETS];
-        await writeCompressedIdb(KEYS.STUDY_SETS, cachedStudySets);
+        // Check legacy localStorage
+        const legacy = safeRead<StudySet[] | null>(KEYS.STUDY_SETS, null);
+        if (legacy && Array.isArray(legacy) && legacy.length > 0) {
+          cachedStudySets = sanitizeLoadedStudySets(legacy);
+          // Migrate to compressed IndexedDB only when IDB is cleanly missing/empty
+          if (idbSetsRes.status === 'missing') {
+            await writeCompressedIdb(KEYS.STUDY_SETS, cachedStudySets);
+          }
+        } else {
+          cachedStudySets = [...CATALOG_STUDY_SETS];
+          if (idbSetsRes.status === 'missing') {
+            await writeCompressedIdb(KEYS.STUDY_SETS, cachedStudySets);
+          }
+        }
       }
-    }
 
-    // 2. Exam history
-    const idbExams = await readCompressedIdb<ExamSession[]>(KEYS.EXAM_HISTORY);
-    if (idbExams && Array.isArray(idbExams)) {
-      cachedExamHistory = idbExams.map((ex) => ({
-        ...ex,
-        questions: normalizeQuestionListAudit(ex.questions),
-      }));
-    } else {
-      const legacy = safeRead<ExamSession[]>(KEYS.EXAM_HISTORY, []);
-      cachedExamHistory = legacy.map((ex) => ({
-        ...ex,
-        questions: normalizeQuestionListAudit(ex.questions),
-      }));
-      if (cachedExamHistory.length > 0) {
-        await writeCompressedIdb(KEYS.EXAM_HISTORY, cachedExamHistory);
+      // 2. Exam history
+      const idbExamsRes = await readCompressedIdbResult<ExamSession[]>(KEYS.EXAM_HISTORY);
+      if (idbExamsRes.status === 'found' && Array.isArray(idbExamsRes.data)) {
+        cachedExamHistory = idbExamsRes.data.map((ex) => ({
+          ...ex,
+          questions: normalizeQuestionListAudit(ex.questions),
+        }));
+      } else {
+        const legacy = safeRead<ExamSession[]>(KEYS.EXAM_HISTORY, []);
+        cachedExamHistory = legacy.map((ex) => ({
+          ...ex,
+          questions: normalizeQuestionListAudit(ex.questions),
+        }));
+        if (idbExamsRes.status === 'missing' && cachedExamHistory.length > 0) {
+          await writeCompressedIdb(KEYS.EXAM_HISTORY, cachedExamHistory);
+        }
       }
-    }
 
-    // 3. Research projects
-    const idbProjects = await readCompressedIdb<ResearchProject[]>(KEYS.RESEARCH_PROJECTS);
-    if (idbProjects && Array.isArray(idbProjects)) {
-      cachedResearchProjects = idbProjects;
-    } else {
-      const legacy = safeRead<ResearchProject[]>(KEYS.RESEARCH_PROJECTS, []);
-      cachedResearchProjects = legacy;
-      if (cachedResearchProjects.length > 0) {
-        await writeCompressedIdb(KEYS.RESEARCH_PROJECTS, cachedResearchProjects);
+      // 3. Research projects
+      const idbProjectsRes = await readCompressedIdbResult<ResearchProject[]>(KEYS.RESEARCH_PROJECTS);
+      if (idbProjectsRes.status === 'found' && Array.isArray(idbProjectsRes.data)) {
+        cachedResearchProjects = idbProjectsRes.data;
+      } else {
+        const legacy = safeRead<ResearchProject[]>(KEYS.RESEARCH_PROJECTS, []);
+        cachedResearchProjects = legacy;
+        if (idbProjectsRes.status === 'missing' && cachedResearchProjects.length > 0) {
+          await writeCompressedIdb(KEYS.RESEARCH_PROJECTS, cachedResearchProjects);
+        }
       }
-    }
 
-    isStorageHydrated = true;
-    for (const listener of hydrationListeners) {
-      try {
-        listener();
-      } catch (err) {
-        console.error('Error in storage hydration listener:', err);
+      isStorageHydrated = true;
+      for (const listener of hydrationListeners) {
+        try {
+          listener();
+        } catch (err) {
+          console.error('Error in storage hydration listener:', err);
+        }
       }
+    } catch (err) {
+      console.error('initAppStorage error:', err);
+      isStorageHydrated = true;
+      for (const listener of hydrationListeners) {
+        try {
+          listener();
+        } catch (listenerErr) {
+          console.error('Error in storage hydration listener:', listenerErr);
+        }
+      }
+    } finally {
+      initStoragePromise = null;
     }
-  } catch (err) {
-    console.error('initAppStorage error:', err);
-    isStorageHydrated = true;
-  }
+  })();
+
+  return initStoragePromise;
 }
 
 export function createInitialSlots(): ApiKeySlot[] {
@@ -258,6 +319,7 @@ function sanitizeLoadedStudySets(saved: StudySet[]): StudySet[] {
         : 'auto',
     optionCount: s.optionCount === 5 ? 5 : 4,
     mindMap: s.mindMap ?? null,
+    knowledgeGraph: s.knowledgeGraph ?? null,
     questions: normalizeQuestionListAudit(s.questions),
     mistakes: Array.isArray(s.mistakes)
       ? s.mistakes.map((m) =>

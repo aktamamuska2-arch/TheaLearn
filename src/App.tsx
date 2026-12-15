@@ -44,6 +44,7 @@ import {
 import {
   computeMaterialFingerprint,
   initAppStorage,
+  isAppStorageHydrated,
   loadActiveSetId,
   loadActiveSlotIndex,
   DEFAULT_SLOT_MODEL_OVERRIDES,
@@ -69,12 +70,15 @@ import {
   saveStudySets,
   saveUiLanguage,
 } from './utils/storage';
+import { isAbortError } from './utils/abort';
+import { applySingleSlotMutation, SlotMutateFn } from './utils/slotState';
 import {
   analyzeMistakePatterns,
   fetchCoarenaModels,
   generateAdaptiveQuestions,
-  generateConceptMindMap,
   generateFlashcards,
+  generateKnowledgeGraph,
+  generateKnowledgeGraphAndMindMap,
   generateParaphrasedRemedialQuestion,
   generateStudyGuide,
   generateWeakSpotDrillQuestions,
@@ -83,6 +87,10 @@ import {
   selectNextUncoveredChecklistItems,
   sendCoarenaFeedback,
 } from './services/coarenaService';
+import {
+  convertKnowledgeGraphToMindMap,
+  updateKnowledgeGraphMastery,
+} from './utils/knowledgeGraph';
 import { computeOverallAuditStatus } from './utils/questionAudit';
 import { exportStudySetJson } from './utils/exportImport';
 import { HomeView } from './components/HomeView';
@@ -120,6 +128,7 @@ import {
 } from 'lucide-react';
 
 export default function App() {
+  const [storageReady, setStorageReady] = useState<boolean>(() => isAppStorageHydrated());
   const [studySets, setStudySets] = useState<StudySet[]>(() => loadStudySets());
   const [activeSetId, setActiveSetId] = useState<string>(() =>
     loadActiveSetId(loadStudySets())
@@ -197,6 +206,14 @@ export default function App() {
   const slotsRef = useRef<ApiKeySlot[]>(slots);
   const activeSlotRef = useRef<number>(activeSlotIndex);
   const questionResetEpochRef = useRef<number>(0);
+  const hasAppliedHydrationRef = useRef<boolean>(isAppStorageHydrated());
+  const explicitGenAbortRef = useRef<AbortController | null>(null);
+  const prefetchAbortRef = useRef<AbortController | null>(null);
+  const reauditAbortRef = useRef<AbortController | null>(null);
+  const architectAbortRef = useRef<AbortController | null>(null);
+  const secondaryGenAbortRef = useRef<AbortController | null>(null);
+  const remedialAbortRef = useRef<Set<AbortController>>(new Set());
+  const abortSetOwnerRef = useRef<WeakMap<AbortController, string>>(new WeakMap());
 
   const appendTraceEvent = useCallback((evt: GenerationTraceEvent) => {
     setGenerationTrace((prev) => [evt, ...prev].slice(0, 60));
@@ -218,13 +235,36 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    initAppStorage();
-    const unsub = onStorageHydrated(() => {
-      setStudySets(loadStudySets());
-      setExamHistory(loadExamHistory());
-      setResearchProjects(loadResearchProjects());
+    let mounted = true;
+    const applyHydratedState = () => {
+      if (!mounted) return;
+      if (!hasAppliedHydrationRef.current) {
+        hasAppliedHydrationRef.current = true;
+        const hydratedSets = loadStudySets();
+        const hydratedProjects = loadResearchProjects();
+        setStudySets(hydratedSets);
+        setActiveSetId(loadActiveSetId(hydratedSets));
+        setExamHistory(loadExamHistory());
+        setResearchProjects(hydratedProjects);
+        setActiveResearchId((prev) =>
+          prev && hydratedProjects.some((p) => p.id === prev)
+            ? prev
+            : (hydratedProjects[0]?.id ?? null)
+        );
+      }
+      setStorageReady(true);
+    };
+
+    const unsub = onStorageHydrated(applyHydratedState);
+    void initAppStorage().then(() => {
+      if (mounted && isAppStorageHydrated()) {
+        applyHydratedState();
+      }
     });
-    return unsub;
+    return () => {
+      mounted = false;
+      unsub();
+    };
   }, []);
 
   useEffect(() => {
@@ -236,6 +276,12 @@ export default function App() {
   }, [activeSlotIndex]);
 
   const syncSlots = useCallback((next: ApiKeySlot[]) => {
+    slotsRef.current = next;
+    setSlots(next);
+  }, []);
+
+  const mutateSlot = useCallback<SlotMutateFn>((slotIndex, updater) => {
+    const next = applySingleSlotMutation(slotsRef.current, slotIndex, updater);
     slotsRef.current = next;
     setSlots(next);
   }, []);
@@ -265,14 +311,16 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  // Persist to localStorage
+  // Persist to localStorage + IndexedDB ONLY after async startup hydration finishes
   useEffect(() => {
+    if (!storageReady) return;
     saveStudySets(studySets);
-  }, [studySets]);
+  }, [studySets, storageReady]);
 
   useEffect(() => {
+    if (!storageReady) return;
     saveActiveSetId(activeSetId);
-  }, [activeSetId]);
+  }, [activeSetId, storageReady]);
 
   useEffect(() => {
     saveApiKeySlots(slots);
@@ -299,16 +347,119 @@ export default function App() {
   }, [feedbackLogs]);
 
   useEffect(() => {
+    if (!storageReady) return;
     saveExamHistory(examHistory);
-  }, [examHistory]);
+  }, [examHistory, storageReady]);
 
   useEffect(() => {
+    if (!storageReady) return;
     saveResearchProjects(researchProjects);
-  }, [researchProjects]);
+  }, [researchProjects, storageReady]);
 
   useEffect(() => {
     saveSlotModelOverrides(slotModelOverrides);
   }, [slotModelOverrides]);
+
+  const abortBackgroundQuestionTasks = useCallback(() => {
+    prefetchAbortRef.current?.abort();
+    prefetchAbortRef.current = null;
+    reauditAbortRef.current?.abort();
+    reauditAbortRef.current = null;
+    prefetchLockRef.current = false;
+    reauditLockRef.current = false;
+    setIsBackgroundPrefetching(false);
+  }, []);
+
+  const abortAllSetScopedTasks = useCallback(() => {
+    explicitGenAbortRef.current?.abort();
+    explicitGenAbortRef.current = null;
+    architectAbortRef.current?.abort();
+    architectAbortRef.current = null;
+    secondaryGenAbortRef.current?.abort();
+    secondaryGenAbortRef.current = null;
+    prefetchAbortRef.current?.abort();
+    prefetchAbortRef.current = null;
+    reauditAbortRef.current?.abort();
+    reauditAbortRef.current = null;
+    remedialAbortRef.current.forEach((ctrl) => ctrl.abort());
+    remedialAbortRef.current.clear();
+
+    architectInFlightRef.current.clear();
+    prefetchLockRef.current = false;
+    reauditLockRef.current = false;
+    setPendingRemedialCount(0);
+    setIsGenerating(false);
+    setGenerationTarget(null);
+    setIsGeneratingMindMap(false);
+    setIsAnalyzingMistakes(false);
+    setIsGeneratingDrill(false);
+    setIsBackgroundPrefetching(false);
+    setGuideGenerationProgress('');
+  }, []);
+
+  const abortTasksForSet = useCallback((closingSetId: string) => {
+    const belongsToSet = (ctrl: AbortController | null) => {
+      if (!ctrl) return false;
+      const owner = abortSetOwnerRef.current.get(ctrl);
+      return !owner || owner === closingSetId;
+    };
+
+    if (belongsToSet(explicitGenAbortRef.current)) {
+      explicitGenAbortRef.current?.abort();
+      explicitGenAbortRef.current = null;
+      setIsGenerating(false);
+      setGenerationTarget(null);
+      setIsBackgroundPrefetching(false);
+      setGuideGenerationProgress('');
+    }
+    if (belongsToSet(architectAbortRef.current)) {
+      architectAbortRef.current?.abort();
+      architectAbortRef.current = null;
+      architectInFlightRef.current.delete(closingSetId);
+    }
+    if (belongsToSet(secondaryGenAbortRef.current)) {
+      secondaryGenAbortRef.current?.abort();
+      secondaryGenAbortRef.current = null;
+      setIsGeneratingMindMap(false);
+      setIsAnalyzingMistakes(false);
+      setIsGeneratingDrill(false);
+    }
+    if (belongsToSet(prefetchAbortRef.current)) {
+      prefetchAbortRef.current?.abort();
+      prefetchAbortRef.current = null;
+      prefetchLockRef.current = false;
+      setIsBackgroundPrefetching(false);
+    }
+    if (belongsToSet(reauditAbortRef.current)) {
+      reauditAbortRef.current?.abort();
+      reauditAbortRef.current = null;
+      reauditLockRef.current = false;
+    }
+
+    const remainingRemedial: AbortController[] = [];
+    remedialAbortRef.current.forEach((ctrl) => {
+      if (belongsToSet(ctrl)) {
+        ctrl.abort();
+      } else {
+        remainingRemedial.push(ctrl);
+      }
+    });
+    remedialAbortRef.current = new Set(remainingRemedial);
+    setPendingRemedialCount(remainingRemedial.length);
+  }, []);
+
+  useEffect(() => {
+    const closingSetId = activeSetId;
+    return () => {
+      abortTasksForSet(closingSetId);
+    };
+  }, [activeSetId, abortTasksForSet]);
+
+  useEffect(() => {
+    return () => {
+      abortAllSetScopedTasks();
+    };
+  }, [abortAllSetScopedTasks]);
 
   const activeSet =
     studySets.find((s) => s.id === activeSetId) ?? studySets[0];
@@ -333,6 +484,16 @@ export default function App() {
 
   const handleOpenGrounding = useCallback((req: GroundingRequest) => {
     setGroundingRequest(req);
+  }, []);
+
+  const handleOpenStudyGuideSection = useCallback((sectionIndex: number) => {
+    setActiveTab('study_guide');
+    setTimeout(() => {
+      const el = document.getElementById(`guide-section-${sectionIndex}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 120);
   }, []);
 
   const handleSaveFeynmanSession = useCallback(
@@ -432,6 +593,8 @@ export default function App() {
       if (!needsArchitect) return targetSet;
       if (architectInFlightRef.current.has(targetSet.id)) return targetSet;
 
+      const controller = new AbortController();
+      architectAbortRef.current = controller;
       architectInFlightRef.current.add(targetSet.id);
       if (notifyUser) {
         showToast(
@@ -443,13 +606,37 @@ export default function App() {
       }
 
       try {
+        // Knowledge Graph First: ensure canonical Knowledge Graph exists before drafting Study Guide
+        let kg = targetSet.knowledgeGraph ?? null;
+        let projectedMap = targetSet.mindMap ?? null;
+        if (!kg || !kg.nodes || kg.nodes.length < 3) {
+          kg = await generateKnowledgeGraph({
+            studySet: targetSet,
+            slots: slotsRef.current,
+            activeSlotIndex: activeSlotRef.current,
+            model: selectedModel,
+            slotModelOverrides,
+            signal: controller.signal,
+            onSlotMutate: mutateSlot,
+            onSlotsChange: syncSlots,
+            onActiveSlotChange: syncActiveSlot,
+            onRotationNotice: (msg) => showToast(msg, 'info'),
+            onTraceEvent: appendTraceEvent,
+          });
+          projectedMap = convertKnowledgeGraphToMindMap(kg);
+        }
+
+        if (controller.signal.aborted) return targetSet;
+        const setWithKg: StudySet = { ...targetSet, knowledgeGraph: kg };
         const guide = await generateStudyGuide({
-          studySet: targetSet,
+          studySet: setWithKg,
           slots: slotsRef.current,
           activeSlotIndex: activeSlotRef.current,
           model: selectedModel,
           slotModelOverrides,
           availableModels,
+          signal: controller.signal,
+          onSlotMutate: mutateSlot,
           onSlotsChange: syncSlots,
           onActiveSlotChange: syncActiveSlot,
           onRotationNotice: (msg) => showToast(msg, 'info'),
@@ -457,26 +644,39 @@ export default function App() {
           onLiveThinking: setLiveThinkingText,
         });
 
+        if (controller.signal.aborted) return targetSet;
+        const syncedMap = kg ? convertKnowledgeGraphToMindMap(kg) : projectedMap;
         const updated: StudySet = {
-          ...targetSet,
+          ...setWithKg,
+          knowledgeGraph: kg,
+          mindMap: syncedMap,
           studyGuide: guide,
           updatedAt: Date.now(),
         };
         updateSetById(targetSet.id, (prev) => ({
           ...prev,
+          knowledgeGraph: kg,
+          mindMap: syncedMap ?? prev.mindMap,
           studyGuide: guide,
           updatedAt: Date.now(),
         }));
         return updated;
+      } catch (err) {
+        if (isAbortError(err, controller.signal)) return targetSet;
+        throw err;
       } finally {
+        if (architectAbortRef.current === controller) {
+          architectAbortRef.current = null;
+        }
         architectInFlightRef.current.delete(targetSet.id);
       }
     },
-    [selectedModel, slotModelOverrides, availableModels, isId, showToast, updateSetById, syncSlots, syncActiveSlot, appendTraceEvent]
+    [selectedModel, slotModelOverrides, availableModels, isId, showToast, updateSetById, mutateSlot, syncSlots, syncActiveSlot, appendTraceEvent]
   );
 
   // Aggressive Zero-Wait Prefetcher: keeps >=5 unanswered questions ready in Smart Study & pre-warms from nearby tabs
   useEffect(() => {
+    if (!storageReady) return;
     const isPrefetchTab =
       activeTab === 'smart_study' ||
       activeTab === 'materials' ||
@@ -504,6 +704,10 @@ export default function App() {
       prefetchLockRef.current = true;
       setIsBackgroundPrefetching(true);
 
+      const controller = new AbortController();
+      prefetchAbortRef.current?.abort();
+      prefetchAbortRef.current = controller;
+
       const epochAtStart = questionResetEpochRef.current;
       const targetSetId = activeSet.id;
       const batchSize =
@@ -527,13 +731,21 @@ export default function App() {
         model: selectedModel,
         slotModelOverrides,
         availableModels,
+        signal: controller.signal,
+        onSlotMutate: mutateSlot,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
         onTraceEvent: appendTraceEvent,
         onLiveThinking: setLiveThinkingText,
         onBatchReady: (batchQuestions) => {
-          if (questionResetEpochRef.current !== epochAtStart || batchQuestions.length === 0) return;
+          if (
+            controller.signal.aborted ||
+            questionResetEpochRef.current !== epochAtStart ||
+            batchQuestions.length === 0
+          ) {
+            return;
+          }
           updateSetById(targetSetId, (prev) => {
             const existingIds = new Set(prev.questions.map((q) => q.id));
             const unique = batchQuestions.filter((q) => !existingIds.has(q.id));
@@ -547,16 +759,21 @@ export default function App() {
           });
         },
       })
-        .catch(() => {
+        .catch((err) => {
+          if (isAbortError(err, controller.signal)) return;
           // Back off for 60s on failure so background prefetch never loops/spams API keys
           prefetchCooldownUntilRef.current = Date.now() + 60_000;
         })
         .finally(() => {
-          prefetchLockRef.current = false;
-          setIsBackgroundPrefetching(false);
+          if (prefetchAbortRef.current === controller) {
+            prefetchAbortRef.current = null;
+            prefetchLockRef.current = false;
+            setIsBackgroundPrefetching(false);
+          }
         });
     }
   }, [
+    storageReady,
     activeTab,
     activeSet,
     questionIndexBySet,
@@ -570,6 +787,7 @@ export default function App() {
     showToast,
     ensureStudyGuideArchitect,
     markQuestionsOnChecklist,
+    mutateSlot,
     syncSlots,
     syncActiveSlot,
     appendTraceEvent,
@@ -577,7 +795,7 @@ export default function App() {
 
   // Silent Background Auto-Reauditor: rescues unanswered non-fallback 'unverified' questions when idle
   useEffect(() => {
-    if (!activeSet || isGenerating || prefetchLockRef.current || reauditLockRef.current) return;
+    if (!storageReady || !activeSet || isGenerating || prefetchLockRef.current || reauditLockRef.current) return;
     const hasHealthyKey = slots.some(
       (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid' && s.status !== 'exhausted'
     );
@@ -597,6 +815,10 @@ export default function App() {
     if (candidates.length === 0) return;
 
     reauditLockRef.current = true;
+    const controller = new AbortController();
+    reauditAbortRef.current?.abort();
+    reauditAbortRef.current = controller;
+
     const epochAtStart = questionResetEpochRef.current;
     const targetSetId = activeSet.id;
 
@@ -608,11 +830,19 @@ export default function App() {
       model: selectedModel,
       slotModelOverrides,
       availableModels,
+      signal: controller.signal,
+      onSlotMutate: mutateSlot,
       onSlotsChange: syncSlots,
       onTraceEvent: appendTraceEvent,
     })
       .then(({ updatedById }) => {
-        if (questionResetEpochRef.current !== epochAtStart || updatedById.size === 0) return;
+        if (
+          controller.signal.aborted ||
+          questionResetEpochRef.current !== epochAtStart ||
+          updatedById.size === 0
+        ) {
+          return;
+        }
         updateSetById(targetSetId, (prev) => ({
           ...prev,
           questions: prev.questions.map((q) => updatedById.get(q.id) ?? q),
@@ -623,9 +853,13 @@ export default function App() {
         // Silent best-effort background upgrade
       })
       .finally(() => {
-        reauditLockRef.current = false;
+        if (reauditAbortRef.current === controller) {
+          reauditAbortRef.current = null;
+          reauditLockRef.current = false;
+        }
       });
   }, [
+    storageReady,
     activeSet,
     isGenerating,
     slots,
@@ -633,31 +867,39 @@ export default function App() {
     slotModelOverrides,
     availableModels,
     updateSetById,
+    mutateSlot,
     syncSlots,
     syncActiveSlot,
     appendTraceEvent,
   ]);
 
-  const handleUpdateSlot = (slotIndex: number, patch: Partial<ApiKeySlot>) => {
-    setSlots((prev) =>
-      prev.map((s) => (s.slotIndex === slotIndex ? { ...s, ...patch } : s))
-    );
-  };
+  const handleUpdateSlot = useCallback((slotIndex: number, patch: Partial<ApiKeySlot>) => {
+    const next = applySingleSlotMutation(slotsRef.current, slotIndex, (s) => ({
+      ...s,
+      ...patch,
+    }));
+    slotsRef.current = next;
+    setSlots(next);
+  }, []);
 
-  const handleSetActiveSlot = (slotIndex: number) => {
+  const handleSetActiveSlot = useCallback((slotIndex: number) => {
+    activeSlotRef.current = slotIndex;
     setActiveSlotIndex(slotIndex);
-    setSlots((prev) =>
-      prev.map((s) => {
-        if (s.slotIndex === slotIndex && s.apiKey.trim()) {
-          return { ...s, status: 'active' };
-        }
-        if (s.status === 'active') {
-          return { ...s, status: s.apiKey.trim() ? 'ready' : 'empty' };
-        }
-        return s;
-      })
-    );
-  };
+    const next = slotsRef.current.map((s) => {
+      if (s.slotIndex === slotIndex && s.apiKey.trim()) {
+        return { ...s, status: 'active' as const };
+      }
+      if (s.status === 'active') {
+        return {
+          ...s,
+          status: (s.apiKey.trim() ? 'ready' : 'empty') as ApiKeySlot['status'],
+        };
+      }
+      return s;
+    });
+    slotsRef.current = next;
+    setSlots(next);
+  }, []);
 
   const handleResetAllExhausted = () => {
     syncSlots(
@@ -677,6 +919,11 @@ export default function App() {
   const handleGenerateQuestions = async (count = 4, overrideSet?: StudySet) => {
     const targetSet = overrideSet ?? activeSet;
     if (!targetSet) return;
+    abortBackgroundQuestionTasks();
+    explicitGenAbortRef.current?.abort();
+    const controller = new AbortController();
+    explicitGenAbortRef.current = controller;
+
     prefetchCooldownUntilRef.current = 0;
     const epochAtStart = questionResetEpochRef.current;
     const initialPrevCount = targetSet.questions.length;
@@ -702,13 +949,21 @@ export default function App() {
         model: selectedModel,
         slotModelOverrides,
         availableModels,
+        signal: controller.signal,
+        onSlotMutate: mutateSlot,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
         onTraceEvent: appendTraceEvent,
         onLiveThinking: setLiveThinkingText,
         onBatchReady: (batchQuestions) => {
-          if (questionResetEpochRef.current !== epochAtStart || batchQuestions.length === 0) return;
+          if (
+            controller.signal.aborted ||
+            questionResetEpochRef.current !== epochAtStart ||
+            batchQuestions.length === 0
+          ) {
+            return;
+          }
           updateSetById(targetSet.id, (prev) => {
             const existingIds = new Set(prev.questions.map((q) => q.id));
             const unique = batchQuestions.filter((q) => !existingIds.has(q.id));
@@ -730,6 +985,8 @@ export default function App() {
           }
         },
       });
+
+      if (controller.signal.aborted) return;
 
       if (!unlockedUi && questionResetEpochRef.current === epochAtStart && res.questions.length > 0) {
         updateSetById(targetSet.id, (prev) => {
@@ -759,16 +1016,25 @@ export default function App() {
         'success'
       );
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       showToast(err instanceof Error ? err.message : 'Gagal membuat soal AI.', 'error');
     } finally {
-      setIsGenerating(false);
-      setGenerationTarget(null);
-      setIsBackgroundPrefetching(false);
+      if (explicitGenAbortRef.current === controller) {
+        explicitGenAbortRef.current = null;
+        setIsGenerating(false);
+        setGenerationTarget(null);
+        setIsBackgroundPrefetching(false);
+      }
     }
   };
 
   const handleDrillChecklistItem = async (item: StudyGuideChecklistItem) => {
     if (!activeSet) return;
+    abortBackgroundQuestionTasks();
+    explicitGenAbortRef.current?.abort();
+    const controller = new AbortController();
+    explicitGenAbortRef.current = controller;
+
     const targetSetId = activeSet.id;
     const initialPrevCount = activeSet.questions.length;
     const epochAtStart = questionResetEpochRef.current;
@@ -789,13 +1055,21 @@ export default function App() {
         model: selectedModel,
         slotModelOverrides,
         availableModels,
+        signal: controller.signal,
+        onSlotMutate: mutateSlot,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
         onTraceEvent: appendTraceEvent,
         onLiveThinking: setLiveThinkingText,
         onBatchReady: (batchQuestions) => {
-          if (questionResetEpochRef.current !== epochAtStart || batchQuestions.length === 0) return;
+          if (
+            controller.signal.aborted ||
+            questionResetEpochRef.current !== epochAtStart ||
+            batchQuestions.length === 0
+          ) {
+            return;
+          }
           updateSetById(targetSetId, (prev) => {
             const existingIds = new Set(prev.questions.map((q) => q.id));
             const unique = batchQuestions.filter((q) => !existingIds.has(q.id));
@@ -821,6 +1095,8 @@ export default function App() {
         },
       });
 
+      if (controller.signal.aborted) return;
+
       if (!unlockedUi && questionResetEpochRef.current === epochAtStart && res.questions.length > 0) {
         updateSetById(targetSetId, (prev) => {
           const existingIds = new Set(prev.questions.map((q) => q.id));
@@ -845,34 +1121,70 @@ export default function App() {
         'success'
       );
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       showToast(
         err instanceof Error ? err.message : 'Gagal membuat soal topik checklist.',
         'error'
       );
     } finally {
-      setIsGenerating(false);
-      setGenerationTarget(null);
-      setIsBackgroundPrefetching(false);
+      if (explicitGenAbortRef.current === controller) {
+        explicitGenAbortRef.current = null;
+        setIsGenerating(false);
+        setGenerationTarget(null);
+        setIsBackgroundPrefetching(false);
+      }
     }
   };
 
   const handleGenerateStudyGuide = async () => {
     if (!activeSet) return;
+    explicitGenAbortRef.current?.abort();
+    const controller = new AbortController();
+    explicitGenAbortRef.current = controller;
+
     setIsGenerating(true);
     setGenerationTarget('guide');
     setGuideGenerationProgress(
       isId
-        ? 'Agen 1 Penulis menyusun eksposisi mendalam & contoh kasus...'
-        : 'Agent 1 Author is drafting deep exposition & worked examples...'
+        ? 'Membangun Knowledge Graph 4-Layer sebagai sumber kebenaran...'
+        : 'Building 4-Layer Knowledge Graph as canonical source of truth...'
     );
     try {
+      let kg = activeSet.knowledgeGraph ?? null;
+      if (!kg || !kg.nodes || kg.nodes.length < 3) {
+        kg = await generateKnowledgeGraph({
+          studySet: activeSet,
+          slots: slotsRef.current,
+          activeSlotIndex: activeSlotRef.current,
+          model: selectedModel,
+          slotModelOverrides,
+          signal: controller.signal,
+          onSlotMutate: mutateSlot,
+          onSlotsChange: syncSlots,
+          onActiveSlotChange: syncActiveSlot,
+          onRotationNotice: (msg) => showToast(msg, 'info'),
+          onProgress: setGuideGenerationProgress,
+          onTraceEvent: appendTraceEvent,
+        });
+      }
+
+      if (controller.signal.aborted) return;
+
+      setGuideGenerationProgress(
+        isId
+          ? 'Agen 1 Penulis menyusun eksposisi mendalam terhubung ke Knowledge Graph...'
+          : 'Agent 1 Author is drafting deep exposition linked to Knowledge Graph...'
+      );
+      const setWithKg: StudySet = { ...activeSet, knowledgeGraph: kg };
       const guide = await generateStudyGuide({
-        studySet: activeSet,
+        studySet: setWithKg,
         slots: slotsRef.current,
         activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
         slotModelOverrides,
         availableModels,
+        signal: controller.signal,
+        onSlotMutate: mutateSlot,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
@@ -880,17 +1192,25 @@ export default function App() {
         onTraceEvent: appendTraceEvent,
         onLiveThinking: setLiveThinkingText,
       });
-      updateActiveSet({ studyGuide: guide });
+
+      if (controller.signal.aborted) return;
+
+      const syncedMindMap = kg ? convertKnowledgeGraphToMindMap(kg) : activeSet.mindMap;
+      updateActiveSet({
+        knowledgeGraph: kg,
+        mindMap: syncedMindMap,
+        studyGuide: guide,
+      });
       setActiveTab('study_guide');
       const statusLabel =
         guide.auditSummary?.overallStatus === 'reconciled'
           ? isId
-            ? 'Study Guide mendalam selesai & diperdalam oleh Dewan 4 Agen.'
-            : 'Deep Study Guide completed & enriched by 4-Agent Council.'
+            ? 'Study Guide & Knowledge Graph selesai & diperdalam oleh Dewan 4 Agen.'
+            : 'Deep Study Guide & Knowledge Graph completed & enriched by 4-Agent Council.'
           : guide.auditSummary?.overallStatus === 'pass'
           ? isId
-            ? 'Study Guide mendalam lolos verifikasi Dewan Agen.'
-            : 'Deep Study Guide verified by Multi-Agent Council.'
+            ? 'Study Guide mendalam lolos verifikasi Dewan Agen & tersinkron ke Knowledge Graph.'
+            : 'Deep Study Guide verified by Multi-Agent Council & synced to Knowledge Graph.'
           : guide.isLocalFallback
           ? isId
             ? 'Study Guide Cadangan Lokal disusun otomatis dari materi Anda.'
@@ -900,19 +1220,27 @@ export default function App() {
           : 'AI Study Guide generated (partial verification pending).';
       showToast(statusLabel, guide.isLocalFallback ? 'info' : 'success');
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       showToast(
         err instanceof Error ? err.message : 'Gagal membuat Study Guide.',
         'error'
       );
     } finally {
-      setIsGenerating(false);
-      setGenerationTarget(null);
-      setGuideGenerationProgress('');
+      if (explicitGenAbortRef.current === controller) {
+        explicitGenAbortRef.current = null;
+        setIsGenerating(false);
+        setGenerationTarget(null);
+        setGuideGenerationProgress('');
+      }
     }
   };
 
   const handleGenerateFlashcards = async () => {
     if (!activeSet) return;
+    explicitGenAbortRef.current?.abort();
+    const controller = new AbortController();
+    explicitGenAbortRef.current = controller;
+
     setIsGenerating(true);
     setGenerationTarget('flashcards');
     try {
@@ -924,10 +1252,13 @@ export default function App() {
         activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
         slotModelOverrides,
+        signal: controller.signal,
+        onSlotMutate: mutateSlot,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
       });
+      if (controller.signal.aborted) return;
       updateActiveSet({ flashcards: [...activeSet.flashcards, ...cards] });
       setActiveTab('flashcards');
       showToast(
@@ -937,13 +1268,17 @@ export default function App() {
         'success'
       );
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       showToast(
         err instanceof Error ? err.message : 'Gagal membuat Flashcards.',
         'error'
       );
     } finally {
-      setIsGenerating(false);
-      setGenerationTarget(null);
+      if (explicitGenAbortRef.current === controller) {
+        explicitGenAbortRef.current = null;
+        setIsGenerating(false);
+        setGenerationTarget(null);
+      }
     }
   };
 
@@ -963,6 +1298,8 @@ export default function App() {
         return;
       }
 
+      const controller = new AbortController();
+      remedialAbortRef.current.add(controller);
       setPendingRemedialCount((c) => c + 1);
       generateParaphrasedRemedialQuestion({
         studySet: setSnapshot,
@@ -971,18 +1308,22 @@ export default function App() {
         activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
         slotModelOverrides,
+        signal: controller.signal,
+        onSlotMutate: mutateSlot,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
       })
         .then((paraphrasedQ) => {
+          if (controller.signal.aborted) return;
           updateSetById(setSnapshot.id, (prev) => ({
             ...prev,
             questions: [...prev.questions, paraphrasedQ],
             updatedAt: Date.now(),
           }));
         })
-        .catch(() => {
+        .catch((err) => {
+          if (isAbortError(err, controller.signal)) return;
           const fallbackQ = buildOfflineRemedialFallback(missedQuestion, uiLang);
           updateSetById(setSnapshot.id, (prev) => ({
             ...prev,
@@ -991,10 +1332,11 @@ export default function App() {
           }));
         })
         .finally(() => {
+          remedialAbortRef.current.delete(controller);
           setPendingRemedialCount((c) => Math.max(0, c - 1));
         });
     },
-    [selectedModel, slotModelOverrides, uiLang, updateSetById, showToast, syncSlots, syncActiveSlot]
+    [selectedModel, slotModelOverrides, uiLang, updateSetById, showToast, mutateSlot, syncSlots, syncActiveSlot]
   );
 
   const handleAnswerQuestion = (
@@ -1100,6 +1442,11 @@ export default function App() {
           ...existingMistakes,
         ];
 
+    const nextKnowledgeGraph =
+      activeSet.knowledgeGraph && targetQ.targetConceptIds?.length
+        ? updateKnowledgeGraphMastery(activeSet.knowledgeGraph, targetQ.targetConceptIds, isCorrect)
+        : activeSet.knowledgeGraph;
+
     updateActiveSet({
       level: nextLevel,
       xpPercent: nextXp,
@@ -1110,6 +1457,7 @@ export default function App() {
       barChecklistStatuses: finalBarStatuses,
       completedStarChecklists: nextCompletedStarsList,
       mistakes: nextMistakes,
+      knowledgeGraph: nextKnowledgeGraph,
       questions: activeSet.questions.map((q) =>
         q.id === questionId ? updatedTargetQ : q
       ),
@@ -1130,6 +1478,8 @@ export default function App() {
       const rwConfig = targetQ.rewriteConfig;
       const rwAnswer = payload.rewriteAnswer || '';
       const targetSetId = activeSet.id;
+      const controller = new AbortController();
+      remedialAbortRef.current.add(controller);
       void gradeActivePassiveRewriteWithAi({
         userAnswer: rwAnswer,
         config: rwConfig,
@@ -1138,31 +1488,40 @@ export default function App() {
         activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
         slotModelOverrides,
+        signal: controller.signal,
+        onSlotMutate: mutateSlot,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
-      }).then((aiEval) => {
-        if (aiEval.gradedBy !== 'ai_rubric') return;
-        updateSetById(targetSetId, (prev) => ({
-          ...prev,
-          questions: prev.questions.map((q) =>
-            q.id === questionId
-              ? {
-                  ...q,
-                  rewriteEvaluation: aiEval,
-                  userIsCorrect: aiEval.isCorrect,
-                }
-              : q
-          ),
-          mistakes: aiEval.isCorrect
-            ? prev.mistakes.filter((m) => m.question.id !== questionId)
-            : prev.mistakes.map((m) =>
-                m.question.id === questionId && aiEval.errorTag
-                  ? { ...m, misconceptionTags: [aiEval.errorTag] }
-                  : m
-              ),
-        }));
-      });
+      })
+        .then((aiEval) => {
+          if (controller.signal.aborted || aiEval.gradedBy !== 'ai_rubric') return;
+          updateSetById(targetSetId, (prev) => ({
+            ...prev,
+            questions: prev.questions.map((q) =>
+              q.id === questionId
+                ? {
+                    ...q,
+                    rewriteEvaluation: aiEval,
+                    userIsCorrect: aiEval.isCorrect,
+                  }
+                : q
+            ),
+            mistakes: aiEval.isCorrect
+              ? prev.mistakes.filter((m) => m.question.id !== questionId)
+              : prev.mistakes.map((m) =>
+                  m.question.id === questionId && aiEval.errorTag
+                    ? { ...m, misconceptionTags: [aiEval.errorTag] }
+                    : m
+                ),
+          }));
+        })
+        .catch(() => {
+          // Ignore AbortError or transient failure cleanly (deterministic result remains active)
+        })
+        .finally(() => {
+          remedialAbortRef.current.delete(controller);
+        });
     }
   };
 
@@ -1202,6 +1561,10 @@ export default function App() {
 
   const handleRestartSmartStudy = () => {
     if (!activeSet) return;
+    questionResetEpochRef.current += 1;
+    abortBackgroundQuestionTasks();
+    explicitGenAbortRef.current?.abort();
+    explicitGenAbortRef.current = null;
     updateActiveSet({
       barCompleted: 0,
       barRemedialAdded: 0,
@@ -1223,6 +1586,9 @@ export default function App() {
     if (!activeSet) return;
     questionResetEpochRef.current += 1;
     prefetchCooldownUntilRef.current = Date.now() + 120_000;
+    abortBackgroundQuestionTasks();
+    explicitGenAbortRef.current?.abort();
+    explicitGenAbortRef.current = null;
     updateSetById(activeSet.id, (prev) => ({
       ...prev,
       questions: [],
@@ -1246,6 +1612,9 @@ export default function App() {
     if (!activeSet) return;
     questionResetEpochRef.current += 1;
     prefetchCooldownUntilRef.current = 0;
+    abortBackgroundQuestionTasks();
+    explicitGenAbortRef.current?.abort();
+    explicitGenAbortRef.current = null;
     const clearedSet: StudySet = {
       ...activeSet,
       questions: [],
@@ -1285,35 +1654,54 @@ export default function App() {
 
   const handleGenerateMindMap = async () => {
     if (!activeSet) return;
+    secondaryGenAbortRef.current?.abort();
+    const controller = new AbortController();
+    secondaryGenAbortRef.current = controller;
+
     setIsGeneratingMindMap(true);
     try {
-      const map = await generateConceptMindMap({
+      const { knowledgeGraph, mindMap } = await generateKnowledgeGraphAndMindMap({
         studySet: activeSet,
         slots: slotsRef.current,
         activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
         slotModelOverrides,
+        signal: controller.signal,
+        onSlotMutate: mutateSlot,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
+        onTraceEvent: appendTraceEvent,
       });
-      updateActiveSet({ mindMap: map });
+      if (controller.signal.aborted) return;
+      updateActiveSet({ knowledgeGraph, mindMap });
       showToast(
-        isId ? 'Peta Konsep interaktif berhasil dibuat.' : 'Interactive Mind Map generated.',
+        isId
+          ? 'Knowledge Graph 4-Layer & Peta Konsep interaktif berhasil dibangun.'
+          : '4-Layer Knowledge Graph & interactive Concept Map built.',
         'success'
       );
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       showToast(
         err instanceof Error ? err.message : 'Gagal membuat Peta Konsep.',
         'error'
       );
     } finally {
-      setIsGeneratingMindMap(false);
+      if (secondaryGenAbortRef.current === controller) {
+        secondaryGenAbortRef.current = null;
+        setIsGeneratingMindMap(false);
+      }
     }
   };
 
   const handleDrillMindMapNode = async (node: MindMapNode) => {
     if (!activeSet) return;
+    abortBackgroundQuestionTasks();
+    explicitGenAbortRef.current?.abort();
+    const controller = new AbortController();
+    explicitGenAbortRef.current = controller;
+
     const targetSetId = activeSet.id;
     const initialPrevCount = activeSet.questions.length;
     const epochAtStart = questionResetEpochRef.current;
@@ -1337,13 +1725,21 @@ export default function App() {
         model: selectedModel,
         slotModelOverrides,
         availableModels,
+        signal: controller.signal,
+        onSlotMutate: mutateSlot,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
         onTraceEvent: appendTraceEvent,
         onLiveThinking: setLiveThinkingText,
         onBatchReady: (batchQuestions) => {
-          if (questionResetEpochRef.current !== epochAtStart || batchQuestions.length === 0) return;
+          if (
+            controller.signal.aborted ||
+            questionResetEpochRef.current !== epochAtStart ||
+            batchQuestions.length === 0
+          ) {
+            return;
+          }
           updateSetById(targetSetId, (prev) => {
             const existingIds = new Set(prev.questions.map((q) => q.id));
             const unique = batchQuestions.filter((q) => !existingIds.has(q.id));
@@ -1364,6 +1760,7 @@ export default function App() {
           }
         },
       });
+      if (controller.signal.aborted) return;
       if (!unlockedUi && questionResetEpochRef.current === epochAtStart && res.questions.length > 0) {
         updateSetById(targetSetId, (prev) => {
           const existingIds = new Set(prev.questions.map((q) => q.id));
@@ -1384,14 +1781,18 @@ export default function App() {
         'success'
       );
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       showToast(
         err instanceof Error ? err.message : 'Gagal membuat latihan konsep.',
         'error'
       );
     } finally {
-      setIsGenerating(false);
-      setGenerationTarget(null);
-      setIsBackgroundPrefetching(false);
+      if (explicitGenAbortRef.current === controller) {
+        explicitGenAbortRef.current = null;
+        setIsGenerating(false);
+        setGenerationTarget(null);
+        setIsBackgroundPrefetching(false);
+      }
     }
   };
 
@@ -1401,13 +1802,28 @@ export default function App() {
     const existingIds = new Set(current.map((m) => m.id));
     const uniqueNew = newMistakes.filter((m) => !existingIds.has(m.id));
     if (uniqueNew.length === 0) return;
+
+    let nextKg = activeSet.knowledgeGraph;
+    if (nextKg) {
+      for (const m of uniqueNew) {
+        if (m.question.targetConceptIds?.length) {
+          nextKg = updateKnowledgeGraphMastery(nextKg, m.question.targetConceptIds, false);
+        }
+      }
+    }
+
     updateActiveSet({
       mistakes: [...uniqueNew, ...current],
+      ...(nextKg ? { knowledgeGraph: nextKg } : {}),
     });
   };
 
   const handleAnalyzeMistakePatterns = async () => {
     if (!activeSet) return;
+    secondaryGenAbortRef.current?.abort();
+    const controller = new AbortController();
+    secondaryGenAbortRef.current = controller;
+
     const mistakes = activeSet.mistakes || [];
     setIsAnalyzingMistakes(true);
     try {
@@ -1418,27 +1834,38 @@ export default function App() {
         activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
         slotModelOverrides,
+        signal: controller.signal,
+        onSlotMutate: mutateSlot,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
       });
+      if (controller.signal.aborted) return;
       updateActiveSet({ weakSpotAnalysis: analysis });
       showToast(
         isId ? 'Analisis pola kesalahan selesai.' : 'Error pattern analysis complete.',
         'success'
       );
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       showToast(
         err instanceof Error ? err.message : 'Gagal menganalisis kesalahan.',
         'error'
       );
     } finally {
-      setIsAnalyzingMistakes(false);
+      if (secondaryGenAbortRef.current === controller) {
+        secondaryGenAbortRef.current = null;
+        setIsAnalyzingMistakes(false);
+      }
     }
   };
 
   const handleLaunchWeakSpotDrill = async () => {
     if (!activeSet) return;
+    secondaryGenAbortRef.current?.abort();
+    const controller = new AbortController();
+    secondaryGenAbortRef.current = controller;
+
     const mistakes = activeSet.mistakes || [];
     setIsGeneratingDrill(true);
     try {
@@ -1450,10 +1877,13 @@ export default function App() {
         activeSlotIndex: activeSlotRef.current,
         model: selectedModel,
         slotModelOverrides,
+        signal: controller.signal,
+        onSlotMutate: mutateSlot,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
       });
+      if (controller.signal.aborted) return;
       const prevCount = activeSet.questions.length;
       updateActiveSet({
         questions: [...activeSet.questions, ...res.questions],
@@ -1467,12 +1897,16 @@ export default function App() {
         'success'
       );
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       showToast(
         err instanceof Error ? err.message : 'Gagal membangkitkan Weak-Spot Drill.',
         'error'
       );
     } finally {
-      setIsGeneratingDrill(false);
+      if (secondaryGenAbortRef.current === controller) {
+        secondaryGenAbortRef.current = null;
+        setIsGeneratingDrill(false);
+      }
     }
   };
 
@@ -1904,6 +2338,12 @@ export default function App() {
     }
 
     // Generate initial Smart Study questions automatically from the dossier with progressive streaming
+    abortBackgroundQuestionTasks();
+    explicitGenAbortRef.current?.abort();
+    const controller = new AbortController();
+    abortSetOwnerRef.current.set(controller, newSetId);
+    explicitGenAbortRef.current = controller;
+
     let unlockedResearchUi = false;
     setIsGenerating(true);
     setGenerationTarget('questions');
@@ -1919,13 +2359,15 @@ export default function App() {
         model: selectedModel,
         slotModelOverrides,
         availableModels,
+        signal: controller.signal,
+        onSlotMutate: mutateSlot,
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: (msg) => showToast(msg, 'info'),
         onTraceEvent: appendTraceEvent,
         onLiveThinking: setLiveThinkingText,
         onBatchReady: (batchQuestions) => {
-          if (batchQuestions.length === 0) return;
+          if (controller.signal.aborted || batchQuestions.length === 0) return;
           updateSetById(newSetId, (prev) => {
             const existingIds = new Set(prev.questions.map((q) => q.id));
             const unique = batchQuestions.filter((q) => !existingIds.has(q.id));
@@ -1944,6 +2386,7 @@ export default function App() {
           }
         },
       });
+      if (controller.signal.aborted) return;
       if (!unlockedResearchUi && res.questions.length > 0) {
         updateSetById(newSetId, (prev) => {
           const existingIds = new Set(prev.questions.map((q) => q.id));
@@ -1962,14 +2405,18 @@ export default function App() {
         'success'
       );
     } catch (err) {
+      if (isAbortError(err, controller.signal)) return;
       showToast(
         err instanceof Error ? err.message : 'Study Set dibuat; klik Generate untuk membuat soal.',
         'info'
       );
     } finally {
-      setIsGenerating(false);
-      setGenerationTarget(null);
-      setIsBackgroundPrefetching(false);
+      if (explicitGenAbortRef.current === controller) {
+        explicitGenAbortRef.current = null;
+        setIsGenerating(false);
+        setGenerationTarget(null);
+        setIsBackgroundPrefetching(false);
+      }
     }
   };
 
@@ -2329,6 +2776,7 @@ export default function App() {
                       );
                     }
                     if (activeSetId === id) {
+                      abortAllSetScopedTasks();
                       setGroundingRequest(null);
                     }
                     setStudySets((prev) => {
@@ -2417,6 +2865,7 @@ export default function App() {
                   onFeedbackTutorReply={handleFeedbackTutorReply}
                   onDismissCelebration={() => setStarCelebration(null)}
                   onOpenGrounding={handleOpenGrounding}
+                  onOpenStudyGuideSection={handleOpenStudyGuideSection}
                   onSaveFeynmanSession={handleSaveFeynmanSession}
                 />
               )}
@@ -2468,6 +2917,7 @@ export default function App() {
                     void ensureStudyGuideArchitect(activeSet, false).catch(() => {});
                   }}
                   onSlotsChange={syncSlots}
+                  onSlotMutate={mutateSlot}
                   onActiveSlotChange={syncActiveSlot}
                   onRotationNotice={(msg) => showToast(msg, 'info')}
                   onTraceEvent={appendTraceEvent}
@@ -2477,6 +2927,7 @@ export default function App() {
                   }
                   onRecordExamMistakes={handleRecordExamMistakes}
                   onSyncQuestionFlag={handleSyncQuestionFlagFromTest}
+                  onOpenGrounding={handleOpenGrounding}
                 />
               )}
 
@@ -2508,7 +2959,7 @@ export default function App() {
                   onUpdateProject={handleUpdateResearchProject}
                   onDeleteProject={handleDeleteResearchProject}
                   onUpdateSlotModelOverride={handleUpdateSlotModelOverride}
-                  onSlotsChange={setSlots}
+                  onSlotsChange={syncSlots}
                   onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
                   onConvertToStudySet={handleConvertResearchToStudySet}
                   onToast={showToast}
@@ -2563,6 +3014,7 @@ export default function App() {
               studySet={activeSet}
               request={groundingRequest}
               uiLang={uiLang}
+              onOpenStudyGuideSection={handleOpenStudyGuideSection}
               onClose={() => setGroundingRequest(null)}
             />
           )}
@@ -2582,8 +3034,8 @@ export default function App() {
           slots={slots}
           activeSlotIndex={activeSlotIndex}
           selectedModel={selectedModel}
-          onSlotsChange={setSlots}
-          onActiveSlotChange={setActiveSlotIndex}
+          onSlotsChange={syncSlots}
+          onActiveSlotChange={syncActiveSlot}
           onRotationNotice={(msg) => showToast(msg, 'info')}
           onAddMaterials={handleAddMaterials}
           onProceedWithoutMaterials={() => {

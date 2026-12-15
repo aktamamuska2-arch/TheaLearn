@@ -14,6 +14,7 @@ import {
   FileText,
   Image as ImageIcon,
   Loader2,
+  Network,
   Search,
   X,
   ZoomIn,
@@ -24,6 +25,7 @@ interface SourceGroundingSplitDrawerProps {
   studySet: StudySet;
   request: GroundingRequest;
   uiLang: UiLanguage;
+  onOpenStudyGuideSection?: (sectionIndex: number) => void;
   onClose: () => void;
 }
 
@@ -39,6 +41,7 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
   studySet,
   request,
   uiLang,
+  onOpenStudyGuideSection,
   onClose,
 }) => {
   const isId = uiLang === 'id';
@@ -372,6 +375,67 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
           <X className="w-4 h-4" />
         </button>
       </div>
+
+      {/* Knowledge Graph Concept Path & Learning Dependencies Ribbon */}
+      {(request.conceptLabel || request.conceptId || (request.prerequisiteLabels && request.prerequisiteLabels.length > 0)) && (
+        <div className="px-4 py-2.5 bg-[#17191C] border-b border-[#272A30] space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-mono text-[11px] text-[#E8A838]">
+              <Network className="w-3.5 h-3.5" />
+              <span className="font-semibold uppercase tracking-wider">{isId ? 'Jalur Konsep Knowledge Graph' : 'KG Concept Path'}</span>
+            </div>
+            {request.relatedSectionIndex !== undefined && (
+              onOpenStudyGuideSection ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenStudyGuideSection(request.relatedSectionIndex!)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0E0F11] hover:bg-[#1E2025] border border-[#34D399]/40 text-[10px] font-mono text-[#34D399] transition-colors"
+                >
+                  <BookOpen className="w-3 h-3" />
+                  {isId ? `Buka Study Guide #${request.relatedSectionIndex + 1}` : `Open Study Guide #${request.relatedSectionIndex + 1}`}
+                </button>
+              ) : (
+                <span className="text-[10px] font-mono text-[#94969C]">
+                  {isId ? `Bagian Study Guide #${request.relatedSectionIndex + 1}` : `Study Guide Section #${request.relatedSectionIndex + 1}`}
+                </span>
+              )
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2.5 py-0.5 rounded-md bg-[#0E0F11] border border-[#E8A838]/60 text-xs font-semibold text-[#F4F3EF]">
+              {request.conceptLabel || request.title}
+            </span>
+            {request.prerequisiteLabels && request.prerequisiteLabels.length > 0 && (
+              <div className="flex items-center gap-1 text-[11px] flex-wrap">
+                <span className="text-[#94969C]">{isId ? 'Prasyarat:' : 'Prereq:'}</span>
+                {request.prerequisiteLabels.slice(0, 3).map((pl, idx) => (
+                  <span key={idx} className="px-2 py-0.5 rounded bg-[#0E0F11] border border-[#34D399]/40 text-[#34D399]">
+                    {pl}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {request.evidenceIds && request.evidenceIds.length > 0 && studySet.knowledgeGraph?.evidence && (
+            <div className="space-y-1 pt-1 border-t border-[#272A30]/70">
+              {studySet.knowledgeGraph.evidence
+                .filter((ev) => request.evidenceIds!.includes(ev.id))
+                .slice(0, 2)
+                .map((ev) => (
+                  <div key={ev.id} className="rounded bg-[#0E0F11] border border-[#272A30] px-2.5 py-1.5 text-[11px] text-[#D4D3CE]">
+                    <span className="font-mono text-[10px] uppercase text-[#60A5FA] mr-1.5">
+                      [{ev.kind}]
+                    </span>
+                    <span className="font-semibold text-[#F4F3EF] mr-1">{ev.title}:</span>
+                    <span>{ev.content}</span>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Material Switcher + Page & Zoom Controls */}
       <div className="px-4 py-2.5 border-b border-[#272A30] bg-[#14161A] flex flex-wrap items-center justify-between gap-2 shrink-0">

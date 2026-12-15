@@ -215,6 +215,7 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
             slots,
             activeSlotIndex,
             model: selectedModel,
+            signal: controller.signal,
             onSlotsChange,
             onActiveSlotChange,
             onRotationNotice,

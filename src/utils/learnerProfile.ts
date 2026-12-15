@@ -1,11 +1,14 @@
 import {
+  ConceptMasteryRecord,
   FeedbackLogEntry,
   LearnerAdaptiveProfile,
+  RootPrerequisiteGap,
   StudyGuideChecklistItem,
   StudySet,
 } from '../types';
 import { QUESTION_FLAG_OPTIONS } from '../constants/questionFlags';
 import { isQuestionAnswered, isQuestionCorrect } from './questionHelpers';
+import { identifyRootPrerequisiteGap } from './knowledgeGraph';
 
 /**
  * Synthesizes a closed-loop learner profile across ALL study modes:
@@ -14,6 +17,7 @@ import { isQuestionAnswered, isQuestionCorrect } from './questionHelpers';
  * - Unmastered Feynman Technique diagnoses (`logic_leap`, `memorized_only`, `analogy_flaw`)
  * - Struggling Flashcards (`mastery === 'learning'`)
  * - Downvoted question stems (`userRating === 'down'` / `feedbackLogs`)
+ * - Knowledge Graph concept mastery & root prerequisite gap detection
  * - Meso Auto-Pacing from recent consecutive correct vs wrong streaks
  */
 export function buildLearnerAdaptiveProfile(
@@ -124,6 +128,63 @@ export function buildLearnerAdaptiveProfile(
     }
   }
 
+  // Knowledge Graph Concept Mastery & Root Prerequisite Gap Detection
+  const conceptMastery: Record<string, ConceptMasteryRecord> = {};
+  const conceptWrongStreak = new Map<string, number>();
+
+  for (const q of answeredOrdered) {
+    const cIds = q.targetConceptIds || [];
+    if (cIds.length === 0) continue;
+    const ok = isQuestionCorrect(q);
+    const ts = q.answeredAt || Date.now();
+    for (const cid of cIds) {
+      const prev = conceptMastery[cid] || {
+        attempts: 0,
+        correctCount: 0,
+        score: 0,
+        lastTestedAt: ts,
+      };
+      const attempts = prev.attempts + 1;
+      const correctCount = prev.correctCount + (ok ? 1 : 0);
+      conceptMastery[cid] = {
+        attempts,
+        correctCount,
+        score: Math.round((correctCount / attempts) * 100),
+        lastTestedAt: Math.max(prev.lastTestedAt, ts),
+      };
+      conceptWrongStreak.set(cid, ok ? 0 : (conceptWrongStreak.get(cid) || 0) + 1);
+    }
+  }
+
+  const rootPrerequisiteGaps: RootPrerequisiteGap[] = [];
+  if (studySet.knowledgeGraph?.nodes && studySet.knowledgeGraph.nodes.length > 0) {
+    const seenGapKeys = new Set<string>();
+    const strugglingConceptIds = Object.entries(conceptMastery)
+      .filter(([cid, rec]) => {
+        const cWrongStreak = conceptWrongStreak.get(cid) || 0;
+        // Guard against single careless slip: require >=2 attempts with low accuracy OR >=2 consecutive wrong
+        return (rec.attempts >= 2 && rec.score < 65) || cWrongStreak >= 2;
+      })
+      .sort((a, b) => a[1].score - b[1].score)
+      .map(([cid]) => cid);
+
+    for (const cid of strugglingConceptIds) {
+      const gap = identifyRootPrerequisiteGap(studySet.knowledgeGraph, cid, conceptMastery);
+      if (gap) {
+        const key = `${gap.conceptId}->${gap.failedPrerequisiteId}`;
+        if (!seenGapKeys.has(key)) {
+          seenGapKeys.add(key);
+          rootPrerequisiteGaps.push(gap);
+          weakTopicSet.add(gap.failedPrerequisiteLabel);
+        }
+      } else {
+        const node = studySet.knowledgeGraph.nodes.find((n) => n.id === cid);
+        if (node) weakTopicSet.add(node.label);
+      }
+      if (rootPrerequisiteGaps.length >= 4) break;
+    }
+  }
+
   let pacingDirective: LearnerAdaptiveProfile['pacingDirective'] = 'balanced';
   let pacingRationale =
     'Pertahankan campuran soal konseptual dan analitis sesuai level Likert aktif.';
@@ -131,9 +192,12 @@ export function buildLearnerAdaptiveProfile(
   if (correctStreak >= 3) {
     pacingDirective = 'stretch_challenge';
     pacingRationale = `Pelajar mencatat ${correctStreak} jawaban benar beruntun — dorong ke transfer lintas-konsep, skenario multi-langkah, atau format analitis (multiple_choice/short_answer/matrix).`;
-  } else if (wrongStreak >= 2) {
+  } else if (wrongStreak >= 2 || rootPrerequisiteGaps.length > 0) {
     pacingDirective = 'reinforce_scaffold';
-    pacingRationale = `Pelajar mengalami ${wrongStreak} kesalahan beruntun — perkuat konsep dasar, buat stem jernih tanpa jebakan kalimat membingungkan, dan berikan langkah solusi bertahap.`;
+    pacingRationale =
+      rootPrerequisiteGaps.length > 0
+        ? `Terdeteksi celah prasyarat pada "${rootPrerequisiteGaps[0].failedPrerequisiteLabel}" saat mempelajari "${rootPrerequisiteGaps[0].conceptLabel}" — berikan latihan bertahap dari fondasi prasyarat.`
+        : `Pelajar mengalami ${wrongStreak} kesalahan beruntun — perkuat konsep dasar, buat stem jernih tanpa jebakan kalimat membingungkan, dan berikan langkah solusi bertahap.`;
   }
 
   return {
@@ -148,6 +212,8 @@ export function buildLearnerAdaptiveProfile(
     wrongStreak,
     pacingDirective,
     pacingRationale,
+    conceptMastery: Object.keys(conceptMastery).length > 0 ? conceptMastery : undefined,
+    rootPrerequisiteGaps: rootPrerequisiteGaps.length > 0 ? rootPrerequisiteGaps : undefined,
   };
 }
 
@@ -241,6 +307,16 @@ export function formatLearnerProfilePromptBlock(
             ? `- Frequent error tags to challenge with plausible distractors: ${profile.dominantMisconceptions.join(', ')}`
             : ''
         }`.trim()
+      );
+    }
+    if (profile.rootPrerequisiteGaps && profile.rootPrerequisiteGaps.length > 0) {
+      blocks.push(
+        `KNOWLEDGE GRAPH PREREQUISITE GAPS TO REMEDIATE (CRITICAL — scaffold from foundational prerequisite before re-testing advanced concept):\n${profile.rootPrerequisiteGaps
+          .map(
+            (g) =>
+              `- Struggling with "${g.conceptLabel}" (${g.conceptId}) -> Missing prerequisite: "${g.failedPrerequisiteLabel}" (${g.failedPrerequisiteId}). ${g.reason}`
+          )
+          .join('\n')}\nGenerate at least 1-2 scaffolded questions targeting "${profile.rootPrerequisiteGaps[0].failedPrerequisiteLabel}" and connecting it to "${profile.rootPrerequisiteGaps[0].conceptLabel}".`
       );
     }
     if (profile.feynmanGaps.length > 0) {

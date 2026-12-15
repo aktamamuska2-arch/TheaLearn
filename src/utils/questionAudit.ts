@@ -9,6 +9,7 @@ import {
 } from '../types';
 import { parseJsonResilient } from './jsonResilient';
 import { shuffleStringArrayDeterministic } from './questionHelpers';
+import { isAbortError } from './abort';
 
 export interface SubstanceCriticPayload {
   index: number;
@@ -876,6 +877,7 @@ export async function runMultiAgentAuditEngine(
         notes,
       });
     } catch (err) {
+      if (isAbortError(err)) throw err;
       const msg =
         err instanceof Error ? err.message : 'Pemanggilan Kritikus Ilmu gagal atau timeout.';
       candidates.forEach((q, idx) => {
@@ -945,6 +947,7 @@ export async function runMultiAgentAuditEngine(
         notes,
       });
     } catch (err) {
+      if (isAbortError(err)) throw err;
       const msg =
         err instanceof Error ? err.message : 'Pemanggilan Psikometrik gagal atau timeout.';
       candidates.forEach((q, idx) => {
@@ -1014,6 +1017,7 @@ export async function runMultiAgentAuditEngine(
         notes,
       });
     } catch (err) {
+      if (isAbortError(err)) throw err;
       const msg =
         err instanceof Error ? err.message : 'Pemanggilan Editor Visual gagal atau timeout.';
       candidates.forEach((q, idx) => {
@@ -1495,6 +1499,7 @@ export async function runMultiAgentAuditEngine(
               notes: recheckNotes,
             });
           } catch (err) {
+            if (isAbortError(err)) throw err;
             const msg =
               err instanceof Error
                 ? err.message
@@ -1550,6 +1555,7 @@ export async function runMultiAgentAuditEngine(
         rejectedReasons,
       });
     } catch (err) {
+      if (isAbortError(err)) throw err;
       // Arbitrator API failure / timeout -> FAIL-CLOSED: every disputed question MUST stay 'unverified'!
       const msg = err instanceof Error ? err.message : 'Pemanggilan Arbitrator gagal atau timeout.';
       workingQuestions = workingQuestions.map((q) => {

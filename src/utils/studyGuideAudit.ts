@@ -15,6 +15,7 @@ import {
   repairMangledLatexControlChars,
   validateAndRepairKatexInText,
 } from './mathFormat';
+import { isAbortError } from './abort';
 
 export interface GuideCriticSectionFinding {
   sectionIndex: number;
@@ -666,6 +667,7 @@ Return ONLY valid JSON:
           latencyMs: res.latencyMs,
         };
       } catch (err) {
+        if (isAbortError(err)) throw err;
         return {
           parsed: {
             verdict: 'unverified' as CriticVerdict,
@@ -703,6 +705,7 @@ Return ONLY valid JSON:
           latencyMs: undefined,
         };
       } catch (err) {
+        if (isAbortError(err)) throw err;
         return {
           parsed: {
             verdict: 'unverified' as CriticVerdict,
@@ -971,6 +974,7 @@ ${compactSource}`;
         latencyMs: recRes.latencyMs,
       });
     } catch (err) {
+      if (isAbortError(err)) throw err;
       reconcilerDecision = 'unverified';
       reconcilerNote =
         err instanceof Error

@@ -1,5 +1,5 @@
 import * as fflate from 'fflate';
-import { FlashcardItem, LikertLevel, MistakeRecord, QuestionItem, StudySet } from '../types';
+import { FlashcardItem, LikertLevel, MistakeRecord, QuestionItem, StudySet, SubjectFocus } from '../types';
 import { getDefaultIndicatorsForLikert } from '../constants/variability';
 import { normalizeAuditSummary } from './questionAudit';
 import {
@@ -330,6 +330,26 @@ export function parseImportedStudySetJson(rawJson: string): StudySet {
     promptTopic: typeof candidate.promptTopic === 'string' ? candidate.promptTopic : '',
     language:
       candidate.language === 'id' || candidate.language === 'en' ? candidate.language : 'auto',
+    explanationLanguage:
+      candidate.explanationLanguage === 'id' || candidate.explanationLanguage === 'en' || candidate.explanationLanguage === 'auto'
+        ? candidate.explanationLanguage
+        : 'auto',
+    subjectFocus: (
+      [
+        'general',
+        'chemistry',
+        'english',
+        'mathematics',
+        'physics',
+        'biology',
+        'indonesian',
+        'history',
+        'economics',
+        'upcoming',
+      ] as SubjectFocus[]
+    ).includes(candidate.subjectFocus as SubjectFocus)
+      ? (candidate.subjectFocus as SubjectFocus)
+      : 'general',
     materials: Array.isArray(candidate.materials) ? candidate.materials : [],
     questions: Array.isArray(candidate.questions)
       ? (candidate.questions as QuestionItem[]).map((q) =>
@@ -339,6 +359,7 @@ export function parseImportedStudySetJson(rawJson: string): StudySet {
     flashcards: Array.isArray(candidate.flashcards) ? candidate.flashcards : [],
     studyGuide: candidate.studyGuide ?? null,
     mindMap: candidate.mindMap ?? null,
+    knowledgeGraph: candidate.knowledgeGraph ?? null,
     mistakes: Array.isArray(candidate.mistakes)
       ? (candidate.mistakes as MistakeRecord[]).map((m) =>
           m?.question?.auditSummary
@@ -359,6 +380,9 @@ export function parseImportedStudySetJson(rawJson: string): StudySet {
     barCompleted: typeof candidate.barCompleted === 'number' ? candidate.barCompleted : 0,
     barBaseTarget: typeof candidate.barBaseTarget === 'number' && candidate.barBaseTarget > 0 ? candidate.barBaseTarget : 20,
     barRemedialAdded: typeof candidate.barRemedialAdded === 'number' ? candidate.barRemedialAdded : 0,
+    barChecklistStatuses: candidate.barChecklistStatuses && typeof candidate.barChecklistStatuses === 'object' ? candidate.barChecklistStatuses : {},
+    completedStarChecklists: Array.isArray(candidate.completedStarChecklists) ? candidate.completedStarChecklists : [],
+    feynmanSessions: candidate.feynmanSessions && typeof candidate.feynmanSessions === 'object' ? candidate.feynmanSessions : {},
     likertLevel: likert,
     enabledIndicators: Array.isArray(candidate.enabledIndicators)
       ? candidate.enabledIndicators
