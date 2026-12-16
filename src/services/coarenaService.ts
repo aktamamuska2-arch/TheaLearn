@@ -1,6 +1,5 @@
 import {
   ActivePassiveRewriteConfig,
-  AiProvider,
   ApiKeySlot,
   Calculus3DSpec,
   CategoricalMatrixConfig,
@@ -50,11 +49,29 @@ import {
   runMultiAgentAuditEngine,
 } from '../utils/questionAudit';
 import {
+  CUSTOM_RATE_WAIT_CAP_MS,
+  CustomRateBlock,
+  formatCustomRateBlockMessage,
+  hasActiveCustomRateLimits,
+  pickPrimaryWaitableBlock,
+  tryAcquireCustomSlotLimit,
+  waitForCustomRateAvailability,
+} from '../utils/customRateLimiter';
+import {
   runStudyGuideAuditCouncil,
   sanitizeStudyGuideSection,
   sanitizeStudyGuideText,
 } from '../utils/studyGuideAudit';
 import { buildHumanScreenPreview, sanitizeAndLintQuestion } from '../utils/questionLayoutLinter';
+import {
+  detectNonSubstantiveMetaQuestion,
+  formatSourceLabelForPrompt,
+  getKnownMaterialFilenames,
+  sanitizeMaterialForSubstance,
+  SUBSTANCE_AUDIT_REJECT_RULE,
+  SUBSTANCE_ONLY_PROMPT_RULE,
+  VISION_SUBSTANCE_ONLY_RULE,
+} from '../utils/substanceFilter';
 import {
   applyDeterministicChemistrySpec,
   ChemistryScenarioSpec,
@@ -110,7 +127,11 @@ import {
 } from '../utils/learnerProfile';
 import { filterSemanticDuplicates } from '../utils/questionDedupe';
 import {
+  ConceptIdentityRegistry,
+  ExtractedGraphChunkInput,
+  KG_SCHEMA_VERSION,
   auditKnowledgeGraphCoverage,
+  bindStudyGuideSectionsToGraph,
   buildFallbackKnowledgeGraph,
   buildKnowledgeGraphPromptContext,
   convertKnowledgeGraphToMindMap,
@@ -120,16 +141,21 @@ import {
   generateKgEvidenceId,
   generateKgNodeId,
   identifyRootPrerequisiteGap,
+  isKnowledgeGraphFresh,
+  mergeExtractedGraphChunks,
+  validateCrossArtifactConsistency,
   validateKnowledgeGraphIntegrity,
 } from '../utils/knowledgeGraph';
 import { computeMaterialFingerprint } from '../utils/storage';
 import {
+  buildProviderRequestHeaders,
   GEMINI_FALLBACK_MODELS,
   getProviderDisplayName,
   GROQ_FALLBACK_MODELS,
   resolveEffectiveModelForProvider,
   resolveSlotProvider,
 } from '../utils/aiProvider';
+import { detectCustomApiFormat, normalizeCustomBaseUrl } from '../utils/customProvider';
 import {
   createAbortError,
   isAbortError,
@@ -286,34 +312,41 @@ export async function fetchCoarenaModels(
   const healthySlots = slots.filter((s) => s.apiKey.trim() && s.status !== 'invalid');
   const activeSlot = slots.find((s) => s.slotIndex === activeSlotIndex && s.apiKey.trim());
 
-  // Pick up to one representative slot per configured provider so mixed Coarena + Groq + Google AI Studio setups load all lists
-  const candidatesByProvider = new Map<AiProvider, ApiKeySlot>();
+  const getTargetKey = (slot: ApiKeySlot): string => {
+    const p = resolveSlotProvider(slot);
+    if (p !== 'custom') return p;
+    const fmt = slot.customApiFormat || detectCustomApiFormat(slot.customBaseUrl, slot.customModel, slot.apiKey);
+    const norm = normalizeCustomBaseUrl(slot.customBaseUrl || '', fmt);
+    return `custom::${fmt}::${norm}`;
+  };
+
+  // Pick up to one representative slot per configured provider (or distinct custom endpoint) so mixed setups load all lists
+  const candidatesByTarget = new Map<string, ApiKeySlot>();
   if (activeSlot) {
-    candidatesByProvider.set(resolveSlotProvider(activeSlot), activeSlot);
+    candidatesByTarget.set(getTargetKey(activeSlot), activeSlot);
   }
   for (const s of healthySlots) {
-    const p = resolveSlotProvider(s);
-    if (!candidatesByProvider.has(p)) {
-      candidatesByProvider.set(p, s);
+    const key = getTargetKey(s);
+    if (!candidatesByTarget.has(key)) {
+      candidatesByTarget.set(key, s);
     }
   }
 
-  const targets: Array<{ provider: AiProvider; apiKey: string }> =
-    candidatesByProvider.size > 0
-      ? Array.from(candidatesByProvider.entries()).map(([provider, s]) => ({
-          provider,
-          apiKey: s.apiKey.trim(),
-        }))
-      : [{ provider: 'coarena', apiKey: '' }];
+  const targets: ApiKeySlot[] =
+    candidatesByTarget.size > 0
+      ? Array.from(candidatesByTarget.values())
+      : [{ slotIndex: 1, label: 'Key 1', apiKey: '', provider: 'coarena', status: 'empty', requestCount: 0 }];
 
   const merged = new Map<string, CoarenaModel>();
   let lastErr: string | null = null;
 
-  for (const target of targets) {
-    const headers: Record<string, string> = { 'x-ai-provider': target.provider };
-    if (target.apiKey) {
-      headers['x-coarena-key'] = target.apiKey;
+  for (const targetSlot of targets) {
+    const targetProvider = resolveSlotProvider(targetSlot);
+    if (targetProvider === 'custom' && !(targetSlot.customBaseUrl || '').trim()) {
+      lastErr = 'Base URL mode Custom belum diisi.';
+      continue;
     }
+    const headers = buildProviderRequestHeaders(targetSlot);
 
     const res = await fetch('/api/ai/models', { headers });
     const parsed = await parseJsonResponseSafe<
@@ -331,7 +364,7 @@ export async function fetchCoarenaModels(
 
     if (!parsed.ok || !parsed.data) {
       const errObj = !Array.isArray(parsed.data) ? parsed.data?.error : undefined;
-      lastErr = errObj?.message || `Gagal memuat model ${getProviderDisplayName(target.provider)} (${res.status})`;
+      lastErr = errObj?.message || `Gagal memuat model ${getProviderDisplayName(targetProvider)} (${res.status})`;
       continue;
     }
 
@@ -344,7 +377,7 @@ export async function fetchCoarenaModels(
 
     for (const m of list) {
       if (m && typeof m.id === 'string' && !merged.has(m.id)) {
-        merged.set(m.id, { ...m, provider: m.provider ?? target.provider });
+        merged.set(m.id, { ...m, provider: m.provider ?? targetProvider });
       }
     }
   }
@@ -548,7 +581,7 @@ export async function callCoarenaWithFailover({
 
   if (ordered.length === 0) {
     throw new Error(
-      'Semua API key berstatus Tidak Valid (401/403). Periksa atau perbarui API key Coarena / Groq / Google AI Studio di pengaturan.'
+      'Semua API key berstatus Tidak Valid (401/403). Periksa atau perbarui API key Coarena / Groq / Google AI Studio / Custom AI di pengaturan.'
     );
   }
 
@@ -571,8 +604,9 @@ export async function callCoarenaWithFailover({
       })
     : [model];
 
+  const allCustomSlots = ordered.every((s) => resolveSlotProvider(s) === 'custom');
   const hasGeminiSlot = ordered.some((s) => resolveSlotProvider(s) === 'gemini');
-  let modelChain = baseChain;
+  let modelChain = allCustomSlots ? [model] : baseChain;
   if (hasGroqSlot && modelChain.length < eligibleGroqModels.length) {
     modelChain = [...modelChain, ...eligibleGroqModels.slice(modelChain.length)];
   }
@@ -585,14 +619,20 @@ export async function callCoarenaWithFailover({
   }
 
   let lastErrorMessage = 'Permintaan gagal pada penyedia AI.';
+  let anyUpstreamAttempt = false;
+  let lastRoundDailyBlocked = false;
 
-  // Up to 2 brief auto-wait recovery rounds when all Groq (slot, model) buckets hit short rolling TPM limits
-  const maxWaitRounds = hasGroqSlot ? 2 : 0;
+  const hasCustomRateLimitedSlot = ordered.some(
+    (s) => resolveSlotProvider(s) === 'custom' && hasActiveCustomRateLimits(s.customRateLimits)
+  );
+  // Up to 2 brief auto-wait rounds for Groq TPM, or up to 6 pacing rounds when Custom rate limits are configured
+  const maxWaitRounds = hasCustomRateLimitedSlot ? 6 : hasGroqSlot ? 2 : 0;
 
   for (let waitRound = 0; waitRound <= maxWaitRounds; waitRound++) {
     throwIfAborted(signal);
     const attemptedPairs = new Set<string>();
     const consideredGroqPairs: Array<{ slotIndex: number; modelId: string }> = [];
+    const customRateBlocks: CustomRateBlock[] = [];
 
     for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
       throwIfAborted(signal);
@@ -618,13 +658,19 @@ export async function callCoarenaWithFailover({
         const provider = resolveSlotProvider(candidate);
         const providerName = getProviderDisplayName(provider);
 
+        // Never swap a user's custom endpoint onto standard provider fallback models
+        if (isFallbackModelPass && provider === 'custom') {
+          continue;
+        }
         // If allowModelFallback is false, only expand cross-model passes for Groq/Gemini resilient model buckets
         if (isFallbackModelPass && !allowModelFallback && provider !== 'groq' && provider !== 'gemini') {
           continue;
         }
 
         const requestedForProvider =
-          provider === 'groq' && isFallbackModelPass
+          provider === 'custom'
+            ? candidate.customModel?.trim() || slotModelOverrides?.[candidate.slotIndex]?.trim() || ''
+            : provider === 'groq' && isFallbackModelPass
             ? eligibleGroqModels[mIdx % eligibleGroqModels.length]
             : provider === 'gemini' && isFallbackModelPass
             ? GEMINI_FALLBACK_MODELS[mIdx % GEMINI_FALLBACK_MODELS.length]
@@ -637,8 +683,15 @@ export async function callCoarenaWithFailover({
           requestedForProvider,
           isFallbackModelPass ? undefined : slotModelOverrides?.[candidate.slotIndex],
           undefined,
-          { slotIndex: candidate.slotIndex, hasVision: hasVisionContent }
+          { slotIndex: candidate.slotIndex, hasVision: hasVisionContent, customModel: candidate.customModel }
         );
+
+        if (provider === 'custom' && (!effectiveModel || !(candidate.customBaseUrl || '').trim())) {
+          lastErrorMessage = !candidate.customBaseUrl?.trim()
+            ? `Slot ${candidate.slotIndex} (Custom AI) belum memiliki Base URL.`
+            : `Slot ${candidate.slotIndex} (Custom AI) belum memiliki nama model.`;
+          continue;
+        }
 
         // Protect qwen/qwen3.8-27b's 1,000 OTPM free cap from long Study Guide / Question Builder payloads
         if (
@@ -661,9 +714,28 @@ export async function callCoarenaWithFailover({
         }
 
         throwIfAborted(signal);
-        // Skip if this slot was just marked invalid earlier in loop
+        // Skip if this slot was just marked invalid earlier in loop (or custom slot is still cooling down)
         const latestSlotState = coordinator.getSlot(candidate.slotIndex);
         if (latestSlotState?.status === 'invalid') continue;
+        if (
+          provider === 'custom' &&
+          latestSlotState?.status === 'exhausted' &&
+          latestSlotState.cooldownUntil &&
+          latestSlotState.cooldownUntil > Date.now()
+        ) {
+          continue;
+        }
+
+        const rateLease =
+          provider === 'custom'
+            ? tryAcquireCustomSlotLimit(candidate)
+            : { ok: true as const, release: () => {}, enforced: false };
+        if (!rateLease.ok) {
+          customRateBlocks.push(rateLease.block);
+          lastErrorMessage = formatCustomRateBlockMessage(rateLease.block, 'id');
+          continue;
+        }
+        anyUpstreamAttempt = true;
 
       coordinator.acquireSlot(candidate.slotIndex);
       onActiveSlotChange(candidate.slotIndex);
@@ -676,11 +748,9 @@ export async function callCoarenaWithFailover({
         const response = await fetch(endpoint, {
           method: 'POST',
           signal,
-          headers: {
+          headers: buildProviderRequestHeaders(candidate, {
             'Content-Type': 'application/json',
-            'x-coarena-key': candidate.apiKey.trim(),
-            'x-ai-provider': provider,
-          },
+          }),
           body: JSON.stringify({
             model: effectiveModel,
             messages,
@@ -972,7 +1042,30 @@ export async function callCoarenaWithFailover({
           }
           continue;
         }
+      } finally {
+        rateLease.release();
       }
+      }
+    }
+
+    lastRoundDailyBlocked =
+      customRateBlocks.length > 0 && customRateBlocks.every((b) => b.reason === 'rpd');
+
+    if (waitRound < maxWaitRounds && customRateBlocks.length > 0) {
+      const primaryBlock = pickPrimaryWaitableBlock(customRateBlocks);
+      if (
+        primaryBlock &&
+        (primaryBlock.reason === 'concurrency' ||
+          (primaryBlock.retryAfterMs !== null && primaryBlock.retryAfterMs <= CUSTOM_RATE_WAIT_CAP_MS))
+      ) {
+        onRotationNotice?.(formatCustomRateBlockMessage(primaryBlock, 'id', { waiting: true }));
+        const waitRes = await waitForCustomRateAvailability(customRateBlocks, {
+          signal,
+          maxWaitMs: CUSTOM_RATE_WAIT_CAP_MS,
+        });
+        if (waitRes.waited) {
+          continue;
+        }
       }
     }
 
@@ -990,6 +1083,9 @@ export async function callCoarenaWithFailover({
     break;
   }
 
+  if (!anyUpstreamAttempt && lastRoundDailyBlocked) {
+    throw new Error(lastErrorMessage);
+  }
   throw new Error(`Semua key/model cadangan gagal. Error terakhir: ${lastErrorMessage}`);
 }
 
@@ -1011,7 +1107,7 @@ export async function sendCoarenaFeedback(params: {
   }
 
   const slotProvider = resolveSlotProvider(slot);
-  if (slotProvider === 'groq' || slotProvider === 'gemini') {
+  if (slotProvider === 'groq' || slotProvider === 'gemini' || slotProvider === 'custom') {
     return { ok: true };
   }
 
@@ -1291,6 +1387,7 @@ interface RawAiQuestion {
   } | null;
   optionMisconceptions?: Record<string, string>;
   targetConceptIds?: unknown[];
+  sourceMaterialId?: string;
   sourcePageNumber?: number;
   sourceExcerpt?: string;
 }
@@ -1311,6 +1408,7 @@ function normalizeAiQuestionList(params: {
     (params.studySet.studyGuide?.checklist || []).map((item) => [item.id, item])
   );
   const desiredOptionCount: 4 | 5 = params.studySet.optionCount === 5 ? 5 : 4;
+  const knownFilenames = getKnownMaterialFilenames(params.studySet.materials);
 
   const normalized: QuestionItem[] = [];
 
@@ -1723,6 +1821,7 @@ function normalizeAiQuestionList(params: {
         : undefined;
 
     // Knowledge Graph Concept & Learning Dependency Grounding
+    let matchedNodes: KnowledgeNode[] = [];
     let matchedConceptIds: string[] | undefined;
     let matchedPrereqIds: string[] | undefined;
     let matchedEvidenceIds: string[] | undefined;
@@ -1731,20 +1830,37 @@ function normalizeAiQuestionList(params: {
     if (params.studySet.knowledgeGraph?.nodes) {
       const kg = params.studySet.knowledgeGraph;
       const qLower = qText.toLowerCase();
-      const explicitIds = Array.isArray(raw.targetConceptIds)
-        ? (raw.targetConceptIds as unknown[]).filter(
-            (cid): cid is string => typeof cid === 'string' && kg.nodes.some((kn) => kn.id === cid)
-          )
-        : [];
+      const nodeById = new Map(kg.nodes.map((kn) => [kn.id, kn]));
+      const kgRegistry = ConceptIdentityRegistry.fromGraph(kg);
 
-      const matchedNodes =
-        explicitIds.length > 0
-          ? kg.nodes.filter((kn) => explicitIds.includes(kn.id))
+      const explicitResolved: KnowledgeNode[] = [];
+      if (Array.isArray(raw.targetConceptIds)) {
+        for (const rawCid of raw.targetConceptIds) {
+          if (typeof rawCid !== 'string') continue;
+          const trimmed = rawCid.trim();
+          const direct = nodeById.get(trimmed);
+          if (direct) {
+            explicitResolved.push(direct);
+            continue;
+          }
+          const resolvedId = kgRegistry.resolve(trimmed);
+          if (resolvedId && nodeById.has(resolvedId)) {
+            explicitResolved.push(nodeById.get(resolvedId)!);
+          }
+        }
+      }
+
+      matchedNodes =
+        explicitResolved.length > 0
+          ? Array.from(new Map(explicitResolved.map((n) => [n.id, n])).values())
           : kg.nodes.filter((kn) => {
               const knLower = kn.label.toLowerCase();
+              const canonLower = (kn.canonicalName || '').toLowerCase();
               return (
-                qLower.includes(knLower) ||
-                kn.keywords.some((kw) => kw.length >= 4 && qLower.includes(kw))
+                (knLower.length >= 3 && qLower.includes(knLower)) ||
+                (canonLower.length >= 3 && qLower.includes(canonLower)) ||
+                (kn.aliases || []).some((al) => al.length >= 3 && qLower.includes(al.toLowerCase())) ||
+                kn.keywords.some((kw) => kw.length >= 4 && qLower.includes(kw.toLowerCase()))
               );
             });
 
@@ -1831,11 +1947,54 @@ function normalizeAiQuestionList(params: {
         typeof raw.sourceExcerpt === 'string' && raw.sourceExcerpt.trim()
           ? raw.sourceExcerpt.trim().slice(0, 260)
           : undefined,
-      sourceMaterialId:
-        params.studySet.materials.length === 1
-          ? params.studySet.materials[0].id
-          : params.studySet.materials.find((m) => m.hasNativeBinary)?.id ||
-            params.studySet.materials[0]?.id,
+      sourceMaterialId: (() => {
+        if (params.studySet.materials.length === 1) {
+          return params.studySet.materials[0].id;
+        }
+        if (params.studySet.materials.length > 1) {
+          if (
+            typeof raw.sourceMaterialId === 'string' &&
+            params.studySet.materials.some((m) => m.id === raw.sourceMaterialId)
+          ) {
+            return raw.sourceMaterialId;
+          }
+          if (matchedNodes.length > 0) {
+            const fromNode = matchedNodes.find(
+              (n) =>
+                n.sourceMaterialId &&
+                params.studySet.materials.some((m) => m.id === n.sourceMaterialId)
+            );
+            if (fromNode?.sourceMaterialId) return fromNode.sourceMaterialId;
+          }
+          if (raw.sourceExcerpt && raw.sourceExcerpt.trim().length >= 8) {
+            const excLower = raw.sourceExcerpt.trim().toLowerCase();
+            const matchMat = params.studySet.materials.find((m) =>
+              m.content.toLowerCase().includes(excLower)
+            );
+            if (matchMat) return matchMat.id;
+          }
+          // Strict provenance (Section 7.3): never blindly assign the first document when ambiguous
+          return undefined;
+        }
+        return undefined;
+      })(),
+      sourceMaterialIds: (() => {
+        const ids = Array.from(
+          new Set([
+            ...(typeof raw.sourceMaterialId === 'string' &&
+            params.studySet.materials.some((m) => m.id === raw.sourceMaterialId)
+              ? [raw.sourceMaterialId]
+              : []),
+            ...matchedNodes.flatMap((n) => [
+              ...(n.sourceMaterialIds || []),
+              ...(n.sourceMaterialId ? [n.sourceMaterialId] : []),
+            ]),
+            ...(params.studySet.materials.length === 1 ? [params.studySet.materials[0].id] : []),
+          ])
+        ).filter((id) => params.studySet.materials.some((m) => m.id === id));
+        return ids.length > 0 ? ids : undefined;
+      })(),
+      graphVersion: params.studySet.knowledgeGraph?.version,
       reasoningScratchpad: scratchpad || undefined,
       modelThinking: params.modelThinking?.trim() || undefined,
     };
@@ -1896,7 +2055,7 @@ function normalizeAiQuestionList(params: {
       overallStatus: 'unverified',
     };
 
-    const linted = sanitizeAndLintQuestion(finalQuestion);
+    const linted = sanitizeAndLintQuestion(finalQuestion, { knownFilenames });
     if (linted.criticalDefects.length === 0) {
       normalized.push(linted.question);
     }
@@ -2075,6 +2234,8 @@ async function generateSingleQuestionSubBatch(params: {
   const optionCount = studySet.optionCount === 5 ? 5 : 4;
   const systemPrompt = `You are an expert adaptive assessment designer.
 ${buildLanguageInstruction(studySet.language, studySet.explanationLanguage, studySet.subjectFocus)}
+
+${SUBSTANCE_ONLY_PROMPT_RULE}
 
 DIFFICULTY CALIBRATION (Likert ${likertLevel}/6 — ${likertMeta.labelEn}):
 ${likertMeta.shortDescEn}
@@ -2426,6 +2587,7 @@ Evaluate each draft question BLINDLY WITHOUT any author or arbitrator key (you a
    - active_passive_rewrite: verify grammar & tense rules from sourceSentence and targetTense.
 2. Try to defend every wrong distractor — flag defensibleDistractors if another option could also be valid.
 3. Verify scientific/conceptual accuracy and alignment with the provided study context (reject hallucinations or missing data).
+4. ${SUBSTANCE_AUDIT_REJECT_RULE}
 Verdicts:
 - "pass": strictly accurate, unique unambiguous answer, grounded in material.
 - "revise": small ambiguity, potential key conflict, or fixable phrasing.
@@ -2462,7 +2624,9 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${substancePay
     };
   };
 
-  return runMultiAgentAuditEngine({
+  const knownFilenames = getKnownMaterialFilenames(studySet?.materials);
+
+  const auditResult = await runMultiAgentAuditEngine({
     candidates,
     substanceSlot: subSlot,
     psychometricSlot: psySlot,
@@ -2473,8 +2637,8 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${substancePay
     lintWarningsByQId,
     buildHumanPreviewFn: buildHumanScreenPreview,
     sanitizeStemFn: (q, polishedStem) =>
-      sanitizeAndLintQuestion({ ...q, question: polishedStem }).question.question,
-    sanitizeQuestionFn: (q) => sanitizeAndLintQuestion(q).question,
+      sanitizeAndLintQuestion({ ...q, question: polishedStem }, { knownFilenames }).question.question,
+    sanitizeQuestionFn: (q) => sanitizeAndLintQuestion(q, { knownFilenames }).question,
     invokeSubstanceCritic: (substancePayload) => invokeBlindSubstance(substancePayload, false),
     invokePostReconcileCheck: (recheckPayload) => invokeBlindSubstance(recheckPayload, true),
     invokePsychometricCritic: async (psychometricPayload) => {
@@ -2498,6 +2662,7 @@ Audit the PEDAGOGICAL & COGNITIVE quality of each question using its syllabusAnc
 1. Does cognitive depth truly match Likert ${likertLevel}/6? (e.g., reject/revise trivial definition recall directly copied from materialExcerpt when Likert >= 4).
 2. Is there clue leakage (keyword giveaway in stem matching answer, or correct option blatantly longer/more specific than distractors)?
 3. Are distractors plausible misconceptions rather than silly filler?
+4. ${SUBSTANCE_AUDIT_REJECT_RULE}
 Verdicts: "pass" | "revise" | "reject".
 Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.length - 1}:
 {
@@ -2599,6 +2764,7 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
             content: `You are the Arbitrator & Final Reconciler (Judge #6).
 Review each disputed question along with the reports from 3 independent critics (Substance, Psychometrician, Editorial):
 - If the flaw is unfixable (broken premise, ungrounded outside material, or severe ambiguity), set decision: "reject".
+- ${SUBSTANCE_AUDIT_REJECT_RULE}
 - Otherwise set decision: "reconcile" and provide unified, consistent fixes:
   * If correctIndex (or multiple_choice correctIndices / shortAnswerAcceptedAnswers / matrixCorrectColumnIndices / matchingPairs) changes or a weak distractor is strengthened, you MUST rewrite "solutionSteps" and "explanationBullets" so they 100% agree with the final answer key (NEVER leave contradictory steps!).
   * If Editorial Critic or KaTeX linter flagged broken KaTeX syntax, unclosed braces, or unwrapped LaTeX in question/options/solutionSteps/explanationBullets, repair ALL affected formulas cleanly with valid LaTeX inside $...$ / $$...$$ (double-escaping backslashes inside JSON).
@@ -2761,6 +2927,38 @@ Return ONLY valid JSON with one entry for EVERY disputed index:
       recordSlotModelAuditOutcome({ slotIndex, modelId, outcome });
     },
   });
+
+  // Deterministic post-audit guard: never allow non-substantive metadata questions through even after reconciliation
+  const keptAudited: QuestionItem[] = [];
+  const extraRejected: QuestionItem[] = [];
+  const extraReasons: string[] = [];
+  for (const aq of auditResult.auditedQuestions) {
+    const meta = detectNonSubstantiveMetaQuestion(aq, { knownFilenames });
+    if (meta.isMeta && meta.reason) {
+      extraReasons.push(meta.reason);
+      extraRejected.push({
+        ...aq,
+        auditSummary: normalizeAuditSummary({
+          ...(aq.auditSummary || {}),
+          substanceVerdict: 'reject',
+          substanceNote: meta.reason,
+          arbitratorDecision: 'rejected',
+          arbitratorNote: `Ditolak otomatis oleh filter substansi: ${meta.reason}`,
+          overallStatus: 'rejected',
+        }),
+      });
+    } else {
+      keptAudited.push(aq);
+    }
+  }
+
+  if (extraRejected.length === 0) return auditResult;
+  return {
+    ...auditResult,
+    auditedQuestions: keptAudited,
+    rejectedQuestions: [...auditResult.rejectedQuestions, ...extraRejected],
+    rejectedReasons: [...auditResult.rejectedReasons, ...extraReasons],
+  };
 }
 
 async function runEnglishPostAuditChecks(params: {
@@ -3389,10 +3587,11 @@ export async function generateAdaptiveQuestions(params: {
     }
 
     // Stage 2.5: Deterministic Layout Linter
+    const knownFilenames = getKnownMaterialFilenames(studySet.materials);
     const allLintFixes: string[] = [];
     const lintWarningsByQId = new Map<string, string[]>();
     chunkFinal = chunkFinal.map((q) => {
-      const linted = sanitizeAndLintQuestion(q);
+      const linted = sanitizeAndLintQuestion(q, { knownFilenames });
       if (linted.autoFixes.length > 0) allLintFixes.push(...linted.autoFixes);
       if (linted.layoutWarnings.length > 0) lintWarningsByQId.set(linted.question.id, linted.layoutWarnings);
       return linted.question;
@@ -3496,7 +3695,10 @@ export async function generateAdaptiveQuestions(params: {
             onStreamUpdate: emitLiveThinkingMerged,
           });
 
-          const lintedRebuilt = rebuildRes.questions.map((rq) => sanitizeAndLintQuestion(rq).question);
+          const lintedRebuilt = rebuildRes.questions
+            .map((rq) => sanitizeAndLintQuestion(rq, { knownFilenames }))
+            .filter((r) => r.criticalDefects.length === 0)
+            .map((r) => r.question);
           if (lintedRebuilt.length > 0) {
             const rebuiltAudit = await auditQuestionsWithSixAgentCouncil({
               studySet,
@@ -3824,8 +4026,9 @@ The student just answered the original question INCORRECTLY. Generate 1 NEW ques
 1. PARAPHRASE COMPLETELY: Rewrite scenario and option wording from a fresh angle.
 2. CHANGE NUMBERS & QUANTITIES: If the original question contains numbers, change them to fresh values and recalculate accurately.
 3. Preserve Likert ${originalQuestion.difficultyLikert}/6.
-4. ${MATH_AND_STABILO_JSON_RULES}
-5. Return ONLY valid JSON:
+4. ${SUBSTANCE_ONLY_PROMPT_RULE}
+5. ${MATH_AND_STABILO_JSON_RULES}
+6. Return ONLY valid JSON:
 {
   "reasoningScratchpad": "Brief recalculation proving the exact right option",
   "question": "Paraphrased question text...",
@@ -3953,7 +4156,7 @@ function segmentAllMaterialsForArchitect(
   maxCharsPerSegment = 9200
 ): string[] {
   const header = [
-    studySet.title.trim() ? `Judul Study Set: ${studySet.title}` : '',
+    studySet.title.trim() ? `Judul Study Set: ${formatSourceLabelForPrompt(studySet.title)}` : '',
     studySet.promptTopic.trim() ? `Fokus Topik: ${studySet.promptTopic}` : '',
   ]
     .filter(Boolean)
@@ -3967,18 +4170,21 @@ function segmentAllMaterialsForArchitect(
   const outlineLines: string[] = [];
   for (const m of studySet.materials) {
     const h = buildDocumentHierarchy(m.id, m.title, m.content, m.pageNotes);
-    outlineLines.push(`• ${h.docMap.materialTitle} (${h.docMap.totalPages} hal):`);
+    outlineLines.push(`• ${formatSourceLabelForPrompt(h.docMap.materialTitle)} (${h.docMap.totalPages} hal):`);
     for (const ch of h.docMap.outlines.slice(0, 24)) {
       outlineLines.push(`  - ${ch.title} (Hal. ${ch.pageStart}-${ch.pageEnd})`);
     }
   }
   const globalMapHeader =
     outlineLines.length > 0
-      ? `[PETA BAB GLOBAL SELURUH MATERI]\n${outlineLines.join('\n')}\n`
+      ? `[PETA BAB GLOBAL SELURUH MATERI — rujukan internal saja, BUKAN bahan soal/topik]\n${outlineLines.join('\n')}\n`
       : '';
 
   const allText = studySet.materials
-    .map((m, idx) => `[Materi ${idx + 1}: ${m.title} (${m.sourceType})]\n${m.content}`)
+    .map(
+      (m, idx) =>
+        `[Materi ${idx + 1}: ${formatSourceLabelForPrompt(m.title)}]\n${sanitizeMaterialForSubstance(m.content)}`
+    )
     .join('\n\n---\n\n');
 
   if (allText.length <= maxCharsPerSegment) {
@@ -4039,6 +4245,9 @@ interface RawStudyGuideSection {
   visualGraph?: ScientificGraphSpec | null;
   calculus3D?: Calculus3DSpec | null;
   matrixVisual?: MatrixVisualSpec | null;
+  conceptIds?: unknown[];
+  evidenceIds?: unknown[];
+  sourceMaterialIds?: unknown[];
   sourcePageNumber?: number;
   sourceExcerpt?: string;
   checklistTopics?: Array<{
@@ -4126,6 +4335,7 @@ function appendParsedSectionsToGuide(
       : undefined;
 
     const cleanSection = sanitizeStudyGuideSection({
+      sectionId: `sec-${secIdx + 1}`,
       title: resolvedTitle,
       summary: summary || keyPoints.slice(0, 2).join(' '),
       deepExplanation,
@@ -4143,6 +4353,15 @@ function appendParsedSectionsToGuide(
           ? s.synthesisNote.trim()
           : undefined,
       glossary,
+      conceptIds: Array.isArray(s.conceptIds)
+        ? s.conceptIds.map((c) => String(c ?? '').trim()).filter(Boolean)
+        : undefined,
+      evidenceIds: Array.isArray(s.evidenceIds)
+        ? s.evidenceIds.map((e) => String(e ?? '').trim()).filter(Boolean)
+        : undefined,
+      sourceMaterialIds: Array.isArray(s.sourceMaterialIds)
+        ? s.sourceMaterialIds.map((m) => String(m ?? '').trim()).filter(Boolean)
+        : undefined,
       visualGraph:
         s.visualGraph && typeof s.visualGraph === 'object' && s.visualGraph.title
           ? s.visualGraph
@@ -4276,6 +4495,8 @@ async function generateStudyGuideChunkResilient(params: {
       ],
       "synthesisNote": "How this section links to earlier/later topics or high-yield exam pitfalls",
       "glossary": [{ "term": "Domain term", "definition": "Rigorous, self-contained definition" }],
+      "conceptIds": ["kg_c_exact_node_id_from_graph_blueprint"],
+      "evidenceIds": ["ev_exact_id_if_applicable"],
       "sourcePageNumber": 1,
       "sourceExcerpt": "Short verbatim anchor quote from the source if visible",
       "checklistTopics": [
@@ -4301,6 +4522,7 @@ CRITICAL ANTI-OVERSIMPLIFICATION MANDATE:
 - NEVER compress complex mechanisms, proofs, legal/medical/scientific boundary conditions, or multi-step derivations into vague 2-sentence summaries.
 - Write so a serious student reading ONLY this Study Guide genuinely understands the nuances, exceptions, formulas, worked examples, and failure modes of the topic.
 - Preserve technical rigor strictly faithful to the provided source material.
+${SUBSTANCE_ONLY_PROMPT_RULE}
 Return ONLY a single valid JSON object (no markdown fences, no commentary, escape backslashes like \\\\frac in math):
 ${schemaBlock}
 Rules:
@@ -4323,7 +4545,7 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
       ? `\n\n${buildKnowledgeGraphPromptContext(
           params.knowledgeGraph,
           params.leanMode ? 10 : 16
-        )}\nAlign section titles, concept explanations, prerequisites, and checklistTopics directly with these canonical Knowledge Graph nodes and evidence.`
+        )}\nMANDATORY: Populate each section's "conceptIds" array with the exact [kg_...] canonical node IDs it explains (and "evidenceIds" with matching [ev_...] IDs when referenced). Align section titles, concept explanations, prerequisites, and checklistTopics directly with these canonical Knowledge Graph nodes.`
       : '';
 
   const result = await callCoarenaWithFailover({
@@ -4810,41 +5032,27 @@ export async function generateStudyGuide(params: {
     },
   });
 
-  // Link Study Guide sections to Knowledge Graph entities if KG exists
-  if (params.studySet.knowledgeGraph?.nodes) {
-    const kg = params.studySet.knowledgeGraph;
-    councilResult.sections.forEach((sec, idx) => {
-      const secHay = `${sec.title} ${sec.summary} ${sec.keyPoints.join(' ')}`.toLowerCase();
-      const matched = kg.nodes.filter((kn) => {
-        const knLower = kn.label.toLowerCase();
-        return (
-          (knLower.length >= 3 && secHay.includes(knLower)) ||
-          kn.keywords.some((kw) => kw.length >= 4 && secHay.includes(kw.toLowerCase())) ||
-          (kn.chapterTitle && sec.title.toLowerCase().includes(kn.chapterTitle.toLowerCase()))
-        );
-      });
-      if (matched.length > 0) {
-        sec.conceptIds = matched.map((m) => m.id);
-        const prereqs: string[] = [];
-        matched.forEach((m) => {
-          const ancestors = findPrerequisiteAncestors(kg, m.id, 2);
-          prereqs.push(...ancestors.map((a) => a.id));
-        });
-        sec.prerequisiteIds = Array.from(new Set(prereqs));
-        sec.evidenceIds = Array.from(new Set(matched.flatMap((m) => m.evidenceIds)));
-        matched.forEach((m) => {
-          m.relatedStudyGuideSectionIndex = idx;
-        });
-      }
-    });
-  }
+  // Link Study Guide sections explicitly to canonical Knowledge Graph entities when persisted
+  const persistedKg =
+    params.studySet.knowledgeGraph?.nodes && params.studySet.knowledgeGraph.nodes.length > 0
+      ? params.studySet.knowledgeGraph
+      : null;
 
-  return {
+  const boundSections = persistedKg
+    ? bindStudyGuideSectionsToGraph(councilResult.sections, persistedKg)
+    : councilResult.sections.map((sec, idx) => ({
+        ...sec,
+        sectionId: sec.sectionId || `sec-${idx + 1}`,
+      }));
+
+  const studyGuideResult: StudyGuideData = {
     overview: councilResult.overview,
     conceptConnections: councilResult.conceptConnections,
-    sections: councilResult.sections,
+    sections: boundSections,
     checklist,
     materialFingerprint: fingerprint,
+    graphId: persistedKg?.id,
+    graphVersion: persistedKg?.version,
     architectSlot: lastUsedSlot,
     architectModelId: lastModelId,
     auditSummary: councilResult.auditSummary,
@@ -4852,6 +5060,19 @@ export async function generateStudyGuide(params: {
     modelId: lastModelId,
     coarenaRequestId: lastRequestId,
   };
+
+  if (params.studySet.knowledgeGraph) {
+    params.studySet.knowledgeGraph.staleArtifacts = {
+      ...params.studySet.knowledgeGraph.staleArtifacts,
+      studyGuide: false,
+    };
+    params.studySet.knowledgeGraph.crossArtifactAudit = validateCrossArtifactConsistency({
+      ...params.studySet,
+      studyGuide: studyGuideResult,
+    });
+  }
+
+  return studyGuideResult;
 }
 
 export async function generateFlashcards(params: {
@@ -4899,6 +5120,7 @@ export async function generateFlashcards(params: {
             params.studySet.language
           )}
 Target cognitive difficulty: Likert ${params.likertLevel}/6.
+${SUBSTANCE_ONLY_PROMPT_RULE}
 ${MATH_AND_STABILO_JSON_RULES}
 Return ONLY valid JSON:
 {
@@ -4957,6 +5179,7 @@ Return ONLY valid JSON:
       }
     }
 
+    const knownFilenames = getKnownMaterialFilenames(params.studySet.materials);
     const mapped = rawCards
       .filter((fc) => fc && fc.front && fc.back)
       .map((fc, idx) => ({
@@ -4967,7 +5190,14 @@ Return ONLY valid JSON:
         difficultyLikert: params.likertLevel,
         mastery: 'new' as const,
         reviewCount: 0,
-      }));
+      }))
+      .filter(
+        (fc) =>
+          !detectNonSubstantiveMetaQuestion(
+            { question: fc.front, options: [fc.back], correctIndex: 0 },
+            { knownFilenames }
+          ).isMeta
+      );
 
     if (mapped.length > 0) {
       return mapped;
@@ -5264,6 +5494,12 @@ export async function generateKnowledgeGraph(params: {
     throw new Error('Tambahkan materi atau isi topik terlebih dahulu untuk membangun Knowledge Graph.');
   }
 
+  const currentFingerprint = computeMaterialFingerprint(params.studySet);
+  // Reusable graph cache: strictly reuse only when schema, fingerprint, and non-fallback status all match
+  if (isKnowledgeGraphFresh(params.studySet.knowledgeGraph, params.studySet)) {
+    return params.studySet.knowledgeGraph!;
+  }
+
   params.onProgress?.('Mendekomposisi struktur materi & mengekstrak entitas Knowledge Graph 4-Layer...');
   params.onTraceEvent?.({
     id: makeTraceId(),
@@ -5301,28 +5537,36 @@ export async function generateKnowledgeGraph(params: {
   const auditorSlot = roleMap.editorial_critic.assignedSlotIndex;
 
   try {
-    const result = await callCoarenaWithFailover({
-      slots: coordinator.getSlots(),
-      activeSlotIndex: builderSlot,
-      model: params.model,
-      slotModelOverrides: params.slotModelOverrides,
-      temperature: 0.35,
-      maxTokens: 5500,
-      useJsonMode: true,
-      signal: params.signal,
-      onSlotMutate: params.onSlotMutate,
-      _slotCoordinator: coordinator,
-      messages: [
-        {
-          role: 'system',
-          content: `You are the Knowledge Graph Architect & Substance Builder for TheaLearn.
+    const rawSegments =
+      context.length > 12000
+        ? segmentAllMaterialsForArchitect(params.studySet, 10000).slice(0, 6)
+        : [context];
+    const segments = rawSegments.length > 0 ? rawSegments : [context];
+    const materials = params.studySet.materials || [];
+    const singleMaterialId = materials.length === 1 ? materials[0].id : undefined;
+    const materialCatalog =
+      materials.length > 1
+        ? `SOURCE MATERIAL IDS (set sourceMaterialId ONLY when clearly supported, else omit):\n${materials
+            .slice(0, 16)
+            .map((m) => `- ${m.id} = "${formatSourceLabelForPrompt(m.title)}"`)
+            .join('\n')}\n\n`
+        : '';
+    const existingSeeds =
+      params.studySet.knowledgeGraph?.nodes && params.studySet.knowledgeGraph.nodes.length > 0
+        ? `EXISTING CANONICAL CONCEPT IDS (reuse exact IDs when matching the same concept):\n${params.studySet.knowledgeGraph.nodes
+            .slice(0, 24)
+            .map((n) => `- ${n.id}="${n.canonicalName || n.label}"`)
+            .join('\n')}\n\n`
+        : '';
+
+    const systemPrompt = `You are the Knowledge Graph Architect & Substance Builder for TheaLearn.
 ${buildLanguageInstruction(params.studySet.language)}
-Construct a canonical, rigorous 4-Layer Knowledge Graph from the provided study material.
+Extract a canonical, rigorous 4-Layer Knowledge Graph from the provided study material segment.
 The 4 Layers are:
 1. Content Hierarchy: Structure of Domain/Subject/Chapter/Section/Topic (preserving document flow).
-2. Conceptual Relationships: Typed semantic edges (IS_A, PART_OF, PREREQUISITE_OF, DEPENDS_ON, CAUSES, CONTRASTS_WITH, RELATED_TO, APPLIED_IN, DERIVED_FROM, EXPLAINS).
+2. Conceptual Relationships: Typed semantic edges (IS_A, PART_OF, PREREQUISITE_OF, DEPENDS_ON, CAUSES, CONTRASTS_WITH, RELATED_TO, APPLIED_IN, DERIVED_FROM, EXPLAINS, EXAMPLE_OF, SPECIAL_CASE_OF).
 3. Learning Dependencies: Prerequisites for mastery (e.g. A is PREREQUISITE_OF B with pedagogicalWeight 1..5).
-4. Knowledge Evidence: Specific definitions, formulas, principles, worked examples, and exceptions with source page/excerpt.
+4. Knowledge Evidence: Specific definitions, formulas, principles, worked examples, and exceptions with verified source location/excerpt.
 
 Return strictly valid JSON:
 {
@@ -5332,6 +5576,9 @@ Return strictly valid JSON:
     {
       "id": "kg_c_concept_slug",
       "label": "Short Canonical Concept Label",
+      "canonicalName": "Full canonical concept name",
+      "aliases": ["alternative term", "synonym"],
+      "disambiguation": "optional domain qualifier only if term is ambiguous across domains",
       "layer": "hierarchy" | "conceptual" | "learning_dependency" | "evidence",
       "entityType": "chapter" | "section" | "concept" | "principle" | "formula" | "procedure",
       "summary": "1-2 sentence core definition/intuition",
@@ -5339,20 +5586,22 @@ Return strictly valid JSON:
       "chapterTitle": "Chapter Name",
       "stage": 0,
       "keywords": ["key1", "key2"],
-      "sourcePageNumber": 1,
+      "sourceMaterialId": "optional exact material id from catalog",
+      "sourcePageNumber": null,
       "sourceExcerpt": "verbatim citation from document",
-      "extractionMethod": "direct",
-      "confidence": 0.95
+      "extractionMethod": "direct" | "inferred",
+      "confidence": 0.9
     }
   ],
   "edges": [
     {
       "from": "kg_c_node_a",
       "to": "kg_c_node_b",
-      "relationType": "PREREQUISITE_OF" | "DEPENDS_ON" | "IS_A" | "PART_OF" | "CAUSES" | "CONTRASTS_WITH" | "RELATED_TO" | "APPLIED_IN" | "DERIVED_FROM" | "EXPLAINS",
+      "relationType": "PREREQUISITE_OF" | "DEPENDS_ON" | "IS_A" | "PART_OF" | "CAUSES" | "CONTRASTS_WITH" | "RELATED_TO" | "APPLIED_IN" | "DERIVED_FROM" | "EXPLAINS" | "EXAMPLE_OF" | "SPECIAL_CASE_OF",
       "layer": "hierarchy" | "conceptual" | "learning_dependency",
       "label": "short label verb",
       "pedagogicalWeight": 5,
+      "extractionMethod": "direct" | "inferred",
       "sourceExcerpt": "supporting quote if direct"
     }
   ],
@@ -5362,53 +5611,119 @@ Return strictly valid JSON:
       "kind": "definition" | "formula" | "principle" | "example" | "exception",
       "title": "Short evidence title",
       "content": "Specific equation, definition, or empirical fact",
-      "sourcePageNumber": 1,
-      "sourceExcerpt": "citation phrase"
+      "sourceMaterialId": "optional exact material id",
+      "sourcePageNumber": null,
+      "sourceExcerpt": "verbatim citation phrase",
+      "relatedConceptIds": ["kg_c_concept_slug"],
+      "extractionMethod": "direct" | "inferred",
+      "verificationStatus": "verified" | "inferred" | "unverified"
     }
   ]
 }
 RULES:
-- Extract 8 to 18 dense, non-superficial concept nodes spanning across stages (stage 0 to stage 4).
-- Establish genuine learning dependencies: identify foundational concepts as stage 0/1 and prerequisites for downstream concepts.
-- Provide typed edges with valid relationTypes.
-- Attach evidence items to concept nodes where applicable.
-- Do NOT output markdown code fences or conversational text.`,
-        },
-        {
-          role: 'user',
-          content: `Build the canonical 4-Layer Knowledge Graph from:\n\n${context.slice(0, 26000)}`,
-        },
-      ],
-      onSlotsChange: params.onSlotsChange,
-      onActiveSlotChange: params.onActiveSlotChange,
-      onRotationNotice: params.onRotationNotice,
-    });
+- Extract 6 to 16 dense, non-superficial concept nodes from this segment (spanning stages 0 to 4 where applicable).
+- Establish genuine learning dependencies (DAG only — never create cycles in PREREQUISITE_OF/DEPENDS_ON).
+- NEVER fabricate sourcePageNumber; set it to null unless a page marker explicitly appears in the segment.
+- Mark inferred claims/links with extractionMethod "inferred" and verificationStatus "inferred" (never "verified").
+${SUBSTANCE_ONLY_PROMPT_RULE}
+- Do NOT output markdown code fences or conversational text.`;
 
-    let rawParsed: Partial<KnowledgeGraphData> = {};
-    try {
-      rawParsed = parseJsonResilient(result.content);
-    } catch {
-      const salvagedNodes = salvageArrayItems<KnowledgeNode>(result.content, 'nodes');
-      const salvagedEdges = salvageArrayItems<KnowledgeEdge>(result.content, 'edges');
-      const salvagedEvidence = salvageArrayItems<KnowledgeEvidence>(result.content, 'evidence');
-      rawParsed = { nodes: salvagedNodes, edges: salvagedEdges, evidence: salvagedEvidence };
+    const chunkResults: ExtractedGraphChunkInput[] = [];
+    let lastModelId: string | undefined = params.model;
+    const concurrency = Math.min(2, segments.length);
+    let nextIdx = 0;
+
+    const extractChunk = async (chunkIndex: number): Promise<void> => {
+      throwIfAborted(params.signal);
+      if (segments.length > 1) {
+        params.onProgress?.(
+          `Mengekstrak Knowledge Graph segmen ${chunkIndex + 1}/${segments.length}...`
+        );
+      }
+      try {
+        const result = await callCoarenaWithFailover({
+          slots: coordinator.getSlots(),
+          activeSlotIndex: (builderSlot + chunkIndex) % Math.max(1, coordinator.getSlots().length),
+          model: params.model,
+          slotModelOverrides: params.slotModelOverrides,
+          temperature: 0.3,
+          maxTokens: segments.length > 1 ? 4200 : 5500,
+          useJsonMode: true,
+          signal: params.signal,
+          onSlotMutate: params.onSlotMutate,
+          _slotCoordinator: coordinator,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            {
+              role: 'user',
+              content: `${materialCatalog}${existingSeeds}Build the canonical 4-Layer Knowledge Graph from segment ${chunkIndex + 1}/${segments.length}:\n\n${segments[chunkIndex]}`,
+            },
+          ],
+          onSlotsChange: params.onSlotsChange,
+          onActiveSlotChange: params.onActiveSlotChange,
+          onRotationNotice: params.onRotationNotice,
+        });
+
+        lastModelId = result.modelId || lastModelId;
+        let rawParsed: Partial<KnowledgeGraphData> = {};
+        try {
+          rawParsed = parseJsonResilient(result.content);
+        } catch {
+          const salvagedNodes = salvageArrayItems<KnowledgeNode>(result.content, 'nodes');
+          const salvagedEdges = salvageArrayItems<KnowledgeEdge>(result.content, 'edges');
+          const salvagedEvidence = salvageArrayItems<KnowledgeEvidence>(result.content, 'evidence');
+          rawParsed = { nodes: salvagedNodes, edges: salvagedEdges, evidence: salvagedEvidence };
+        }
+        chunkResults.push({
+          chunkIndex,
+          ok: true,
+          data: rawParsed,
+          sourceMaterialId: singleMaterialId,
+        });
+      } catch (chunkErr) {
+        if (isAbortError(chunkErr, params.signal)) throw chunkErr;
+        chunkResults.push({
+          chunkIndex,
+          ok: false,
+          error: chunkErr instanceof Error ? chunkErr.message : String(chunkErr),
+        });
+      }
+    };
+
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (nextIdx < segments.length) {
+        const current = nextIdx++;
+        await extractChunk(current);
+      }
+    });
+    await Promise.all(workers);
+
+    if (!chunkResults.some((c) => c.ok)) {
+      throw new Error('Seluruh segmen ekstraksi Knowledge Graph gagal diproses.');
     }
 
-    params.onProgress?.('Melakukan validasi integritas struktur & Audit Cakupan Independen...');
-    const hierarchyOutlines = convertOutlinesToHierarchyOutlines(outlines);
-    let validation = validateKnowledgeGraphIntegrity({
-      ...rawParsed,
-      title: rawParsed.title || params.studySet.title,
+    chunkResults.sort((a, b) => a.chunkIndex - b.chunkIndex);
+    const firstTitle = chunkResults.find((c) => c.ok && c.data?.title)?.data?.title;
+
+    params.onProgress?.('Mengintegrasikan entitas global, validasi struktur & Audit Cakupan Independen...');
+    const merged = mergeExtractedGraphChunks({
+      title: firstTitle || params.studySet.title,
       subjectFocus: params.studySet.subjectFocus,
-      hierarchyOutlines,
-      modelId: result.modelId,
+      existingGraph: params.studySet.knowledgeGraph,
+      chunks: chunkResults,
+      outlines,
+      sourceFingerprint: currentFingerprint,
+      modelId: lastModelId,
+      validMaterialIds: materials.map((m) => m.id),
+      rawSourceSample: context,
     });
 
-    // Stage E: Independent Coverage Audit against document outlines
-    let coverageAudit = auditKnowledgeGraphCoverage(validation.graph, outlines, context);
-    validation.graph.coverageAudit = coverageAudit;
+    const hierarchyOutlines =
+      merged.graph.hierarchyOutlines || convertOutlinesToHierarchyOutlines(outlines);
+    let validation: { graph: KnowledgeGraphData } = { graph: merged.graph };
+    let coverageAudit = merged.graph.coverageAudit!;
 
-    // Stage F: Targeted refinement pass if Coverage Audit flags missing chapters/terms or isolated nodes
+    // Targeted refinement pass if Coverage Audit flags missing chapters/terms or isolated nodes
     if (
       coverageAudit.overallStatus !== 'pass' &&
       (coverageAudit.missingConceptsDetected.length > 0 ||
@@ -5436,8 +5751,8 @@ ${buildLanguageInstruction(params.studySet.language)}
 Add ONLY missing nodes, edges, and evidence to fill detected coverage gaps in the existing graph.
 Return ONLY valid JSON:
 {
-  "nodes": [{ "id": "kg_c_...", "label": "...", "layer": "hierarchy|conceptual|learning_dependency", "entityType": "concept|chapter|formula|principle", "summary": "...", "chapterTitle": "...", "stage": 1, "keywords": ["..."], "extractionMethod": "direct", "confidence": 0.9 }],
-  "edges": [{ "from": "existing_or_new_id", "to": "existing_or_new_id", "relationType": "PART_OF|PREREQUISITE_OF|CAUSES|APPLIED_IN|EXPLAINS", "layer": "hierarchy|conceptual|learning_dependency", "label": "..." }],
+  "nodes": [{ "id": "kg_c_...", "label": "...", "canonicalName": "...", "layer": "hierarchy|conceptual|learning_dependency", "entityType": "concept|chapter|formula|principle", "summary": "...", "chapterTitle": "...", "stage": 1, "keywords": ["..."], "extractionMethod": "direct", "confidence": 0.9 }],
+  "edges": [{ "from": "existing_or_new_id", "to": "existing_or_new_id", "relationType": "PART_OF|PREREQUISITE_OF|CAUSES|APPLIED_IN|EXPLAINS|EXAMPLE_OF", "layer": "hierarchy|conceptual|learning_dependency", "label": "..." }],
   "evidence": [{ "id": "ev_ref_1", "kind": "definition|formula|principle", "title": "...", "content": "..." }]
 }`,
             },
@@ -5462,17 +5777,31 @@ Return ONLY valid JSON:
         const addedEdgesCount = Array.isArray(patchParsed.edges) ? patchParsed.edges.length : 0;
 
         if (addedNodesCount > 0 || addedEdgesCount > 0) {
-          validation = validateKnowledgeGraphIntegrity({
-            ...validation.graph,
-            nodes: [...validation.graph.nodes, ...(patchParsed.nodes || [])],
-            edges: [...validation.graph.edges, ...(patchParsed.edges || [])],
-            evidence: [...validation.graph.evidence, ...(patchParsed.evidence || [])],
-            hierarchyOutlines,
-          });
+          validation = validateKnowledgeGraphIntegrity(
+            {
+              ...validation.graph,
+              nodes: [...validation.graph.nodes, ...(patchParsed.nodes || [])],
+              edges: [...validation.graph.edges, ...(patchParsed.edges || [])],
+              evidence: [...validation.graph.evidence, ...(patchParsed.evidence || [])],
+              hierarchyOutlines,
+              schemaVersion: KG_SCHEMA_VERSION,
+              sourceFingerprint: currentFingerprint,
+              version: validation.graph.version,
+              pipelineStage: 'reconciled',
+            },
+            { validMaterialIds: (params.studySet.materials || []).map((m) => m.id) }
+          );
           const postAudit = auditKnowledgeGraphCoverage(validation.graph, outlines, context);
+          postAudit.sourceChunksProcessed = coverageAudit.sourceChunksProcessed;
+          postAudit.sourceChunksExtracted = coverageAudit.sourceChunksExtracted;
+          postAudit.unresolvedChunksCount = coverageAudit.unresolvedChunksCount;
+          postAudit.unresolvedConceptMatches = coverageAudit.unresolvedConceptMatches;
           postAudit.reconciledIssues = [
             `Menambahkan ${addedNodesCount} simpul & ${addedEdgesCount} relasi hasil rekonsiliasi cakupan.`,
           ];
+          if ((postAudit.unresolvedChunksCount || 0) > 0 && postAudit.overallStatus === 'pass') {
+            postAudit.overallStatus = 'pass_with_warnings';
+          }
           coverageAudit = postAudit;
           validation.graph.coverageAudit = coverageAudit;
         }
@@ -5481,6 +5810,13 @@ Return ONLY valid JSON:
         // Proceed cleanly with initial validated graph
       }
     }
+
+    // Cross-artifact consistency check & mark ready
+    validation.graph.pipelineStage = 'ready';
+    validation.graph.crossArtifactAudit = validateCrossArtifactConsistency({
+      ...params.studySet,
+      knowledgeGraph: validation.graph,
+    });
 
     params.onTraceEvent?.({
       id: makeTraceId(),
@@ -5525,10 +5861,9 @@ export async function generateKnowledgeGraphAndMindMap(params: {
 }): Promise<{ knowledgeGraph: KnowledgeGraphData; mindMap: MindMapData }> {
   throwIfAborted(params.signal);
   const existingKg = params.studySet.knowledgeGraph;
-  const kg =
-    existingKg && Array.isArray(existingKg.nodes) && existingKg.nodes.length >= 3
-      ? existingKg
-      : await generateKnowledgeGraph(params);
+  const kg = isKnowledgeGraphFresh(existingKg, params.studySet)
+    ? existingKg!
+    : await generateKnowledgeGraph(params);
   return {
     knowledgeGraph: kg,
     mindMap: convertKnowledgeGraphToMindMap(kg),
@@ -5732,6 +6067,7 @@ export async function generateWeakSpotDrillQuestions(params: {
 ${buildLanguageInstruction(params.studySet.language)}
 Target difficulty: Likert ${likertLevel}/6.
 Generate ${params.count} fresh questions targeting the misconceptions and Knowledge Graph prerequisite gaps below (keep single_choice dominant, include solutionSteps and targetConceptIds):
+${SUBSTANCE_ONLY_PROMPT_RULE}
 ${MATH_AND_STABILO_JSON_RULES}
 Return ONLY valid JSON:
 {
@@ -5753,7 +6089,7 @@ Return ONLY valid JSON:
       },
       {
         role: 'user',
-        content: `Study Set: ${params.studySet.title}\n\nMissed Questions to Drill:\n${weakPrompt}${kgGapBlock}${kgContext}`,
+        content: `Study Topic: ${formatSourceLabelForPrompt(params.studySet.title)}\n\nMissed Questions to Drill:\n${weakPrompt}${kgGapBlock}${kgContext}`,
       },
     ],
     onSlotsChange: syncSlots,
@@ -5763,6 +6099,7 @@ Return ONLY valid JSON:
 
   throwIfAborted(params.signal);
 
+  const knownFilenames = getKnownMaterialFilenames(params.studySet.materials);
   const rawQuestions = parseQuestionsWithSalvage(result.content);
   const normalized = normalizeAiQuestionList({
     rawList: rawQuestions,
@@ -5774,7 +6111,10 @@ Return ONLY valid JSON:
     usedSlotIndex: result.usedSlotIndex,
     modelId: result.modelId,
     modelThinking: result.thinking,
-  }).map((q) => sanitizeAndLintQuestion({ ...q, isRemedial: true }).question);
+  })
+    .map((q) => sanitizeAndLintQuestion({ ...q, isRemedial: true }, { knownFilenames }))
+    .filter((r) => r.criticalDefects.length === 0)
+    .map((r) => r.question);
 
   if (normalized.length === 0) {
     throw new Error('Gagal membangkitkan soal Weak-Spot Drill.');
@@ -5805,10 +6145,12 @@ Return ONLY valid JSON:
     onRotationNotice: params.onRotationNotice,
   });
 
+  const rejectedIds = new Set(auditRes.rejectedQuestions.map((rq) => rq.id));
+  const safeNormalized = normalized.filter((q) => !rejectedIds.has(q.id));
   const finalDrill =
     auditRes.auditedQuestions.length > 0
       ? auditRes.auditedQuestions.map((q) => ({ ...q, isRemedial: true }))
-      : normalized.map((q) => ({
+      : safeNormalized.map((q) => ({
           ...q,
           isRemedial: true,
           auditSummary: normalizeAuditSummary({
@@ -5848,16 +6190,16 @@ export async function extractImageTextWithVision(params: {
     messages: [
       {
         role: 'system',
-        content: `Extract all readable text, labels, formulas, and key educational concepts from the uploaded study image cleanly so it can be used as study notes. ${buildLanguageInstruction(
-          params.language
-        )}`,
+        content: `Extract all readable text, labels, formulas, and key educational concepts from the uploaded study image cleanly so it can be used as study notes.
+${buildLanguageInstruction(params.language)}
+IGNORE non-substantive slide chrome: logos (e.g. corner university/company logos), watermarks, lecturer/teacher/presenter names, NIP/NIM, university/school/faculty header & footer banners, course codes, semester/academic year, filenames, emails, copyright notices, page numbers, and "Terima Kasih / Q&A" filler. If the image is purely a cover slide with no teaching content, return only the concise subject topic heading (or empty string).`,
       },
       {
         role: 'user',
         content: [
           {
             type: 'text',
-            text: `Transcribe and structure the educational content in "${params.filename}".`,
+            text: `Transcribe and structure ONLY the educational substance in this uploaded study image ("${formatSourceLabelForPrompt(params.filename)}").`,
           },
           {
             type: 'image_url',
@@ -5871,7 +6213,7 @@ export async function extractImageTextWithVision(params: {
     onRotationNotice: params.onRotationNotice,
   });
 
-  return result.content;
+  return sanitizeMaterialForSubstance(result.content);
 }
 
 export async function analyzePdfPageWithVision(params: {
@@ -5914,14 +6256,20 @@ export async function analyzePdfPageWithVision(params: {
     messages: [
       {
         role: 'system',
-        content: `You are an expert Academic Document Vision Reader & Note Organizer analyzing Page ${params.pageNumber} of ${params.totalPages} from "${params.filename}".
+        content: `You are an expert Academic Document Vision Reader & Note Organizer analyzing Page ${params.pageNumber} of ${params.totalPages} (topic reference: "${formatSourceLabelForPrompt(params.filename)}").
 ${buildLanguageInstruction(params.language)}
+${VISION_SUBSTANCE_ONLY_RULE}${
+          params.totalPages > 1 && (params.pageNumber === 1 || params.pageNumber === params.totalPages)
+            ? `\nNOTE: This is a boundary page (page ${params.pageNumber} of ${params.totalPages}), which is frequently a cover/title slide or closing "Terima Kasih" slide. If it only holds title, logo, lecturer name, institution, date, or thank-you text, mark "isCoverOrMetaOnly": true and return empty strings.`
+            : ''
+        }
 ${MATH_AND_STABILO_JSON_RULES}
 Return ONLY valid JSON:
 {
-  "transcribedText": "Complete readable transcript of printed text + structured formulas/tables on this page (place formulas on separate $$...$$ lines)",
-  "scribbleTranscript": "Specific transcription of handwritten notes, arrows, margin annotations, underlines, or diagram callouts (empty string if none exist)",
-  "aiSummaryNote": "Clean bulleted/structured AI study note synthesizing every crucial substance on this page with ==yellow stabilo highlights== on key takeaways and $$...$$ on dedicated lines"
+  "isCoverOrMetaOnly": false,
+  "transcribedText": "Complete readable transcript of printed educational text + structured formulas/tables on this page (place formulas on separate $$...$$ lines; empty string if cover/meta-only)",
+  "scribbleTranscript": "Specific transcription of handwritten study notes, arrows, margin annotations, underlines, or diagram callouts (empty string if none exist)",
+  "aiSummaryNote": "Clean bulleted/structured AI study note synthesizing every crucial academic substance on this page with ==yellow stabilo highlights== on key takeaways and $$...$$ on dedicated lines (empty string if cover/meta-only)"
 }`,
       },
       {
@@ -5947,21 +6295,36 @@ ${hintSnippet}`,
 
   try {
     const parsed = parseJsonResilient<{
+      isCoverOrMetaOnly?: boolean;
       transcribedText?: string;
       scribbleTranscript?: string;
       aiSummaryNote?: string;
     }>(result.content);
+    if (parsed.isCoverOrMetaOnly === true) {
+      return {
+        transcribedText: '',
+        scribbleTranscript: '',
+        aiSummaryNote: '',
+      };
+    }
+    const hintTrimmed = params.selectableTextHint?.trim() || '';
+    const rawTranscribed =
+      typeof parsed.transcribedText === 'string' && parsed.transcribedText.trim().length > 0
+        ? parsed.transcribedText
+        : hintTrimmed;
     return {
-      transcribedText: String(parsed.transcribedText || params.selectableTextHint || '').trim(),
+      transcribedText: sanitizeMaterialForSubstance(rawTranscribed),
       scribbleTranscript: String(parsed.scribbleTranscript || '').trim(),
-      aiSummaryNote: String(parsed.aiSummaryNote || parsed.transcribedText || '').trim(),
+      aiSummaryNote: sanitizeMaterialForSubstance(
+        String(parsed.aiSummaryNote || rawTranscribed || '').trim()
+      ),
     };
   } catch {
     const raw = result.content.trim();
     return {
-      transcribedText: raw || params.selectableTextHint?.trim() || '',
+      transcribedText: sanitizeMaterialForSubstance(raw || params.selectableTextHint?.trim() || ''),
       scribbleTranscript: '',
-      aiSummaryNote: raw,
+      aiSummaryNote: sanitizeMaterialForSubstance(raw),
     };
   }
 }
@@ -5984,7 +6347,7 @@ export async function summarizeDigitalPdfPagesBatch(params: {
   if (params.pages.length === 0) return {};
 
   const inputBlocks = params.pages
-    .map((p) => `--- HALAMAN ${p.pageNumber} ---\n${p.text.slice(0, 3200)}`)
+    .map((p) => `--- HALAMAN ${p.pageNumber} ---\n${sanitizeMaterialForSubstance(p.text).slice(0, 3200)}`)
     .join('\n\n');
 
   const result = await callCoarenaWithFailover({
@@ -6000,8 +6363,9 @@ export async function summarizeDigitalPdfPagesBatch(params: {
     messages: [
       {
         role: 'system',
-        content: `You are an Academic Note Organizer creating concise, zero-omission per-page study notes for "${params.filename}".
+        content: `You are an Academic Note Organizer creating concise, zero-omission per-page study notes (topic reference: "${formatSourceLabelForPrompt(params.filename)}").
 ${buildLanguageInstruction(params.language)}
+Exclude non-substantive metadata from notes (lecturer/author names, NIP/NIM, university/school/faculty headers, logos, course codes, semester, filenames, copyright footers, and cover/thank-you filler). For a pure cover/title or thank-you page with no academic content, return an empty string "".
 ${MATH_AND_STABILO_JSON_RULES}
 Return ONLY valid JSON:
 {

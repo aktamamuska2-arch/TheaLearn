@@ -7,6 +7,10 @@ import {
   validateAndRepairKatexInText,
 } from './mathFormat';
 import { normalizeAuditSummary } from './questionAudit';
+import {
+  detectNonSubstantiveMetaQuestion,
+  type MetaQuestionCheckOptions,
+} from './substanceFilter';
 
 export interface QuestionLintResult {
   question: QuestionItem;
@@ -132,7 +136,10 @@ function stripRedundantMarkdownTables(raw: string): { text: string; stripped: bo
   return { text: cleaned, stripped: true };
 }
 
-export function sanitizeAndLintQuestion(q: QuestionItem): QuestionLintResult {
+export function sanitizeAndLintQuestion(
+  q: QuestionItem,
+  options?: MetaQuestionCheckOptions
+): QuestionLintResult {
   const autoFixes: string[] = [];
   const layoutWarnings: string[] = [];
   const criticalDefects: string[] = [];
@@ -223,6 +230,23 @@ export function sanitizeAndLintQuestion(q: QuestionItem): QuestionLintResult {
     if (cleanedOptions.length >= 2 && normalizedSet.size < cleanedOptions.length) {
       criticalDefects.push('Terdapat dua atau lebih opsi jawaban yang identik');
     }
+  }
+
+  const metaCheck = detectNonSubstantiveMetaQuestion(
+    {
+      question: stem,
+      options: cleanedOptions,
+      correctIndex: q.correctIndex,
+      correctIndices: q.correctIndices,
+      matchingPairs: q.matchingPairs,
+      dragDropConfig: q.dragDropConfig,
+      shortAnswerConfig: q.shortAnswerConfig,
+      matrixConfig: q.matrixConfig,
+    },
+    options
+  );
+  if (metaCheck.isMeta && metaCheck.reason) {
+    criticalDefects.push(metaCheck.reason);
   }
 
   // 6. Clean explanationBullets & solutionSteps (+ KaTeX compiler gate)

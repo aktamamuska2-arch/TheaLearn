@@ -233,7 +233,19 @@ export interface VariabilityIndicator {
   minRecommendedLikert: LikertLevel;
 }
 
-export type AiProvider = 'coarena' | 'groq' | 'gemini';
+export type AiProvider = 'coarena' | 'groq' | 'gemini' | 'custom';
+
+export type CustomApiFormat = 'openai' | 'anthropic';
+
+export type CustomRateLimitScope = 'per_slot' | 'shared';
+
+export interface CustomRateLimits {
+  requestsPerMinute?: number;
+  requestsPerDay?: number;
+  maxConcurrent?: number;
+  minDelayMs?: number;
+  scope?: CustomRateLimitScope;
+}
 
 export type ApiKeyStatus = 'empty' | 'ready' | 'active' | 'exhausted' | 'invalid';
 
@@ -242,6 +254,10 @@ export interface ApiKeySlot {
   label: string;
   apiKey: string;
   provider?: AiProvider;
+  customBaseUrl?: string;
+  customApiFormat?: CustomApiFormat;
+  customModel?: string;
+  customRateLimits?: CustomRateLimits;
   status: ApiKeyStatus;
   lastError?: string;
   lastUsedAt?: number;
@@ -711,6 +727,7 @@ export interface QuestionItem {
   coveredChecklistIds?: string[];
   coveredChecklistLabels?: string[];
   sourceMaterialId?: string;
+  sourceMaterialIds?: string[];
   sourcePageNumber?: number;
   sourceExcerpt?: string;
   isLocalFallback?: boolean;
@@ -718,6 +735,7 @@ export interface QuestionItem {
   prerequisiteConceptIds?: string[];
   relatedSectionIndices?: number[];
   evidenceIds?: string[];
+  graphVersion?: number;
   reasoningScratchpad?: string;
   modelThinking?: string;
   verificationDerivation?: string;
@@ -820,6 +838,7 @@ export interface StudyGuideAuditSummary {
 }
 
 export interface StudyGuideSection {
+  sectionId?: string;
   title: string;
   summary: string;
   deepExplanation?: string;
@@ -832,10 +851,12 @@ export interface StudyGuideSection {
   conceptIds?: string[];
   prerequisiteIds?: string[];
   evidenceIds?: string[];
+  relatedSectionIds?: string[];
   visualGraph?: ScientificGraphSpec;
   calculus3D?: Calculus3DSpec;
   matrixVisual?: MatrixVisualSpec;
   sourceMaterialId?: string;
+  sourceMaterialIds?: string[];
   sourcePageNumber?: number;
   sourceExcerpt?: string;
 }
@@ -867,6 +888,8 @@ export interface StudyGuideData {
   sections: StudyGuideSection[];
   checklist?: StudyGuideChecklistItem[];
   materialFingerprint?: string;
+  graphId?: string;
+  graphVersion?: number;
   architectSlot?: number;
   architectModelId?: string;
   auditSummary?: StudyGuideAuditSummary;
@@ -899,11 +922,20 @@ export type KnowledgeRelationshipType =
   | 'RELATED_TO'
   | 'APPLIED_IN'
   | 'DERIVED_FROM'
-  | 'EXPLAINS';
+  | 'EXPLAINS'
+  | 'EXAMPLE_OF'
+  | 'SPECIAL_CASE_OF';
 
 export type KnowledgeLayer = 'hierarchy' | 'conceptual' | 'learning_dependency' | 'evidence';
 
-export type ExtractionMethod = 'direct' | 'inferred';
+export type ExtractionMethod = 'direct' | 'inferred' | 'synthetic_fallback';
+
+export type EvidenceVerificationStatus =
+  | 'verified'
+  | 'inferred'
+  | 'generated'
+  | 'unverified'
+  | 'unresolved';
 
 export interface KnowledgeEvidence {
   id: string;
@@ -921,16 +953,31 @@ export interface KnowledgeEvidence {
   content: string;
   sourceMaterialId?: string;
   sourceMaterialTitle?: string;
+  sourceBlockId?: string;
   sourcePageNumber?: number;
+  sourceLocation?: string;
   sourceExcerpt?: string;
+  quotedText?: string;
+  evidenceType?: 'direct_quote' | 'paraphrased_summary' | 'formula_derivation' | 'empirical_data';
   extractionMethod: ExtractionMethod;
   confidence: number; // 0..1
+  verificationStatus?: EvidenceVerificationStatus;
   verified: boolean;
+  relatedConceptIds?: string[];
+  relatedRelationshipIds?: string[];
 }
 
 export interface KnowledgeNode {
   id: string; // stable identifier e.g. "kg_c_chain_rule"
   label: string;
+  canonicalName?: string;
+  aliases?: string[];
+  disambiguation?: string;
+  domainId?: string;
+  subjectId?: string;
+  sourceMaterialIds?: string[];
+  definition?: string;
+  prerequisiteConceptIds?: string[];
   layer: KnowledgeLayer;
   entityType: KnowledgeEntityType;
   summary: string;
@@ -944,6 +991,7 @@ export interface KnowledgeNode {
   sourcePageNumber?: number;
   sourceExcerpt?: string;
   extractionMethod: ExtractionMethod;
+  verificationStatus?: EvidenceVerificationStatus;
   confidence: number;
   masteryScore?: number; // 0..100
   misconceptionNotes?: string[];
@@ -965,17 +1013,62 @@ export interface KnowledgeEdge {
   confidence: number;
 }
 
+export type KnowledgeAuditOverallStatus =
+  | 'pass'
+  | 'pass_with_warnings'
+  | 'needs_reconciliation'
+  | 'unverified'
+  | 'reconciled';
+
 export interface KnowledgeGraphCoverageAudit {
-  overallStatus: 'pass' | 'reconciled' | 'unverified';
+  overallStatus: KnowledgeAuditOverallStatus;
   auditedAt: number;
   auditorSlot?: number;
   auditorModel?: string;
+  sourceChunksProcessed?: number;
+  sourceChunksExtracted?: number;
+  unresolvedChunksCount?: number;
+  conceptsIdentifiedCount?: number;
+  conceptsWithEvidenceCount?: number;
+  relationshipsWithEvidenceCount?: number;
+  unresolvedConceptMatches?: string[];
+  unverifiedClaimsCount?: number;
+  hierarchyCoveragePercent?: number;
+  conceptCoveragePercent?: number;
+  conceptualCoveragePercent?: number;
+  learningDependencyCoveragePercent?: number;
+  evidenceCoveragePercent?: number;
+  isolatedNodeCount?: number;
   missingConceptsDetected: string[];
   missingRelationshipsDetected: string[];
   unsupportedRelationshipsRemoved: string[];
   reconciledIssues: string[];
   coverageScorePercent: number; // 0..100
+  structuralErrors?: string[];
+  semanticWarnings?: string[];
+  pedagogicalCyclesDetected?: string[];
+  provenanceAnomalies?: string[];
   notes?: string;
+}
+
+export interface CrossArtifactConsistencyAudit {
+  overallStatus: 'pass' | 'pass_with_warnings' | 'needs_reconciliation' | 'failed';
+  isValid?: boolean;
+  auditedAt: number;
+  unmappedGraphConcepts: string[];
+  danglingGuideConcepts: string[];
+  danglingConceptIdsInStudyGuide?: string[];
+  danglingQuestionConcepts: string[];
+  danglingConceptIdsInQuestions?: string[];
+  unsupportedQuestionSources: string[];
+  unsupportedSourceMaterialIds?: string[];
+  unsupportedRelationships?: string[];
+  mindMapDivergentEdges: string[];
+  orphanedEvidenceIds: string[];
+  staleArtifactsDetected: string[];
+  staleArtifacts?: string[];
+  warnings?: string[];
+  summary: string;
 }
 
 export interface KnowledgeGraphOutline {
@@ -996,6 +1089,17 @@ export interface KnowledgeGraphData {
   evidence: KnowledgeEvidence[];
   hierarchyOutlines?: KnowledgeGraphOutline[];
   coverageAudit?: KnowledgeGraphCoverageAudit;
+  crossArtifactAudit?: CrossArtifactConsistencyAudit;
+  schemaVersion?: number;
+  migratedFromSchemaVersion?: number;
+  sourceFingerprint?: string;
+  version?: number;
+  pipelineStage?: 'extracted' | 'validated' | 'reconciled' | 'ready' | 'fallback';
+  staleArtifacts?: {
+    studyGuide?: boolean;
+    questions?: boolean;
+    mindMap?: boolean;
+  };
   generatedAt: number;
   updatedAt: number;
   modelId?: string;
@@ -1032,6 +1136,7 @@ export interface MindMapData {
   generatedAt: number;
   modelId?: string;
   kgGraphId?: string;
+  graphVersion?: number;
 }
 
 export interface MistakeRecord {

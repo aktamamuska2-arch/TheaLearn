@@ -20,10 +20,20 @@ import { DEFAULT_SLOT_MODEL_OVERRIDES } from '../constants/agentRoles';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 import { parseJsonResilient } from '../utils/jsonResilient';
 import {
+  buildProviderRequestHeaders,
   getProviderDisplayName,
   resolveEffectiveModelForProvider,
   resolveSlotProvider,
 } from '../utils/aiProvider';
+import {
+  CUSTOM_RATE_WAIT_CAP_MS,
+  CustomRateBlock,
+  formatCustomRateBlockMessage,
+  hasActiveCustomRateLimits,
+  pickPrimaryWaitableBlock,
+  tryAcquireCustomSlotLimit,
+  waitForCustomRateAvailability,
+} from '../utils/customRateLimiter';
 
 export function getHealthySlots(slots: ApiKeySlot[]): ApiKeySlot[] {
   return slots.filter(
@@ -43,6 +53,15 @@ export function buildHeterogeneousRoster(
 
   const pickModel = (slot: ApiKeySlot) => {
     const provider = resolveSlotProvider(slot);
+    if (provider === 'custom') {
+      return resolveEffectiveModelForProvider(
+        provider,
+        slot.customModel?.trim() || slotModelOverrides[slot.slotIndex]?.trim() || defaultModel,
+        slotModelOverrides[slot.slotIndex],
+        undefined,
+        { slotIndex: slot.slotIndex, customModel: slot.customModel }
+      );
+    }
     const requested =
       slotModelOverrides[slot.slotIndex]?.trim() ||
       DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ||
@@ -265,31 +284,55 @@ async function callSlotAgent(params: {
 
   let workingSlots = params.slots.map((s) => ({ ...s }));
   let lastError = 'Coarena agent call failed';
+  const hasCustomRateLimitedSlot = ordered.some(
+    (s) => resolveSlotProvider(s) === 'custom' && hasActiveCustomRateLimits(s.customRateLimits)
+  );
+  const maxWaitRounds = hasCustomRateLimitedSlot ? 6 : 0;
 
-  for (let i = 0; i < ordered.length; i++) {
-    const candidate = ordered[i];
-    if (params.signal?.aborted) {
-      throw new Error('Riset dibatalkan oleh pengguna.');
-    }
+  for (let waitRound = 0; waitRound <= maxWaitRounds; waitRound++) {
+    const customRateBlocks: CustomRateBlock[] = [];
 
-    const provider = resolveSlotProvider(candidate);
-    const effectiveModel = resolveEffectiveModelForProvider(
-      provider,
-      params.preferredModelId,
-      undefined,
-      undefined,
-      { slotIndex: candidate.slotIndex }
-    );
+    for (let i = 0; i < ordered.length; i++) {
+      const candidate = ordered[i];
+      if (params.signal?.aborted) {
+        throw new Error('Riset dibatalkan oleh pengguna.');
+      }
 
-    try {
+      const currentSlot = workingSlots.find((s) => s.slotIndex === candidate.slotIndex);
+      if (currentSlot && (currentSlot.status === 'invalid' || currentSlot.status === 'exhausted')) {
+        continue;
+      }
+
+      const provider = resolveSlotProvider(candidate);
+      const effectiveModel = resolveEffectiveModelForProvider(
+        provider,
+        params.preferredModelId,
+        undefined,
+        undefined,
+        { slotIndex: candidate.slotIndex, customModel: candidate.customModel }
+      );
+      if (provider === 'custom' && (!effectiveModel || !(candidate.customBaseUrl || '').trim())) {
+        lastError = `Slot ${candidate.slotIndex} (Custom AI) belum lengkap (Base URL / model).`;
+        continue;
+      }
+
+      const rateLease =
+        provider === 'custom'
+          ? tryAcquireCustomSlotLimit(candidate)
+          : { ok: true as const, release: () => {}, enforced: false };
+      if (!rateLease.ok) {
+        customRateBlocks.push(rateLease.block);
+        lastError = formatCustomRateBlockMessage(rateLease.block, 'id');
+        continue;
+      }
+
+      try {
       const res = await fetch('/api/coarena/chat', {
         method: 'POST',
         signal: params.signal,
-        headers: {
+        headers: buildProviderRequestHeaders(candidate, {
           'Content-Type': 'application/json',
-          'x-coarena-key': candidate.apiKey.trim(),
-          'x-ai-provider': provider,
-        },
+        }),
         body: JSON.stringify({
           model: effectiveModel,
           messages: [
@@ -370,7 +413,36 @@ async function callSlotAgent(params: {
       }
       lastError = err instanceof Error ? err.message : 'Network/Timeout error';
       if (i < ordered.length - 1) continue;
+    } finally {
+      rateLease.release();
     }
+    }
+
+    if (waitRound < maxWaitRounds && customRateBlocks.length > 0) {
+      const primaryBlock = pickPrimaryWaitableBlock(customRateBlocks);
+      if (
+        primaryBlock &&
+        (primaryBlock.reason === 'concurrency' ||
+          (primaryBlock.retryAfterMs !== null && primaryBlock.retryAfterMs <= CUSTOM_RATE_WAIT_CAP_MS))
+      ) {
+        params.onRotationNotice?.(
+          formatCustomRateBlockMessage(primaryBlock, 'id', { waiting: true })
+        );
+        try {
+          const waitRes = await waitForCustomRateAvailability(customRateBlocks, {
+            signal: params.signal,
+            maxWaitMs: CUSTOM_RATE_WAIT_CAP_MS,
+          });
+          if (waitRes.waited) continue;
+        } catch (err) {
+          if (params.signal?.aborted) {
+            throw new Error('Riset dibatalkan oleh pengguna.');
+          }
+          throw err;
+        }
+      }
+    }
+    break;
   }
 
   throw new Error(lastError);

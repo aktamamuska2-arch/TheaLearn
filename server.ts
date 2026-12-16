@@ -10,6 +10,16 @@ import mammoth from 'mammoth';
 import { PDFParse } from 'pdf-parse';
 import { YoutubeTranscript } from 'youtube-transcript';
 import { GoogleGenAI } from '@google/genai';
+import {
+  ANTHROPIC_API_VERSION,
+  convertAnthropicToOpenAiResponse,
+  convertOpenAiToAnthropicPayload,
+  createAnthropicSseTranslator,
+  detectCustomApiFormat,
+  normalizeCustomApiFormat,
+  validateCustomBaseUrlSyntax,
+} from './src/utils/customProvider';
+import type { CustomApiFormat } from './src/types';
 
 dotenv.config();
 
@@ -115,14 +125,18 @@ const GEMINI_CURATED_MODELS = [
   'gemini-4-carbon',
 ];
 
-type UpstreamProvider = 'coarena' | 'groq' | 'gemini';
+type UpstreamProvider = 'coarena' | 'groq' | 'gemini' | 'custom';
 
-function resolveUpstreamConfig(req: express.Request): {
+interface ResolvedUpstreamConfig {
   provider: UpstreamProvider;
   apiKey: string;
   baseUrl: string;
   displayName: string;
-} {
+  apiFormat: CustomApiFormat;
+  customUrlError?: string;
+}
+
+function resolveUpstreamConfig(req: express.Request): ResolvedUpstreamConfig {
   const headerProviderRaw =
     typeof req.headers['x-ai-provider'] === 'string'
       ? req.headers['x-ai-provider'].trim().toLowerCase()
@@ -131,6 +145,24 @@ function resolveUpstreamConfig(req: express.Request): {
     (typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '') ||
     (typeof req.headers['x-coarena-key'] === 'string' ? req.headers['x-coarena-key'].trim() : '');
   const lowerKey = rawKey.toLowerCase();
+
+  // Explicit Custom mode always takes precedence so users can route any key prefix through their own gateway.
+  // Never attach server-side GROQ_API_KEY or GEMINI_API_KEY to a custom endpoint.
+  if (headerProviderRaw === 'custom') {
+    const rawBaseUrl =
+      typeof req.headers['x-ai-base-url'] === 'string' ? req.headers['x-ai-base-url'].trim() : '';
+    const explicitFormat = normalizeCustomApiFormat(req.headers['x-ai-format']);
+    const apiFormat = explicitFormat ?? detectCustomApiFormat(rawBaseUrl, undefined, rawKey);
+    const syntax = validateCustomBaseUrlSyntax(rawBaseUrl, apiFormat);
+    return {
+      provider: 'custom',
+      apiKey: rawKey,
+      baseUrl: syntax.ok ? syntax.normalized : '',
+      displayName: apiFormat === 'anthropic' ? 'Custom AI (Anthropic)' : 'Custom AI (OpenAI)',
+      apiFormat,
+      ...(syntax.ok ? {} : { customUrlError: syntax.error }),
+    };
+  }
 
   let provider: UpstreamProvider = 'coarena';
   if (lowerKey.startsWith('gsk_')) {
@@ -166,7 +198,21 @@ function resolveUpstreamConfig(req: express.Request): {
         : provider === 'gemini'
         ? 'Google AI Studio'
         : 'Coarena AI',
+    apiFormat: 'openai',
   };
+}
+
+function formatUpstreamFetchError(error: unknown, displayName: string, isCustom: boolean): string {
+  const msg = error instanceof Error ? error.message : String(error || '');
+  const causeMsg =
+    error && typeof error === 'object' && 'cause' in error
+      ? String(((error as { cause?: { message?: unknown } }).cause?.message) || '')
+      : '';
+  const combined = `${msg} ${causeMsg}`.toLowerCase();
+  if (isCustom && combined.includes('redirect')) {
+    return 'Base URL kustom melakukan redirect (diblokir demi keamanan API key). Gunakan URL endpoint langsung.';
+  }
+  return msg || `Network error reaching ${displayName}`;
 }
 
 function createGeminiClient(apiKey: string): GoogleGenAI {
@@ -646,7 +692,7 @@ async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
   if (parsed.username || parsed.password) {
     throw new Error('URL dengan kredensial tersemat tidak diizinkan.');
   }
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
     !host ||
     host === 'localhost' ||
@@ -680,6 +726,22 @@ async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
     }
   }
   return parsed;
+}
+
+async function assertSafeCustomUpstreamUrl(cfg: ResolvedUpstreamConfig): Promise<string | null> {
+  if (cfg.provider !== 'custom') return null;
+  if (cfg.customUrlError || !cfg.baseUrl) {
+    return cfg.customUrlError || 'Base URL wajib diisi untuk mode Custom.';
+  }
+  try {
+    const parsed = await assertPublicHttpUrl(cfg.baseUrl);
+    if (parsed.protocol !== 'https:') {
+      return 'Base URL kustom harus menggunakan https:// agar API key aman.';
+    }
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : 'Base URL kustom tidak valid.';
+  }
 }
 
 async function readStreamWithLimit(
@@ -1377,12 +1439,20 @@ async function startServer() {
         serverKeyConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
         defaultModel: GEMINI_DEFAULT_MODEL,
       },
+      custom: {
+        supportedFormats: ['openai', 'anthropic'],
+      },
     });
   });
 
-  // Live models list proxy (Coarena, Groq & Google AI Studio)
+  // Live models list proxy (Coarena, Groq, Google AI Studio & Custom)
   app.get(['/api/coarena/models', '/api/ai/models'], async (req, res) => {
     const cfg = resolveUpstreamConfig(req);
+    const customErr = await assertSafeCustomUpstreamUrl(cfg);
+    if (customErr) {
+      res.status(400).json({ error: { message: customErr, code: 'invalid_custom_base_url' }, provider: 'custom' });
+      return;
+    }
 
     if (cfg.provider === 'gemini') {
       if (!cfg.apiKey) {
@@ -1431,16 +1501,29 @@ async function startServer() {
     }
 
     try {
+      const isCustom = cfg.provider === 'custom';
+      const isAnthropic = isCustom && cfg.apiFormat === 'anthropic';
+      if (isCustom && !cfg.apiKey) {
+        res.status(401).json({
+          error: { message: `${cfg.displayName} API key is missing.`, code: 'missing_api_key' },
+          provider: 'custom',
+        });
+        return;
+      }
       const headers: Record<string, string> = {
         Accept: 'application/json',
       };
-      if (cfg.apiKey) {
+      if (isAnthropic) {
+        headers['x-api-key'] = cfg.apiKey;
+        headers['anthropic-version'] = ANTHROPIC_API_VERSION;
+      } else if (cfg.apiKey) {
         headers['Authorization'] = `Bearer ${cfg.apiKey}`;
       }
 
       const upstream = await fetch(`${cfg.baseUrl}/models`, {
         method: 'GET',
         signal: AbortSignal.timeout(20000),
+        redirect: isCustom ? 'error' : 'follow',
         headers,
       });
 
@@ -1472,15 +1555,21 @@ async function startServer() {
     } catch (error) {
       res.status(502).json({
         error: {
-          message: error instanceof Error ? error.message : `Failed to connect to ${cfg.displayName} models API`,
+          message: formatUpstreamFetchError(error, cfg.displayName, cfg.provider === 'custom'),
         },
+        provider: cfg.provider,
       });
     }
   });
 
-  // OpenAI-compatible chat completions proxy (Coarena & Groq)
+  // Chat completions proxy (Coarena, Groq, Google AI Studio & Custom OpenAI/Anthropic)
   app.post(['/api/coarena/chat', '/api/ai/chat'], async (req, res) => {
     const cfg = resolveUpstreamConfig(req);
+    const customErr = await assertSafeCustomUpstreamUrl(cfg);
+    if (customErr) {
+      res.status(400).json({ error: { message: customErr, code: 'invalid_custom_base_url' }, provider: 'custom' });
+      return;
+    }
     if (!cfg.apiKey) {
       res.status(401).json({
         error: {
@@ -1601,6 +1690,82 @@ async function startServer() {
       }
     }
 
+    if (cfg.provider === 'custom' && cfg.apiFormat === 'anthropic') {
+      try {
+        const anthropicPayload = convertOpenAiToAnthropicPayload({
+          model: body.model.trim(),
+          messages: body.messages,
+          temperature,
+          maxTokens,
+          responseFormat,
+          stream: false,
+        });
+        const upstream = await fetch(`${cfg.baseUrl}/messages`, {
+          method: 'POST',
+          signal: controller.signal,
+          redirect: 'error',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'x-api-key': cfg.apiKey,
+            'anthropic-version': ANTHROPIC_API_VERSION,
+          },
+          body: JSON.stringify(anthropicPayload),
+        });
+        const requestId =
+          upstream.headers.get('request-id') || upstream.headers.get('x-request-id') || '';
+        const text = await upstream.text();
+        const retryAfterSec = parseRetryAfterSec(upstream, upstream.ok ? undefined : text);
+        let rawData: Record<string, unknown>;
+        try {
+          rawData = JSON.parse(text);
+        } catch {
+          rawData = { error: { message: text || `Upstream returned status ${upstream.status}` } };
+        }
+        if (upstream.ok) {
+          const converted = convertAnthropicToOpenAiResponse(rawData, body.model.trim());
+          const replyId = typeof converted.id === 'string' ? converted.id : requestId;
+          res.status(upstream.status).json({
+            ...converted,
+            provider: 'custom',
+            coarenaRequestId: requestId || replyId,
+          });
+        } else {
+          if (retryAfterSec) res.setHeader('Retry-After', String(retryAfterSec));
+          res.status(upstream.status).json({
+            ...rawData,
+            provider: 'custom',
+            ...(retryAfterSec ? { retryAfterSec } : {}),
+          });
+        }
+        return;
+      } catch (error) {
+        if (controller.signal.aborted && (controller.signal.reason as Error | undefined)?.message === 'client_closed') {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        const isTimeout =
+          error instanceof Error &&
+          (error.name === 'TimeoutError' ||
+            error.name === 'AbortError' ||
+            error.message.toLowerCase().includes('aborted') ||
+            error.message.toLowerCase().includes('timeout'));
+        res.status(isTimeout ? 504 : 502).json({
+          error: {
+            message: isTimeout
+              ? `Permintaan ke ${cfg.displayName} melebihi batas waktu (85 detik).`
+              : formatUpstreamFetchError(error, cfg.displayName, true),
+            code: isTimeout ? 'upstream_timeout' : 'upstream_network_error',
+          },
+          provider: 'custom',
+        });
+        return;
+      } finally {
+        clearTimeout(timeoutId);
+        res.off('close', onResClose);
+      }
+    }
+
     const executeUpstream = async (includeResponseFormat: boolean, includeReasoningEffort: boolean) => {
       const payload = buildUpstreamChatPayload({
         provider: cfg.provider,
@@ -1617,6 +1782,7 @@ async function startServer() {
       const upstream = await fetch(`${cfg.baseUrl}/chat/completions`, {
         method: 'POST',
         signal: controller.signal,
+        redirect: cfg.provider === 'custom' ? 'error' : 'follow',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${cfg.apiKey}`,
@@ -1681,9 +1847,7 @@ async function startServer() {
         error: {
           message: isTimeout
             ? `Permintaan ke ${cfg.displayName} melebihi batas waktu (85 detik).`
-            : error instanceof Error
-            ? error.message
-            : `Network error reaching ${cfg.displayName}`,
+            : formatUpstreamFetchError(error, cfg.displayName, cfg.provider === 'custom'),
           code: isTimeout ? 'upstream_timeout' : 'upstream_network_error',
         },
         provider: cfg.provider,
@@ -1694,9 +1858,14 @@ async function startServer() {
     }
   });
 
-  // OpenAI-compatible chat completions SSE streaming proxy (Coarena & Groq)
+  // Chat completions SSE streaming proxy (Coarena, Groq, Google AI Studio & Custom OpenAI/Anthropic)
   app.post(['/api/coarena/chat/stream', '/api/ai/chat/stream'], async (req, res) => {
     const cfg = resolveUpstreamConfig(req);
+    const customErr = await assertSafeCustomUpstreamUrl(cfg);
+    if (customErr) {
+      res.status(400).json({ error: { message: customErr, code: 'invalid_custom_base_url' }, provider: 'custom' });
+      return;
+    }
     if (!cfg.apiKey) {
       res.status(401).json({
         error: {
@@ -1846,6 +2015,148 @@ async function startServer() {
       }
     }
 
+    if (cfg.provider === 'custom' && cfg.apiFormat === 'anthropic') {
+      try {
+        const anthropicPayload = convertOpenAiToAnthropicPayload({
+          model: body.model.trim(),
+          messages: body.messages,
+          temperature,
+          maxTokens,
+          responseFormat,
+          stream: true,
+        });
+        const upstream = await fetch(`${cfg.baseUrl}/messages`, {
+          method: 'POST',
+          signal: controller.signal,
+          redirect: 'error',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream, application/json',
+            'x-api-key': cfg.apiKey,
+            'anthropic-version': ANTHROPIC_API_VERSION,
+          },
+          body: JSON.stringify(anthropicPayload),
+        });
+
+        if (!upstream.ok) {
+          const errText = await upstream.text();
+          const retryAfterSec = parseRetryAfterSec(upstream, errText);
+          if (retryAfterSec) res.setHeader('Retry-After', String(retryAfterSec));
+          let errData: Record<string, unknown>;
+          try {
+            errData = JSON.parse(errText);
+          } catch {
+            errData = { error: { message: errText || `Upstream returned status ${upstream.status}` } };
+          }
+          res.status(upstream.status).json({
+            ...errData,
+            provider: 'custom',
+            ...(retryAfterSec ? { retryAfterSec } : {}),
+          });
+          return;
+        }
+
+        const requestId =
+          upstream.headers.get('request-id') || upstream.headers.get('x-request-id') || '';
+        const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders?.();
+        res.write(`event: meta\ndata: ${JSON.stringify({ coarenaRequestId: requestId, provider: 'custom' })}\n\n`);
+
+        if (contentType.includes('application/json') || !upstream.body) {
+          const text = await upstream.text();
+          let parsed: Record<string, unknown> = {};
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            parsed = { content: [{ type: 'text', text }] };
+          }
+          const converted = convertAnthropicToOpenAiResponse(parsed, body.model.trim());
+          const msgObj = (converted.choices as Array<{ message?: Record<string, unknown> }> | undefined)?.[0]?.message;
+          res.write(
+            `data: ${JSON.stringify({
+              id: converted.id || requestId,
+              choices: [
+                {
+                  delta: {
+                    content: typeof msgObj?.content === 'string' ? msgObj.content : '',
+                    ...(typeof msgObj?.reasoning_content === 'string'
+                      ? { reasoning_content: msgObj.reasoning_content }
+                      : {}),
+                  },
+                  finish_reason: 'stop',
+                },
+              ],
+            })}\n\n`
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+
+        const reader = upstream.body.getReader();
+        const decoder = new TextDecoder();
+        const translator = createAnthropicSseTranslator();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.length > 0 && !res.writableEnded) {
+            const frames = translator.push(decoder.decode(value, { stream: true }));
+            for (const frame of frames) {
+              if (!res.writableEnded) res.write(frame);
+            }
+          }
+        }
+        if (!res.writableEnded) {
+          const tailFrames = [
+            ...translator.push(decoder.decode()),
+            ...translator.flush(),
+          ];
+          for (const frame of tailFrames) {
+            if (!res.writableEnded) res.write(frame);
+          }
+          if (!translator.hasSentDone() && !res.writableEnded) {
+            res.write('data: [DONE]\n\n');
+          }
+          res.end();
+        }
+        return;
+      } catch (error) {
+        if (!res.headersSent) {
+          const isTimeout =
+            error instanceof Error &&
+            (error.name === 'TimeoutError' ||
+              error.name === 'AbortError' ||
+              error.message.toLowerCase().includes('aborted') ||
+              error.message.toLowerCase().includes('timeout'));
+          res.status(isTimeout ? 504 : 502).json({
+            error: {
+              message: isTimeout
+                ? `Streaming ke ${cfg.displayName} melebihi batas waktu (95 detik).`
+                : formatUpstreamFetchError(error, cfg.displayName, true),
+              code: isTimeout ? 'upstream_timeout' : 'upstream_network_error',
+            },
+            provider: 'custom',
+          });
+        } else if (!res.writableEnded) {
+          res.write(
+            `event: error\ndata: ${JSON.stringify({
+              message: formatUpstreamFetchError(error, cfg.displayName, true),
+            })}\n\n`
+          );
+          res.end();
+        }
+        return;
+      } finally {
+        clearTimeout(timeoutId);
+        res.off('close', onResClose);
+      }
+    }
+
     const openUpstreamStream = async (includeResponseFormat: boolean, includeReasoningEffort: boolean) => {
       const payload = buildUpstreamChatPayload({
         provider: cfg.provider,
@@ -1862,6 +2173,7 @@ async function startServer() {
       return fetch(`${cfg.baseUrl}/chat/completions`, {
         method: 'POST',
         signal: controller.signal,
+        redirect: cfg.provider === 'custom' ? 'error' : 'follow',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'text/event-stream, application/json',
@@ -1983,9 +2295,7 @@ async function startServer() {
           error: {
             message: isTimeout
               ? `Streaming ke ${cfg.displayName} melebihi batas waktu (95 detik).`
-              : error instanceof Error
-              ? error.message
-              : `Network error reaching ${cfg.displayName} stream`,
+              : formatUpstreamFetchError(error, cfg.displayName, cfg.provider === 'custom'),
             code: isTimeout ? 'upstream_timeout' : 'upstream_network_error',
           },
           provider: cfg.provider,
@@ -2007,7 +2317,7 @@ async function startServer() {
   // Coarena reply feedback proxy (skipped gracefully for Groq & Google AI Studio slots)
   app.post('/api/coarena/feedback', async (req, res) => {
     const cfg = resolveUpstreamConfig(req);
-    if (cfg.provider === 'groq' || cfg.provider === 'gemini') {
+    if (cfg.provider === 'groq' || cfg.provider === 'gemini' || cfg.provider === 'custom') {
       res.status(200).json({ ok: true, skipped: true, reason: `${cfg.provider}_no_feedback_endpoint` });
       return;
     }

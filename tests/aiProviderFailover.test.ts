@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildProviderRequestHeaders,
   detectProviderFromApiKey,
   GEMINI_DEFAULT_MODEL,
   GEMINI_FALLBACK_MODELS,
@@ -15,8 +16,18 @@ import {
   resolveEffectiveModelForProvider,
   resolveSlotProvider,
 } from '../src/utils/aiProvider';
+import {
+  convertAnthropicToOpenAiResponse,
+  convertOpenAiToAnthropicPayload,
+  createAnthropicSseTranslator,
+  detectCustomApiFormat,
+  getResolvedCustomEndpointPreview,
+  normalizeCustomBaseUrl,
+  syncCustomConfigToSlots,
+  validateCustomBaseUrlSyntax,
+} from '../src/utils/customProvider';
 import { applyExtractedKeysToSlots, extractApiKeysFromText } from '../src/utils/apiKeyParser';
-import { ApiKeySlot } from '../src/types';
+import { ApiKeySlot, SlotModelOverrides } from '../src/types';
 
 test('detectProviderFromApiKey distinguishes Groq gsk_ and Coarena coa_ prefixes', () => {
   assert.equal(detectProviderFromApiKey('gsk_syntheticExampleToken1234567890'), 'groq');
@@ -213,4 +224,258 @@ test('extractApiKeysFromText parses mixed Google AI Studio (AQ./AIza), Coarena, 
   assert.equal(parsed.assignedSlots[3].provider, 'groq');
   assert.equal(parsed.assignedSlots[3].slotIndex, 4);
 });
+
+test('resolveSlotProvider keeps explicit custom provider regardless of key prefix', () => {
+  for (const key of [
+    'sk-ant-synthetic123456',
+    'sk-proj-synthetic123456',
+    'gsk_synthetic123456',
+    'coa_synthetic123456',
+    'AQ.synthetic123456',
+    'AIzaSySynthetic123456',
+    '',
+  ]) {
+    assert.equal(resolveSlotProvider({ apiKey: key, provider: 'custom' }), 'custom');
+  }
+});
+
+test('detectCustomApiFormat distinguishes Anthropic and OpenAI endpoints including OpenRouter Claude models', () => {
+  assert.equal(detectCustomApiFormat('https://api.anthropic.com'), 'anthropic');
+  assert.equal(detectCustomApiFormat('https://api.anthropic.com/v1/messages'), 'anthropic');
+  assert.equal(detectCustomApiFormat('https://gateway.example.com/anthropic/v1'), 'anthropic');
+  assert.equal(detectCustomApiFormat('https://proxy.example.com/v1/messages'), 'anthropic');
+  assert.equal(detectCustomApiFormat('', 'claude-sonnet-4-20250514'), 'anthropic');
+  assert.equal(detectCustomApiFormat('', '', 'sk-ant-api03-dummy'), 'anthropic');
+
+  // OpenRouter serves Claude models through an OpenAI-compatible schema
+  assert.equal(detectCustomApiFormat('https://openrouter.ai/api/v1', 'anthropic/claude-sonnet-4'), 'openai');
+  assert.equal(detectCustomApiFormat('https://api.openai.com/v1', 'gpt-4o-mini'), 'openai');
+  assert.equal(detectCustomApiFormat('https://api.deepseek.com/v1', 'deepseek-chat'), 'openai');
+  assert.equal(detectCustomApiFormat('https://proxy.example.com/v1', 'my-model'), 'openai');
+});
+
+test('normalizeCustomBaseUrl and preview handle trailing slashes, endpoint suffixes, and bare Anthropic root', () => {
+  assert.equal(normalizeCustomBaseUrl('https://api.openai.com/v1/', 'openai'), 'https://api.openai.com/v1');
+  assert.equal(
+    normalizeCustomBaseUrl('https://api.openai.com/v1/chat/completions', 'openai'),
+    'https://api.openai.com/v1'
+  );
+  assert.equal(
+    normalizeCustomBaseUrl('https://openrouter.ai/api/v1/models/', 'openai'),
+    'https://openrouter.ai/api/v1'
+  );
+  assert.equal(normalizeCustomBaseUrl('https://api.anthropic.com', 'anthropic'), 'https://api.anthropic.com/v1');
+  assert.equal(
+    normalizeCustomBaseUrl('https://api.anthropic.com/v1/messages', 'anthropic'),
+    'https://api.anthropic.com/v1'
+  );
+  assert.equal(
+    normalizeCustomBaseUrl('https://proxy.example.com/anthropic/v1/', 'anthropic'),
+    'https://proxy.example.com/anthropic/v1'
+  );
+  assert.equal(
+    getResolvedCustomEndpointPreview('https://api.anthropic.com', 'anthropic'),
+    'https://api.anthropic.com/v1/messages'
+  );
+  assert.equal(
+    getResolvedCustomEndpointPreview('https://api.openai.com/v1', 'openai'),
+    'https://api.openai.com/v1/chat/completions'
+  );
+});
+
+test('validateCustomBaseUrlSyntax allows public https URLs and rejects insecure, credentialed, or private hosts', () => {
+  const valid = [
+    'https://api.openai.com/v1',
+    'https://api.anthropic.com',
+    'https://openrouter.ai/api/v1',
+    'https://llm-gateway.example.org/custom/v2',
+  ];
+  for (const url of valid) {
+    const res = validateCustomBaseUrlSyntax(url, 'openai');
+    assert.equal(res.ok, true, `Expected valid: ${url}`);
+  }
+
+  const invalid = [
+    '',
+    'http://api.openai.com/v1',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'https://localhost/v1',
+    'https://sub.localhost/v1',
+    'https://service.internal/v1',
+    'https://printer.local/v1',
+    'https://127.0.0.1:8080/v1',
+    'https://169.254.169.254/latest/meta-data',
+    'https://10.0.0.5/v1',
+    'https://192.168.1.10/v1',
+    'https://172.16.0.1/v1',
+    'https://[::1]/v1',
+    'https://[fe80::1]/v1',
+    'https://[fc00::1]/v1',
+    'https://user:pass@api.openai.com/v1',
+    'https://api.openai.com/v1?key=leak',
+    'https://2130706433/v1',
+  ];
+  for (const url of invalid) {
+    const res = validateCustomBaseUrlSyntax(url, 'openai');
+    assert.equal(res.ok, false, `Expected rejected: ${url}`);
+  }
+});
+
+test('syncCustomConfigToSlots propagates baseUrl, format, and model while strictly preserving manual API keys', () => {
+  const initialSlots: ApiKeySlot[] = [1, 2, 3, 4, 5, 6].map((slotIndex) => ({
+    slotIndex,
+    label: `Key ${slotIndex}`,
+    apiKey: slotIndex === 1 ? 'sk-ant-slot1-secret' : slotIndex === 3 ? 'sk-ant-slot3-secret' : '',
+    provider: 'coarena',
+    status: slotIndex === 1 || slotIndex === 3 ? 'ready' : 'empty',
+    requestCount: slotIndex * 2,
+  }));
+  const initialOverrides: SlotModelOverrides = {
+    1: 'gemini-3-8-flash',
+    2: 'gpt-6-luna',
+  };
+
+  const { slots, overrides } = syncCustomConfigToSlots(initialSlots, initialOverrides, {
+    baseUrl: 'https://api.anthropic.com',
+    apiFormat: 'anthropic',
+    model: 'claude-sonnet-4-20250514',
+  });
+
+  for (const s of slots) {
+    assert.equal(s.provider, 'custom');
+    assert.equal(s.customBaseUrl, 'https://api.anthropic.com');
+    assert.equal(s.customApiFormat, 'anthropic');
+    assert.equal(s.customModel, 'claude-sonnet-4-20250514');
+    assert.equal(overrides[s.slotIndex], 'claude-sonnet-4-20250514');
+    assert.equal(s.requestCount, s.slotIndex * 2);
+  }
+  // Distinct manual API keys untouched; empty slots stay strictly empty
+  assert.equal(slots[0].apiKey, 'sk-ant-slot1-secret');
+  assert.equal(slots[1].apiKey, '');
+  assert.equal(slots[2].apiKey, 'sk-ant-slot3-secret');
+  assert.equal(slots[3].apiKey, '');
+  assert.equal(slots[4].apiKey, '');
+  assert.equal(slots[5].apiKey, '');
+
+  // Scoped update for independent mode only modifies target slot
+  const scoped = syncCustomConfigToSlots(
+    slots,
+    overrides,
+    { baseUrl: 'https://api.openai.com/v1', apiFormat: 'openai', model: 'gpt-4o-mini' },
+    { targetSlotIndices: [2] }
+  );
+  assert.equal(scoped.slots[0].customApiFormat, 'anthropic');
+  assert.equal(scoped.slots[0].customModel, 'claude-sonnet-4-20250514');
+  assert.equal(scoped.slots[1].customApiFormat, 'openai');
+  assert.equal(scoped.slots[1].customModel, 'gpt-4o-mini');
+  assert.equal(scoped.slots[1].apiKey, '');
+});
+
+test('resolveEffectiveModelForProvider and buildProviderRequestHeaders handle custom mode cleanly', () => {
+  assert.equal(
+    resolveEffectiveModelForProvider('custom', 'gpt-6-luna', 'openai/gpt-oss-120b', 'gemini-3-8-flash', {
+      customModel: 'claude-sonnet-4-20250514',
+    }),
+    'claude-sonnet-4-20250514'
+  );
+  assert.equal(
+    resolveEffectiveModelForProvider('custom', '', '', 'gemini-3-8-flash', { customModel: '' }),
+    ''
+  );
+
+  const headers = buildProviderRequestHeaders({
+    provider: 'custom',
+    apiKey: 'sk-ant-demo',
+    customBaseUrl: 'https://api.anthropic.com/v1/messages',
+    customApiFormat: 'anthropic',
+  });
+  assert.equal(headers['x-ai-provider'], 'custom');
+  assert.equal(headers['x-ai-format'], 'anthropic');
+  assert.equal(headers['x-ai-base-url'], 'https://api.anthropic.com/v1');
+  assert.equal(headers['x-coarena-key'], 'sk-ant-demo');
+
+  const noKeyHeaders = buildProviderRequestHeaders({
+    provider: 'custom',
+    apiKey: '   ',
+    customBaseUrl: 'https://api.openai.com/v1',
+    customApiFormat: 'openai',
+  });
+  assert.equal('x-coarena-key' in noKeyHeaders, false);
+});
+
+test('Anthropic request, JSON response, and chunk-split SSE translation round-trip accurately', () => {
+  const payload = convertOpenAiToAnthropicPayload({
+    model: 'claude-sonnet-4-20250514',
+    temperature: 1.7,
+    maxTokens: 1024,
+    responseFormat: { type: 'json_object' },
+    messages: [
+      { role: 'system', content: 'You are a tutor.' },
+      { role: 'user', content: 'First line.' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Inspect image.' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+          { type: 'image_url', image_url: { url: 'https://example.com/pic.png' } },
+        ],
+      },
+      { role: 'assistant', content: 'Sure.' },
+    ],
+  });
+
+  assert.equal(payload.model, 'claude-sonnet-4-20250514');
+  assert.equal(payload.temperature, 1);
+  assert.equal(payload.max_tokens, 1024);
+  assert.ok(String(payload.system).includes('You are a tutor.'));
+  assert.ok(String(payload.system).toLowerCase().includes('json'));
+  const msgs = payload.messages as Array<{ role: string; content: unknown }>;
+  assert.equal(msgs.length, 2);
+  assert.equal(msgs[0].role, 'user');
+  assert.ok(Array.isArray(msgs[0].content) && msgs[0].content.length === 4);
+  assert.equal(msgs[1].role, 'assistant');
+  assert.equal(msgs[1].content, 'Sure.');
+
+  const openAiResp = convertAnthropicToOpenAiResponse(
+    {
+      id: 'msg_123',
+      model: 'claude-sonnet-4-20250514',
+      stop_reason: 'max_tokens',
+      content: [
+        { type: 'thinking', thinking: 'step 1' },
+        { type: 'text', text: 'Hello ' },
+        { type: 'text', text: 'world' },
+      ],
+      usage: { input_tokens: 12, output_tokens: 8 },
+    },
+    'fallback'
+  ) as {
+    id: string;
+    choices: Array<{ message: { content: string; reasoning_content: string }; finish_reason: string }>;
+    usage: { total_tokens: number };
+  };
+
+  assert.equal(openAiResp.id, 'msg_123');
+  assert.equal(openAiResp.choices[0].message.content, 'Hello world');
+  assert.equal(openAiResp.choices[0].message.reasoning_content, 'step 1');
+  assert.equal(openAiResp.choices[0].finish_reason, 'length');
+  assert.equal(openAiResp.usage.total_tokens, 20);
+
+  const translator = createAnthropicSseTranslator();
+  const f1 = translator.push(
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_sse"}}\n\n' +
+      'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm'
+  );
+  const f2 = translator.push(
+    '"}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi!"}}\n\n' +
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+  );
+  const all = [...f1, ...f2, ...translator.flush()];
+  assert.equal(translator.hasSentDone(), true);
+  assert.ok(all.some((f) => f.includes('"reasoning_content":"hmm"') && f.includes('"id":"msg_sse"')));
+  assert.ok(all.some((f) => f.includes('"content":"Hi!"')));
+  assert.ok(all.some((f) => f === 'data: [DONE]\n\n'));
+});
+
 

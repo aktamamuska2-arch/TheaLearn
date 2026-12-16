@@ -535,6 +535,9 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                           <option value="">
                             {`Default (${selectedModel})`}
                           </option>
+                          {overrideVal && !availableModels.some((m) => m.id === overrideVal) && (
+                            <option value={overrideVal}>{overrideVal}</option>
+                          )}
                           {availableModels.map((m) => (
                             <option key={m.id} value={m.id}>
                               {m.id}

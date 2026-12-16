@@ -71,6 +71,7 @@ import {
   saveUiLanguage,
 } from './utils/storage';
 import { isAbortError } from './utils/abort';
+import { isCustomSlotDailyExhausted } from './utils/customRateLimiter';
 import { applySingleSlotMutation, SlotMutateFn } from './utils/slotState';
 import {
   analyzeMistakePatterns,
@@ -89,7 +90,9 @@ import {
 } from './services/coarenaService';
 import {
   convertKnowledgeGraphToMindMap,
+  isKnowledgeGraphFresh,
   updateKnowledgeGraphMastery,
+  validateCrossArtifactConsistency,
 } from './utils/knowledgeGraph';
 import { computeOverallAuditStatus } from './utils/questionAudit';
 import { exportStudySetJson } from './utils/exportImport';
@@ -518,11 +521,14 @@ export default function App() {
       const models = await fetchCoarenaModels(slots, activeSlotIndex);
       setAvailableModels(models);
       if (models.length > 0 && !selectedModel.trim()) {
+        const firstCustom = models.find((m) => m.provider === 'custom');
         const defaultFlashLite = models.find((m) => m.id === 'gemini-3.5-flash-lite');
         const defaultHydrogen = models.find((m) => m.id === 'gemini-4-hydrogen');
         const defaultLuna = models.find((m) => m.id === 'gpt-6-luna');
         setSelectedModel(
-          defaultFlashLite
+          firstCustom
+            ? firstCustom.id
+            : defaultFlashLite
             ? defaultFlashLite.id
             : defaultHydrogen
             ? defaultHydrogen.id
@@ -609,7 +615,7 @@ export default function App() {
         // Knowledge Graph First: ensure canonical Knowledge Graph exists before drafting Study Guide
         let kg = targetSet.knowledgeGraph ?? null;
         let projectedMap = targetSet.mindMap ?? null;
-        if (!kg || !kg.nodes || kg.nodes.length < 3) {
+        if (!isKnowledgeGraphFresh(kg, targetSet)) {
           kg = await generateKnowledgeGraph({
             studySet: targetSet,
             slots: slotsRef.current,
@@ -646,9 +652,23 @@ export default function App() {
 
         if (controller.signal.aborted) return targetSet;
         const syncedMap = kg ? convertKnowledgeGraphToMindMap(kg) : projectedMap;
+        const syncedKg = kg
+          ? {
+              ...kg,
+              staleArtifacts: { ...kg.staleArtifacts, studyGuide: false, mindMap: false },
+            }
+          : null;
+        if (syncedKg) {
+          syncedKg.crossArtifactAudit = validateCrossArtifactConsistency({
+            ...setWithKg,
+            knowledgeGraph: syncedKg,
+            mindMap: syncedMap,
+            studyGuide: guide,
+          });
+        }
         const updated: StudySet = {
           ...setWithKg,
-          knowledgeGraph: kg,
+          knowledgeGraph: syncedKg,
           mindMap: syncedMap,
           studyGuide: guide,
           updatedAt: Date.now(),
@@ -676,7 +696,7 @@ export default function App() {
 
   // Aggressive Zero-Wait Prefetcher: keeps >=5 unanswered questions ready in Smart Study & pre-warms from nearby tabs
   useEffect(() => {
-    if (!storageReady) return;
+    if (!storageReady || isApiKeyModalOpen) return;
     const isPrefetchTab =
       activeTab === 'smart_study' ||
       activeTab === 'materials' ||
@@ -686,7 +706,7 @@ export default function App() {
     if (activeSet.materials.length === 0 && !activeSet.promptTopic.trim()) return;
     if (Date.now() < prefetchCooldownUntilRef.current) return;
     const hasConfiguredKey = slots.some(
-      (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid'
+      (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid' && !isCustomSlotDailyExhausted(s)
     );
     if (!hasConfiguredKey) return;
     if (prefetchLockRef.current || isGenerating) return;
@@ -782,6 +802,7 @@ export default function App() {
     slotModelOverrides,
     availableModels,
     feedbackLogs,
+    isApiKeyModalOpen,
     isGenerating,
     updateSetById,
     showToast,
@@ -795,9 +816,13 @@ export default function App() {
 
   // Silent Background Auto-Reauditor: rescues unanswered non-fallback 'unverified' questions when idle
   useEffect(() => {
-    if (!storageReady || !activeSet || isGenerating || prefetchLockRef.current || reauditLockRef.current) return;
+    if (!storageReady || isApiKeyModalOpen || !activeSet || isGenerating || prefetchLockRef.current || reauditLockRef.current) return;
     const hasHealthyKey = slots.some(
-      (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid' && s.status !== 'exhausted'
+      (s) =>
+        s.apiKey.trim().length > 0 &&
+        s.status !== 'invalid' &&
+        s.status !== 'exhausted' &&
+        !isCustomSlotDailyExhausted(s)
     );
     if (!hasHealthyKey) return;
 
@@ -861,6 +886,7 @@ export default function App() {
   }, [
     storageReady,
     activeSet,
+    isApiKeyModalOpen,
     isGenerating,
     slots,
     selectedModel,
@@ -1151,7 +1177,7 @@ export default function App() {
     );
     try {
       let kg = activeSet.knowledgeGraph ?? null;
-      if (!kg || !kg.nodes || kg.nodes.length < 3) {
+      if (!isKnowledgeGraphFresh(kg, activeSet)) {
         kg = await generateKnowledgeGraph({
           studySet: activeSet,
           slots: slotsRef.current,
@@ -1196,8 +1222,22 @@ export default function App() {
       if (controller.signal.aborted) return;
 
       const syncedMindMap = kg ? convertKnowledgeGraphToMindMap(kg) : activeSet.mindMap;
+      const syncedKg = kg
+        ? {
+            ...kg,
+            staleArtifacts: { ...kg.staleArtifacts, studyGuide: false, mindMap: false },
+          }
+        : null;
+      if (syncedKg) {
+        syncedKg.crossArtifactAudit = validateCrossArtifactConsistency({
+          ...activeSet,
+          knowledgeGraph: syncedKg,
+          mindMap: syncedMindMap,
+          studyGuide: guide,
+        });
+      }
       updateActiveSet({
-        knowledgeGraph: kg,
+        knowledgeGraph: syncedKg,
         mindMap: syncedMindMap,
         studyGuide: guide,
       });
@@ -2130,9 +2170,17 @@ export default function App() {
         ? items[0].title.replace(/\.(pdf|docx|txt|md)$/i, '').slice(0, 60)
         : activeSet.title;
 
+    const nextKg = activeSet.knowledgeGraph
+      ? {
+          ...activeSet.knowledgeGraph,
+          staleArtifacts: { studyGuide: true, questions: true, mindMap: true },
+        }
+      : activeSet.knowledgeGraph;
+
     updateActiveSet({
       title: nextTitle,
       materials: updatedMaterials,
+      knowledgeGraph: nextKg,
     });
     showToast(
       isId
@@ -2158,16 +2206,15 @@ export default function App() {
   };
 
   const handleUpdateSlotModelOverride = (slotIndex: number, modelId: string) => {
-    setSlotModelOverrides((prev) => {
-      const next = { ...prev };
-      if (modelId.trim()) {
-        next[slotIndex] = modelId.trim();
-      } else {
-        delete next[slotIndex];
-      }
-      return next;
-    });
+    setSlotModelOverrides((prev) => ({
+      ...prev,
+      [slotIndex]: modelId.trim(),
+    }));
   };
+
+  const handleUpdateAllSlotModelOverrides = useCallback((nextOverrides: SlotModelOverrides) => {
+    setSlotModelOverrides(nextOverrides);
+  }, []);
 
   const handleApplyOptimalModelPreset = useCallback(() => {
     setSlotModelOverrides({ ...DEFAULT_SLOT_MODEL_OVERRIDES });
@@ -2561,7 +2608,7 @@ export default function App() {
             ))}
           </div>
           <span className="text-xs font-mono text-[#94969C] truncate max-w-[150px]">
-            {configuredKeyCount > 0 ? selectedModel : isId ? 'Isi API Key' : 'Add Key'}
+            {configuredKeyCount > 0 ? selectedModel || (isId ? 'Atur Model' : 'Set Model') : isId ? 'Isi API Key' : 'Add Key'}
           </span>
         </button>
 
@@ -3061,6 +3108,7 @@ export default function App() {
         onResetAllExhausted={handleResetAllExhausted}
         onSelectModel={setSelectedModel}
         onUpdateSlotModelOverride={handleUpdateSlotModelOverride}
+        onUpdateAllSlotModelOverrides={handleUpdateAllSlotModelOverrides}
         onApplyOptimalPreset={handleApplyOptimalModelPreset}
         onRefreshModels={handleRefreshModels}
       />

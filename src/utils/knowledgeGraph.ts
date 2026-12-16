@@ -1,6 +1,9 @@
 import {
   ConceptMasteryRecord,
+  CrossArtifactConsistencyAudit,
+  EvidenceVerificationStatus,
   ExtractionMethod,
+  KnowledgeAuditOverallStatus,
   KnowledgeEdge,
   KnowledgeEntityType,
   KnowledgeEvidence,
@@ -15,7 +18,9 @@ import {
   MindMapNode,
   QuestionItem,
   RootPrerequisiteGap,
+  StudyGuideSection,
   StudySet,
+  SubjectFocus,
 } from '../types';
 import type { DocumentChapterOutline } from './documentHierarchy';
 
@@ -30,6 +35,8 @@ export const VALID_RELATIONSHIP_TYPES: KnowledgeRelationshipType[] = [
   'APPLIED_IN',
   'DERIVED_FROM',
   'EXPLAINS',
+  'EXAMPLE_OF',
+  'SPECIAL_CASE_OF',
 ];
 
 export const VALID_ENTITY_TYPES: KnowledgeEntityType[] = [
@@ -60,7 +67,384 @@ export const RELATIONSHIP_LABELS: Record<
   APPLIED_IN: { id: 'diterapkan dalam', en: 'applied in', symbol: '⚙' },
   DERIVED_FROM: { id: 'diturunkan dari', en: 'derived from', symbol: '⤓' },
   EXPLAINS: { id: 'menjelaskan', en: 'explains', symbol: '💡' },
+  EXAMPLE_OF: { id: 'contoh dari', en: 'example of', symbol: '◈' },
+  SPECIAL_CASE_OF: { id: 'kasus khusus dari', en: 'special case of', symbol: '⊑' },
 };
+
+export const KG_SCHEMA_VERSION = 2;
+export const KG_PIPELINE_VERSION = 'pipe_v2';
+
+/**
+ * Fast, synchronous, deterministic 64-bit FNV-1a content hash (hex).
+ * Avoids circular imports with storage.ts and detects even single-character edits.
+ */
+function hashStringFnv64(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+/**
+ * Computes a deterministic source fingerprint covering full material contents,
+ * structure metadata (page notes count), schema version, and extraction pipeline version.
+ */
+export function computeCanonicalMaterialFingerprint(
+  studySet: Pick<StudySet, 'title' | 'promptTopic' | 'materials'>
+): string {
+  const matSig = (studySet.materials || [])
+    .map((m) => {
+      const content = m.content || '';
+      const contentHash = hashStringFnv64(content);
+      const pageNotesSig = Array.isArray(m.pageNotes) ? m.pageNotes.length : 0;
+      return `${m.id}:${m.sourceType || 'text'}:${content.length}:${pageNotesSig}:${contentHash}:${hashStringFnv64(m.title || '')}`;
+    })
+    .join('|');
+  const headerHash = hashStringFnv64(
+    `${(studySet.title || '').trim()}::${(studySet.promptTopic || '').trim()}`
+  );
+  return `kg_v${KG_SCHEMA_VERSION}::${KG_PIPELINE_VERSION}::${headerHash}::${matSig}`;
+}
+
+export function isKnowledgeGraphFresh(
+  kg: KnowledgeGraphData | null | undefined,
+  studySet: Pick<StudySet, 'title' | 'promptTopic' | 'materials'>
+): boolean {
+  if (!kg || !Array.isArray(kg.nodes) || kg.nodes.length < 3) return false;
+  if (kg.isLocalFallback) return false;
+  if (kg.schemaVersion !== KG_SCHEMA_VERSION) return false;
+  if (!kg.sourceFingerprint) return false;
+  return kg.sourceFingerprint === computeCanonicalMaterialFingerprint(studySet);
+}
+
+export interface ConceptIdentityDecision {
+  input: string;
+  outcome: 'resolved' | 'created' | 'ambiguous' | 'renamed';
+  conceptId?: string;
+  candidates?: string[];
+  reason?: string;
+}
+
+export interface ConceptIdentityEntry {
+  conceptId: string;
+  id: string;
+  canonicalName: string;
+  aliases: string[];
+  disambiguation?: string;
+  domainId?: string;
+  subjectId?: string;
+  sourceMaterialIds: string[];
+}
+
+export class ConceptIdentityRegistry {
+  private entries = new Map<string, ConceptIdentityEntry>();
+  private nameIndex = new Map<string, string[]>();
+  private decisions: ConceptIdentityDecision[] = [];
+
+  constructor(initialEntries?: Array<Partial<ConceptIdentityEntry> & { canonicalName: string }>) {
+    if (initialEntries) {
+      for (const entry of initialEntries) {
+        this.register(entry);
+      }
+    }
+  }
+
+  static fromGraph(graph: KnowledgeGraphData | null | undefined): ConceptIdentityRegistry {
+    const reg = new ConceptIdentityRegistry();
+    if (!graph || !Array.isArray(graph.nodes)) return reg;
+    for (const node of graph.nodes) {
+      if (!node?.id || !node?.label) continue;
+      reg.register({
+        conceptId: node.id,
+        label: node.label,
+        canonicalName: node.canonicalName || node.label,
+        aliases: node.aliases || [],
+        disambiguation: node.disambiguation,
+        domainId: node.domainId,
+        subjectId: node.subjectId,
+        sourceMaterialIds:
+          node.sourceMaterialIds && node.sourceMaterialIds.length > 0
+            ? [...node.sourceMaterialIds]
+            : node.sourceMaterialId
+            ? [node.sourceMaterialId]
+            : [],
+      });
+    }
+    return reg;
+  }
+
+  static normalizeKey(name: string): string {
+    return (name || '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim();
+  }
+
+  private addIndex(normKey: string, conceptId: string) {
+    if (!normKey) return;
+    const existing = this.nameIndex.get(normKey);
+    if (!existing) {
+      this.nameIndex.set(normKey, [conceptId]);
+    } else if (!existing.includes(conceptId)) {
+      existing.push(conceptId);
+    }
+  }
+
+  private matchesScope(entry: ConceptIdentityEntry, scope?: string): boolean {
+    if (!scope) return true;
+    const scopeLower = scope.toLowerCase().trim();
+    if (!scopeLower) return true;
+    if (entry.domainId && entry.domainId.toLowerCase() === scopeLower) return true;
+    if (entry.disambiguation && entry.disambiguation.toLowerCase().includes(scopeLower)) return true;
+    return false;
+  }
+
+  private hasConflictingScope(entry: ConceptIdentityEntry, scope?: string): boolean {
+    if (!scope) return false;
+    const scopeLower = scope.toLowerCase().trim();
+    if (!scopeLower) return false;
+    const entryHasScope = Boolean(entry.domainId || entry.disambiguation);
+    if (!entryHasScope) return false;
+    return !this.matchesScope(entry, scopeLower);
+  }
+
+  register(input: {
+    label?: string;
+    canonicalName?: string;
+    name?: string;
+    conceptId?: string;
+    id?: string;
+    aliases?: string[];
+    disambiguation?: string;
+    domainId?: string;
+    subjectId?: string;
+    sourceMaterialIds?: string[];
+  }): ConceptIdentityEntry {
+    const canonicalName = (input.canonicalName || input.label || input.name || '').trim();
+    const cleanSlug = slugifyText(canonicalName) || 'concept';
+    const explicitId = input.conceptId || input.id;
+    const incomingScope = input.disambiguation || input.domainId;
+
+    let conceptId = explicitId || `kg_c_${cleanSlug}`;
+    if (!explicitId) {
+      let counter = 2;
+      while (this.entries.has(conceptId)) {
+        const current = this.entries.get(conceptId)!;
+        if (!this.hasConflictingScope(current, incomingScope)) {
+          break;
+        }
+        conceptId = `kg_c_${cleanSlug}_${counter++}`;
+      }
+    }
+
+    const existing = this.entries.get(conceptId);
+    const mergedAliases = Array.from(
+      new Set([
+        ...(existing?.aliases || []),
+        ...(input.aliases || []).map((a) => a.toLowerCase().trim()).filter(Boolean),
+      ])
+    );
+    const mergedMaterials = Array.from(
+      new Set([...(existing?.sourceMaterialIds || []), ...(input.sourceMaterialIds || [])])
+    );
+
+    const entry: ConceptIdentityEntry = {
+      conceptId,
+      id: conceptId,
+      canonicalName: canonicalName || existing?.canonicalName || conceptId,
+      aliases: mergedAliases,
+      disambiguation: input.disambiguation ?? existing?.disambiguation,
+      domainId: input.domainId ?? existing?.domainId,
+      subjectId: input.subjectId ?? existing?.subjectId,
+      sourceMaterialIds: mergedMaterials,
+    };
+
+    this.entries.set(conceptId, entry);
+
+    this.addIndex(ConceptIdentityRegistry.normalizeKey(entry.canonicalName), conceptId);
+    if (input.label) {
+      this.addIndex(ConceptIdentityRegistry.normalizeKey(input.label), conceptId);
+    }
+    for (const alias of entry.aliases) {
+      this.addIndex(ConceptIdentityRegistry.normalizeKey(alias), conceptId);
+    }
+
+    return entry;
+  }
+
+  rename(conceptId: string, newCanonicalName: string): ConceptIdentityEntry | null {
+    const entry = this.entries.get(conceptId);
+    const trimmed = newCanonicalName.trim();
+    if (!entry || !trimmed) return null;
+    const oldLower = entry.canonicalName.toLowerCase().trim();
+    if (oldLower && oldLower !== trimmed.toLowerCase() && !entry.aliases.includes(oldLower)) {
+      entry.aliases.push(oldLower);
+    }
+    entry.canonicalName = trimmed;
+    this.addIndex(ConceptIdentityRegistry.normalizeKey(trimmed), conceptId);
+    this.decisions.push({
+      input: trimmed,
+      outcome: 'renamed',
+      conceptId,
+      reason: `Preserved canonical ID while renaming from "${oldLower}" to "${trimmed}".`,
+    });
+    return entry;
+  }
+
+  resolveEntry(name: string, disambiguationOrDomain?: string): ConceptIdentityEntry | null {
+    const norm = ConceptIdentityRegistry.normalizeKey(name);
+    if (!norm) return null;
+    const ids = this.nameIndex.get(norm);
+    if (!ids || ids.length === 0) return null;
+
+    if (!disambiguationOrDomain) {
+      if (ids.length > 1) {
+        this.decisions.push({
+          input: name,
+          outcome: 'ambiguous',
+          candidates: [...ids],
+          reason: `Multiple disambiguated concepts match "${name}" without scope.`,
+        });
+      }
+      return this.entries.get(ids[0]) || null;
+    }
+
+    let unscopedFallback: ConceptIdentityEntry | null = null;
+    for (const cid of ids) {
+      const entry = this.entries.get(cid);
+      if (!entry) continue;
+      if (this.matchesScope(entry, disambiguationOrDomain)) {
+        return entry;
+      }
+      if (!entry.domainId && !entry.disambiguation && !unscopedFallback) {
+        unscopedFallback = entry;
+      }
+    }
+    // Never merge into an entry that explicitly belongs to a different domain/disambiguation
+    return unscopedFallback;
+  }
+
+  resolve(name: string, disambiguationOrDomain?: string): string | null {
+    const entry = this.resolveEntry(name, disambiguationOrDomain);
+    return entry ? entry.conceptId : null;
+  }
+
+  resolveOrCreate(
+    nameOrOptions:
+      | string
+      | {
+          label?: string;
+          canonicalName?: string;
+          name?: string;
+          entityType?: KnowledgeEntityType;
+          aliases?: string[];
+          disambiguation?: string;
+          domainId?: string;
+          subjectId?: string;
+          materialId?: string;
+        },
+    entityTypeArg?: KnowledgeEntityType,
+    disambiguationArg?: string,
+    domainIdArg?: string,
+    subjectIdArg?: string,
+    materialIdArg?: string
+  ): { conceptId: string; id: string; isNew: boolean } {
+    let name = '';
+    let entityType: KnowledgeEntityType = entityTypeArg || 'concept';
+    let aliases: string[] = [];
+    let disambiguation = disambiguationArg;
+    let domainId = domainIdArg;
+    let subjectId = subjectIdArg;
+    let materialId = materialIdArg;
+
+    if (typeof nameOrOptions === 'object' && nameOrOptions !== null) {
+      name = nameOrOptions.canonicalName || nameOrOptions.label || nameOrOptions.name || '';
+      if (nameOrOptions.entityType) entityType = nameOrOptions.entityType;
+      if (Array.isArray(nameOrOptions.aliases)) aliases = nameOrOptions.aliases;
+      if (nameOrOptions.disambiguation) disambiguation = nameOrOptions.disambiguation;
+      if (nameOrOptions.domainId) domainId = nameOrOptions.domainId;
+      if (nameOrOptions.subjectId) subjectId = nameOrOptions.subjectId;
+      if (nameOrOptions.materialId) materialId = nameOrOptions.materialId;
+    } else {
+      name = String(nameOrOptions || '');
+    }
+
+    const scope = disambiguation || domainId;
+    let existing = this.resolveEntry(name, scope);
+    if (!existing && aliases.length > 0) {
+      for (const alias of aliases) {
+        const hit = this.resolveEntry(alias, scope);
+        if (hit) {
+          existing = hit;
+          break;
+        }
+      }
+    }
+
+    if (existing) {
+      if (materialId && !existing.sourceMaterialIds.includes(materialId)) {
+        existing.sourceMaterialIds.push(materialId);
+      }
+      if (scope && !existing.domainId && !existing.disambiguation) {
+        existing.domainId = domainId;
+        existing.disambiguation = disambiguation;
+      }
+      for (const candidateAlias of [name, ...aliases]) {
+        const lower = candidateAlias.toLowerCase().trim();
+        if (lower && lower !== existing.canonicalName.toLowerCase() && !existing.aliases.includes(lower)) {
+          existing.aliases.push(lower);
+          this.addIndex(ConceptIdentityRegistry.normalizeKey(lower), existing.conceptId);
+        }
+      }
+      this.decisions.push({ input: name, outcome: 'resolved', conceptId: existing.conceptId });
+      return { conceptId: existing.conceptId, id: existing.conceptId, isNew: false };
+    }
+
+    const cleanSlug = slugifyText(name) || 'concept';
+    const prefix = entityType === 'chapter' ? 'ch' : entityType === 'section' ? 'sec' : 'c';
+    const baseId = `kg_${prefix}_${cleanSlug}`;
+    let candidate = baseId;
+    let counter = 2;
+    while (this.entries.has(candidate)) {
+      candidate = `${baseId}_${counter++}`;
+    }
+
+    const reg = this.register({
+      conceptId: candidate,
+      canonicalName: name.trim(),
+      aliases,
+      disambiguation,
+      domainId,
+      subjectId,
+      sourceMaterialIds: materialId ? [materialId] : [],
+    });
+
+    this.decisions.push({ input: name, outcome: 'created', conceptId: reg.conceptId });
+    return { conceptId: reg.conceptId, id: reg.conceptId, isNew: true };
+  }
+
+  getDecisions(): ConceptIdentityDecision[] {
+    return [...this.decisions];
+  }
+
+  getUnresolvedCases(): ConceptIdentityDecision[] {
+    return this.decisions.filter((d) => d.outcome === 'ambiguous');
+  }
+
+  getEntry(conceptId: string): ConceptIdentityEntry | undefined {
+    return this.entries.get(conceptId);
+  }
+
+  getAllEntries(): ConceptIdentityEntry[] {
+    return Array.from(this.entries.values());
+  }
+}
 
 /**
  * Generate a clean, stable slug identifier from label.
@@ -106,15 +490,30 @@ export function generateKgEvidenceId(
  * - Enforces valid layers and relationship types
  * - Ensures a valid rootNodeId
  */
-export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraphData>): {
+export function validateKnowledgeGraphIntegrity(
+  rawGraph: Partial<KnowledgeGraphData>,
+  options?: { validMaterialIds?: string[] }
+): {
   isValid: boolean;
   graph: KnowledgeGraphData;
   warnings: string[];
+  structuralErrors: string[];
+  pedagogicalCyclesDetected: string[];
+  provenanceAnomalies: string[];
 } {
   const warnings: string[] = [];
+  const structuralErrors: string[] = [];
+  const provenanceAnomalies: string[] = [];
+  const validMaterialSet =
+    options?.validMaterialIds && options.validMaterialIds.length > 0
+      ? new Set(options.validMaterialIds)
+      : null;
+
   const nodes: KnowledgeNode[] = [];
   const nodeMap = new Map<string, KnowledgeNode>();
+  const scopedLabelToIdMap = new Map<string, string>();
   const labelToIdMap = new Map<string, string>();
+  const remappedRawIds = new Map<string, string>();
 
   const rawNodes = Array.isArray(rawGraph.nodes) ? rawGraph.nodes : [];
   for (let i = 0; i < rawNodes.length; i++) {
@@ -125,36 +524,65 @@ export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraph
     if (!label) continue;
 
     const normKey = label.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const scopeKey = `${normKey}::${(rn.domainId || rn.disambiguation || '').toLowerCase().trim()}`;
     const entityType: KnowledgeEntityType = VALID_ENTITY_TYPES.includes(rn.entityType)
       ? rn.entityType
       : 'concept';
 
-    let id = typeof rn.id === 'string' && rn.id.trim() ? rn.id.trim() : '';
-    if (!id || nodeMap.has(id)) {
-      id = generateKgNodeId(label, entityType);
-      if (nodeMap.has(id)) {
-        id = `${id}_${i + 1}`;
-      }
-    }
+    const rawId = typeof rn.id === 'string' && rn.id.trim() ? rn.id.trim() : '';
 
-    // Check synonymous duplicate within same graph
-    if (labelToIdMap.has(normKey)) {
-      const existingId = labelToIdMap.get(normKey)!;
+    // Check synonymous duplicate within same graph AND same disambiguation scope
+    if (scopedLabelToIdMap.has(scopeKey)) {
+      const existingId = scopedLabelToIdMap.get(scopeKey)!;
       warnings.push(`Deduplicated synonymous concept "${label}" -> merged into ${existingId}`);
-      // Merge keywords and evidence
+      if (rawId && rawId !== existingId) remappedRawIds.set(rawId, existingId);
       const existing = nodeMap.get(existingId);
       if (existing) {
         if (Array.isArray(rn.keywords)) {
           existing.keywords = Array.from(new Set([...existing.keywords, ...rn.keywords]));
         }
+        if (Array.isArray(rn.aliases)) {
+          existing.aliases = Array.from(
+            new Set([...(existing.aliases || []), ...rn.aliases.filter((a) => typeof a === 'string')])
+          );
+        }
         if (Array.isArray(rn.evidenceIds)) {
           existing.evidenceIds = Array.from(new Set([...existing.evidenceIds, ...rn.evidenceIds]));
+        }
+        const incomingMats = Array.from(
+          new Set([
+            ...(Array.isArray(rn.sourceMaterialIds) ? rn.sourceMaterialIds : []),
+            ...(rn.sourceMaterialId ? [rn.sourceMaterialId] : []),
+          ])
+        );
+        if (incomingMats.length > 0) {
+          existing.sourceMaterialIds = Array.from(
+            new Set([...(existing.sourceMaterialIds || []), ...incomingMats])
+          );
         }
         if (!existing.detailedDescription && rn.detailedDescription) {
           existing.detailedDescription = rn.detailedDescription;
         }
+        if (!existing.definition && rn.definition) {
+          existing.definition = rn.definition;
+        }
       }
       continue;
+    }
+
+    let id = rawId;
+    if (!id || nodeMap.has(id)) {
+      if (rawId && nodeMap.has(rawId)) {
+        structuralErrors.push(`Duplicate canonical node ID "${rawId}" reassigned.`);
+      }
+      id = generateKgNodeId(label, entityType);
+      let suffix = 2;
+      while (nodeMap.has(id)) {
+        id = `${generateKgNodeId(label, entityType)}_${suffix++}`;
+      }
+      if (rawId && rawId !== id && !remappedRawIds.has(rawId)) {
+        remappedRawIds.set(rawId, id);
+      }
     }
 
     const layer: KnowledgeLayer =
@@ -163,21 +591,75 @@ export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraph
       rn.layer === 'learning_dependency' ||
       rn.layer === 'evidence'
         ? rn.layer
-        : entityType === 'chapter' || entityType === 'section'
+        : entityType === 'chapter' || entityType === 'section' || entityType === 'subsection'
         ? 'hierarchy'
         : 'conceptual';
 
     const stage = typeof rn.stage === 'number' && Number.isFinite(rn.stage) ? Math.max(0, rn.stage) : 0;
-    const confidence =
+    const extractionMethod: ExtractionMethod =
+      rn.extractionMethod === 'synthetic_fallback'
+        ? 'synthetic_fallback'
+        : rn.extractionMethod === 'inferred'
+        ? 'inferred'
+        : 'direct';
+
+    const rawConfidence =
       typeof rn.confidence === 'number' && Number.isFinite(rn.confidence)
         ? Math.max(0, Math.min(1, rn.confidence))
-        : 0.9;
-    const extractionMethod: ExtractionMethod =
-      rn.extractionMethod === 'inferred' ? 'inferred' : 'direct';
+        : extractionMethod === 'synthetic_fallback'
+        ? 0.55
+        : extractionMethod === 'inferred'
+        ? 0.7
+        : 0.75;
+    const confidence =
+      extractionMethod === 'synthetic_fallback'
+        ? Math.min(0.6, rawConfidence)
+        : rawConfidence;
+
+    const verificationStatus: EvidenceVerificationStatus | undefined =
+      extractionMethod === 'synthetic_fallback'
+        ? 'generated'
+        : rn.verificationStatus;
+
+    const sourceMaterialId =
+      typeof rn.sourceMaterialId === 'string' && rn.sourceMaterialId.trim()
+        ? rn.sourceMaterialId.trim()
+        : undefined;
+    const sourceMaterialIds = Array.from(
+      new Set([
+        ...(Array.isArray(rn.sourceMaterialIds)
+          ? rn.sourceMaterialIds.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+          : []),
+        ...(sourceMaterialId ? [sourceMaterialId] : []),
+      ])
+    );
 
     const validNode: KnowledgeNode = {
       id,
       label,
+      canonicalName:
+        typeof rn.canonicalName === 'string' && rn.canonicalName.trim()
+          ? rn.canonicalName.trim()
+          : label,
+      aliases: Array.isArray(rn.aliases)
+        ? rn.aliases.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+        : [],
+      disambiguation:
+        typeof rn.disambiguation === 'string' && rn.disambiguation.trim()
+          ? rn.disambiguation.trim()
+          : undefined,
+      domainId:
+        typeof rn.domainId === 'string' && rn.domainId.trim() ? rn.domainId.trim() : undefined,
+      subjectId:
+        typeof rn.subjectId === 'string' && rn.subjectId.trim() ? rn.subjectId.trim() : undefined,
+      sourceMaterialIds: sourceMaterialIds.length > 0 ? sourceMaterialIds : undefined,
+      definition:
+        typeof rn.definition === 'string' && rn.definition.trim()
+          ? rn.definition.trim()
+          : undefined,
+      prerequisiteConceptIds: Array.isArray(rn.prerequisiteConceptIds)
+        ? rn.prerequisiteConceptIds.filter((p): p is string => typeof p === 'string')
+        : undefined,
       layer,
       entityType,
       summary: typeof rn.summary === 'string' ? rn.summary.trim() : `Konsep ${label}`,
@@ -190,14 +672,14 @@ export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraph
       evidenceIds: Array.isArray(rn.evidenceIds)
         ? rn.evidenceIds.filter((e) => typeof e === 'string')
         : [],
-      sourceMaterialId:
-        typeof rn.sourceMaterialId === 'string' ? rn.sourceMaterialId.trim() : undefined,
+      sourceMaterialId,
       sourcePageNumber:
         typeof rn.sourcePageNumber === 'number' && rn.sourcePageNumber >= 1
           ? rn.sourcePageNumber
           : undefined,
       sourceExcerpt: typeof rn.sourceExcerpt === 'string' ? rn.sourceExcerpt.trim() : undefined,
       extractionMethod,
+      verificationStatus,
       confidence,
       masteryScore:
         typeof rn.masteryScore === 'number' && Number.isFinite(rn.masteryScore)
@@ -214,25 +696,32 @@ export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraph
 
     nodes.push(validNode);
     nodeMap.set(id, validNode);
-    labelToIdMap.set(normKey, id);
+    scopedLabelToIdMap.set(scopeKey, id);
+    if (!labelToIdMap.has(normKey)) {
+      labelToIdMap.set(normKey, id);
+    }
   }
 
-  // If no nodes extracted, build a minimal placeholder root node
+  // If no nodes extracted, build a minimal synthetic placeholder root node (never claims verified/direct)
   if (nodes.length === 0) {
     const fallbackNode: KnowledgeNode = {
       id: 'kg_root_core',
       label: rawGraph.title || 'Materi Utama',
+      canonicalName: rawGraph.title || 'Materi Utama',
+      aliases: [],
       layer: 'conceptual',
       entityType: 'concept',
-      summary: 'Konsep dasar materi pembelajaran',
+      summary: 'Konsep dasar materi pembelajaran (placeholder sintetis)',
       stage: 0,
       keywords: ['konsep', 'fondasi'],
       evidenceIds: [],
-      extractionMethod: 'direct',
-      confidence: 1.0,
+      extractionMethod: 'synthetic_fallback',
+      verificationStatus: 'generated',
+      confidence: 0.4,
     };
     nodes.push(fallbackNode);
     nodeMap.set(fallbackNode.id, fallbackNode);
+    warnings.push('Graf kosong — membuat simpul akar placeholder sintetis.');
   }
 
   // Validate edges
@@ -246,6 +735,9 @@ export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraph
 
     let from = typeof re.from === 'string' ? re.from.trim() : '';
     let to = typeof re.to === 'string' ? re.to.trim() : '';
+
+    if (remappedRawIds.has(from)) from = remappedRawIds.get(from)!;
+    if (remappedRawIds.has(to)) to = remappedRawIds.get(to)!;
 
     // Remap if from/to was synonymous label
     if (!nodeMap.has(from)) {
@@ -308,12 +800,62 @@ export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraph
           : 3,
       evidenceIds: Array.isArray(re.evidenceIds) ? re.evidenceIds.filter(Boolean) : [],
       sourceExcerpt: typeof re.sourceExcerpt === 'string' ? re.sourceExcerpt.trim() : undefined,
-      extractionMethod: re.extractionMethod === 'inferred' ? 'inferred' : 'direct',
+      extractionMethod:
+        re.extractionMethod === 'synthetic_fallback'
+          ? 'synthetic_fallback'
+          : re.extractionMethod === 'inferred'
+          ? 'inferred'
+          : 'direct',
       confidence:
         typeof re.confidence === 'number' && Number.isFinite(re.confidence)
           ? Math.max(0, Math.min(1, re.confidence))
           : 0.9,
     });
+  }
+
+  // Cycle detection in learning dependency edges (PREREQUISITE_OF and DEPENDS_ON)
+  // Prerequisite relationships must form a Directed Acyclic Graph (DAG) for pedagogical ordering.
+  const prereqAdj = new Map<string, Array<{ to: string; edge: KnowledgeEdge }>>();
+  nodes.forEach((n) => prereqAdj.set(n.id, []));
+
+  for (const edge of edges) {
+    if (edge.relationType === 'PREREQUISITE_OF') {
+      prereqAdj.get(edge.from)?.push({ to: edge.to, edge });
+    } else if (edge.relationType === 'DEPENDS_ON') {
+      // B DEPENDS_ON A means pedagogical prerequisite direction is A -> B
+      prereqAdj.get(edge.to)?.push({ to: edge.from, edge });
+    }
+  }
+
+  const visitedPrereq = new Set<string>();
+  const recStackPrereq = new Set<string>();
+  const pedagogicalCyclesDetected: string[] = [];
+
+  function detectAndBreakPrereqCycles(nodeId: string): void {
+    visitedPrereq.add(nodeId);
+    recStackPrereq.add(nodeId);
+
+    const neighbors = prereqAdj.get(nodeId) || [];
+    for (const { to, edge } of neighbors) {
+      if (!visitedPrereq.has(to)) {
+        detectAndBreakPrereqCycles(to);
+      } else if (recStackPrereq.has(to)) {
+        const msg = `Siklus prasyarat pedagogis terdeteksi: "${edge.from}" -> "${edge.to}". Memutus siklus dan mendemosi relasi menjadi RELATED_TO (lapisan konseptual).`;
+        pedagogicalCyclesDetected.push(msg);
+        warnings.push(msg);
+        edge.relationType = 'RELATED_TO';
+        edge.layer = 'conceptual';
+        edge.pedagogicalWeight = 3;
+        edge.label = RELATIONSHIP_LABELS['RELATED_TO'].id;
+      }
+    }
+    recStackPrereq.delete(nodeId);
+  }
+
+  for (const node of nodes) {
+    if (!visitedPrereq.has(node.id)) {
+      detectAndBreakPrereqCycles(node.id);
+    }
   }
 
   // Validate evidence
@@ -329,6 +871,80 @@ export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraph
     if (evidenceIdsSet.has(evId)) continue;
     evidenceIdsSet.add(evId);
 
+    const evMethod: ExtractionMethod =
+      ev.extractionMethod === 'synthetic_fallback'
+        ? 'synthetic_fallback'
+        : ev.extractionMethod === 'inferred'
+        ? 'inferred'
+        : 'direct';
+
+    const sourcePageNumber =
+      evMethod === 'synthetic_fallback'
+        ? undefined
+        : typeof ev.sourcePageNumber === 'number' &&
+          Number.isFinite(ev.sourcePageNumber) &&
+          ev.sourcePageNumber >= 1
+        ? ev.sourcePageNumber
+        : undefined;
+
+    const hasSourceAnchor = Boolean(
+      (typeof ev.sourceExcerpt === 'string' && ev.sourceExcerpt.trim().length > 0) ||
+        (typeof ev.quotedText === 'string' && ev.quotedText.trim().length > 0) ||
+        typeof sourcePageNumber === 'number' ||
+        (typeof ev.sourceBlockId === 'string' && ev.sourceBlockId.trim().length > 0)
+    );
+
+    const hasInvalidSourceMaterial = Boolean(
+      validMaterialSet && ev.sourceMaterialId && !validMaterialSet.has(ev.sourceMaterialId)
+    );
+    if (hasInvalidSourceMaterial) {
+      provenanceAnomalies.push(
+        `Bukti "${evId}" merujuk sourceMaterialId tidak dikenal: "${ev.sourceMaterialId}".`
+      );
+    }
+
+    // Section 5.2 strict provenance rules: never fabricate verification status for synthetic/inferred/unanchored claims
+    let verificationStatus: EvidenceVerificationStatus;
+    if (evMethod === 'synthetic_fallback') {
+      verificationStatus = 'generated';
+    } else if (hasInvalidSourceMaterial) {
+      verificationStatus = 'unresolved';
+    } else if (evMethod === 'inferred') {
+      verificationStatus = ev.verificationStatus === 'unresolved' ? 'unresolved' : 'inferred';
+    } else if (ev.verificationStatus) {
+      verificationStatus = ev.verificationStatus;
+    } else if (ev.verified === true) {
+      verificationStatus = 'verified';
+    } else if (ev.verified === false) {
+      verificationStatus = 'unverified';
+    } else {
+      verificationStatus = 'unverified';
+    }
+
+    const verified =
+      evMethod === 'synthetic_fallback' || evMethod === 'inferred' || hasInvalidSourceMaterial
+        ? false
+        : verificationStatus === 'verified'
+        ? true
+        : false;
+
+    const rawEvConf =
+      typeof ev.confidence === 'number' && Number.isFinite(ev.confidence)
+        ? Math.max(0, Math.min(1, ev.confidence))
+        : verificationStatus === 'verified'
+        ? 0.9
+        : verificationStatus === 'inferred'
+        ? 0.7
+        : hasSourceAnchor
+        ? 0.6
+        : 0.45;
+    const confidence =
+      evMethod === 'synthetic_fallback'
+        ? Math.min(0.6, rawEvConf)
+        : evMethod === 'inferred'
+        ? Math.min(0.8, rawEvConf)
+        : rawEvConf;
+
     evidence.push({
       id: evId,
       kind: ev.kind || 'fact',
@@ -336,17 +952,30 @@ export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraph
       content,
       sourceMaterialId: ev.sourceMaterialId,
       sourceMaterialTitle: ev.sourceMaterialTitle,
-      sourcePageNumber: ev.sourcePageNumber,
+      sourceBlockId: ev.sourceBlockId,
+      sourcePageNumber,
+      sourceLocation: ev.sourceLocation,
       sourceExcerpt: ev.sourceExcerpt,
-      extractionMethod: ev.extractionMethod === 'inferred' ? 'inferred' : 'direct',
-      confidence: typeof ev.confidence === 'number' ? ev.confidence : 0.95,
-      verified: ev.verified !== false,
+      quotedText: ev.quotedText || ev.sourceExcerpt,
+      evidenceType: ev.evidenceType,
+      extractionMethod: evMethod,
+      confidence,
+      verificationStatus,
+      verified,
+      relatedConceptIds: Array.isArray(ev.relatedConceptIds) ? ev.relatedConceptIds.filter(Boolean) : undefined,
+      relatedRelationshipIds: Array.isArray(ev.relatedRelationshipIds) ? ev.relatedRelationshipIds.filter(Boolean) : undefined,
     });
   }
 
   // Ensure node.evidenceIds point to valid evidence items, and link unattached evidence by label/keyword/page
   for (const node of nodes) {
-    node.evidenceIds = node.evidenceIds.filter((eid) => evidenceIdsSet.has(eid));
+    const directIds = new Set(node.evidenceIds.filter((eid) => evidenceIdsSet.has(eid)));
+    for (const ev of evidence) {
+      if (Array.isArray(ev.relatedConceptIds) && ev.relatedConceptIds.includes(node.id)) {
+        directIds.add(ev.id);
+      }
+    }
+    node.evidenceIds = Array.from(directIds);
     if (node.evidenceIds.length === 0 && evidence.length > 0) {
       const lblLower = node.label.toLowerCase();
       const matchedEv = evidence.filter((ev) => {
@@ -363,8 +992,29 @@ export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraph
     }
   }
 
+  // Clean edge evidenceIds and derive node prerequisiteConceptIds from verified DAG edges
+  for (const edge of edges) {
+    if (Array.isArray(edge.evidenceIds)) {
+      edge.evidenceIds = edge.evidenceIds.filter((eid) => evidenceIdsSet.has(eid));
+    }
+  }
+
+  for (const node of nodes) {
+    const directPrereqs = edges
+      .filter(
+        (e) =>
+          (e.to === node.id && e.relationType === 'PREREQUISITE_OF') ||
+          (e.from === node.id && e.relationType === 'DEPENDS_ON')
+      )
+      .map((e) => (e.to === node.id ? e.from : e.to));
+    node.prerequisiteConceptIds = Array.from(new Set(directPrereqs));
+  }
+
   // Resolve rootNodeId: must exist in nodeMap, else pick lowest stage / lowest in-degree
   let rootNodeId = typeof rawGraph.rootNodeId === 'string' ? rawGraph.rootNodeId.trim() : '';
+  if (remappedRawIds.has(rootNodeId)) {
+    rootNodeId = remappedRawIds.get(rootNodeId)!;
+  }
   if (!nodeMap.has(rootNodeId)) {
     const inDegree = new Map<string, number>();
     nodes.forEach((n) => inDegree.set(n.id, 0));
@@ -378,6 +1028,24 @@ export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraph
     rootNodeId = sorted[0].id;
   }
 
+  const cleanCoverageAudit = rawGraph.coverageAudit
+    ? {
+        ...rawGraph.coverageAudit,
+        structuralErrors:
+          structuralErrors.length > 0 ? structuralErrors : rawGraph.coverageAudit.structuralErrors,
+        pedagogicalCyclesDetected:
+          pedagogicalCyclesDetected.length > 0
+            ? pedagogicalCyclesDetected
+            : rawGraph.coverageAudit.pedagogicalCyclesDetected,
+        provenanceAnomalies: Array.from(
+          new Set([
+            ...(rawGraph.coverageAudit.provenanceAnomalies || []),
+            ...provenanceAnomalies,
+          ])
+        ),
+      }
+    : undefined;
+
   const cleanGraph: KnowledgeGraphData = {
     id: rawGraph.id || `kg_${Date.now()}`,
     title: rawGraph.title || 'Peta Pengetahuan Terpadu',
@@ -387,7 +1055,14 @@ export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraph
     edges,
     evidence,
     hierarchyOutlines: rawGraph.hierarchyOutlines,
-    coverageAudit: rawGraph.coverageAudit,
+    coverageAudit: cleanCoverageAudit,
+    crossArtifactAudit: rawGraph.crossArtifactAudit,
+    schemaVersion: rawGraph.schemaVersion || KG_SCHEMA_VERSION,
+    migratedFromSchemaVersion: rawGraph.migratedFromSchemaVersion,
+    sourceFingerprint: rawGraph.sourceFingerprint,
+    version: rawGraph.version || 1,
+    pipelineStage: rawGraph.pipelineStage || 'validated',
+    staleArtifacts: rawGraph.staleArtifacts,
     generatedAt: rawGraph.generatedAt || Date.now(),
     updatedAt: Date.now(),
     modelId: rawGraph.modelId,
@@ -395,9 +1070,12 @@ export function validateKnowledgeGraphIntegrity(rawGraph: Partial<KnowledgeGraph
   };
 
   return {
-    isValid: nodes.length > 0,
+    isValid: nodes.length > 0 && structuralErrors.length === 0,
     graph: cleanGraph,
     warnings,
+    structuralErrors,
+    pedagogicalCyclesDetected,
+    provenanceAnomalies,
   };
 }
 
@@ -549,6 +1227,7 @@ export function convertKnowledgeGraphToMindMap(graph: KnowledgeGraphData): MindM
     generatedAt: graph.generatedAt,
     modelId: graph.modelId,
     kgGraphId: graph.id,
+    graphVersion: graph.version || 1,
   };
 }
 
@@ -574,6 +1253,8 @@ export function auditKnowledgeGraphCoverage(
   const nodeLabels = new Set(graph.nodes.map((n) => n.label.toLowerCase().trim()));
 
   // 1. Check chapter coverage
+  const totalChapters = outlines.length;
+  let matchedChapters = 0;
   for (const outline of outlines) {
     const oTitleLower = outline.title.toLowerCase().trim();
     const hasChapterMatch =
@@ -582,7 +1263,9 @@ export function auditKnowledgeGraphCoverage(
         (lbl) => lbl.includes(oTitleLower) || oTitleLower.includes(lbl)
       );
 
-    if (!hasChapterMatch) {
+    if (hasChapterMatch) {
+      matchedChapters++;
+    } else {
       missingConcepts.push(`Bab/Bagian: "${outline.title}" (Hal. ${outline.pageStart}-${outline.pageEnd})`);
     }
 
@@ -597,6 +1280,9 @@ export function auditKnowledgeGraphCoverage(
       }
     }
   }
+
+  const hierarchyCoveragePercent =
+    totalChapters > 0 ? Math.round((matchedChapters / totalChapters) * 100) : 100;
 
   // 2. Check relationship coverage: isolated nodes
   const connectedNodes = new Set<string>();
@@ -620,17 +1306,38 @@ export function auditKnowledgeGraphCoverage(
       !edge.sourceExcerpt &&
       (!edge.evidenceIds || edge.evidenceIds.length === 0)
     ) {
-      // Flag as needing evidence anchor
       unsupportedEdges.push(`Relasi ${edge.relationType} ("${edge.from}" -> "${edge.to}") butuh jangkar kutipan.`);
     }
   }
 
+  const conceptsIdentifiedCount = graph.nodes.length;
+  const conceptsWithEvidenceCount = graph.nodes.filter(
+    (n) => n.evidenceIds && n.evidenceIds.length > 0
+  ).length;
+  const conceptCoveragePercent =
+    conceptsIdentifiedCount > 0
+      ? Math.round((conceptsWithEvidenceCount / conceptsIdentifiedCount) * 100)
+      : 0;
+
+  const relationshipsWithEvidenceCount = graph.edges.filter(
+    (e) => (e.evidenceIds && e.evidenceIds.length > 0) || Boolean(e.sourceExcerpt)
+  ).length;
+  const evidenceCoveragePercent =
+    graph.edges.length > 0
+      ? Math.round((relationshipsWithEvidenceCount / graph.edges.length) * 100)
+      : 100;
+
   const totalChecks = Math.max(1, outlines.length * 2 + graph.nodes.length);
-  const penalty = missingConcepts.length * 2 + isolatedNodes.length * 1.5;
-  const coverageScorePercent = Math.max(45, Math.min(100, Math.round(100 - (penalty / totalChecks) * 50)));
+  const penalty = missingConcepts.length * 2 + isolatedNodes.length * 1.5 + unsupportedEdges.length;
+  let rawScore = Math.max(30, Math.min(100, Math.round(100 - (penalty / totalChecks) * 50)));
+
+  if (missingConcepts.length > 0 && rawScore > 85) {
+    rawScore = 85;
+  }
+  const coverageScorePercent = rawScore;
 
   const hasMinimalStructure = graph.nodes.length >= 3 && graph.edges.length >= 1;
-  const overallStatus: KnowledgeGraphCoverageAudit['overallStatus'] =
+  const overallStatus: KnowledgeAuditOverallStatus =
     hasMinimalStructure && missingConcepts.length === 0 && isolatedNodes.length <= 1
       ? 'pass'
       : hasMinimalStructure && coverageScorePercent >= 75
@@ -640,11 +1347,30 @@ export function auditKnowledgeGraphCoverage(
   return {
     overallStatus,
     auditedAt: Date.now(),
+    hierarchyCoveragePercent,
+    conceptsIdentifiedCount,
+    conceptsWithEvidenceCount,
+    conceptCoveragePercent,
+    conceptualCoveragePercent: conceptCoveragePercent,
+    learningDependencyCoveragePercent: Math.min(
+      100,
+      Math.round(
+        (graph.edges.filter((e) => e.relationType === 'PREREQUISITE_OF').length /
+          Math.max(1, graph.nodes.length - 1)) *
+          100
+      )
+    ),
+    relationshipsWithEvidenceCount,
+    evidenceCoveragePercent,
+    isolatedNodeCount: isolatedNodes.length,
+    unverifiedClaimsCount: (graph.evidence || []).filter((e) => !e.verified).length,
     missingConceptsDetected: missingConcepts.slice(0, 8),
     missingRelationshipsDetected: missingRelationships.slice(0, 6),
     unsupportedRelationshipsRemoved: unsupportedEdges.slice(0, 4),
     reconciledIssues,
     coverageScorePercent,
+    semanticWarnings: isolatedNodes.map((n) => `Simpul terisolasi: "${n.label}"`),
+    provenanceAnomalies: unsupportedEdges.slice(0, 4),
     notes:
       overallStatus === 'pass'
         ? 'Audit multi-lapisan berhasil: seluruh bab dan istilah kunci terwakili dalam Knowledge Graph dengan bukti kuat.'
@@ -824,7 +1550,8 @@ export function resolveQuestionKnowledgeContext(
 
 /**
  * Builds a deterministic 4-Layer Knowledge Graph locally if offline or when no LLM key is ready.
- * Ensures the applet ALWAYS boots with a rich, valid Knowledge Graph.
+ * Ensures the applet ALWAYS boots with a valid Knowledge Graph while maintaining strict
+ * provenance integrity (never fabricating direct citations or inflated confidence).
  */
 export function buildFallbackKnowledgeGraph(studySet: StudySet): KnowledgeGraphData {
   const title = studySet.title || 'Knowledge Graph Adaptif';
@@ -844,8 +1571,9 @@ export function buildFallbackKnowledgeGraph(studySet: StudySet): KnowledgeGraphD
     stage: 0,
     keywords: [title.toLowerCase()],
     evidenceIds: [],
-    extractionMethod: 'direct',
-    confidence: 1.0,
+    extractionMethod: 'synthetic_fallback',
+    verificationStatus: 'generated',
+    confidence: 0.55,
     masteryScore: 80,
   });
 
@@ -893,13 +1621,15 @@ export function buildFallbackKnowledgeGraph(studySet: StudySet): KnowledgeGraphD
     evidence.push({
       id: evId,
       kind: st.type === 'formula' ? 'formula' : 'definition',
-      title: `Bukti Primer: ${st.label}`,
+      title: `Bukti Sintetis: ${st.label}`,
       content: st.summary,
-      sourceMaterialTitle: materials[0]?.title || title,
-      sourcePageNumber: idx + 1,
-      extractionMethod: 'direct',
-      confidence: 0.95,
-      verified: true,
+      sourceMaterialTitle: materials.length === 1 ? materials[0].title : title,
+      sourceMaterialId: materials.length === 1 ? materials[0].id : undefined,
+      sourcePageNumber: undefined, // Strict: Never fabricate page numbers for fallback
+      extractionMethod: 'synthetic_fallback',
+      verificationStatus: 'generated',
+      confidence: 0.55,
+      verified: false,
     });
 
     nodes.push({
@@ -911,9 +1641,9 @@ export function buildFallbackKnowledgeGraph(studySet: StudySet): KnowledgeGraphD
       stage: Math.min(4, stageCursor),
       keywords: st.label.toLowerCase().split(/\s+/),
       evidenceIds: [evId],
-      sourcePageNumber: idx + 1,
-      extractionMethod: 'direct',
-      confidence: 0.9,
+      sourcePageNumber: undefined,
+      extractionMethod: 'synthetic_fallback',
+      confidence: 0.55,
       relatedStudyGuideSectionIndex: idx,
     });
 
@@ -926,8 +1656,8 @@ export function buildFallbackKnowledgeGraph(studySet: StudySet): KnowledgeGraphD
       layer: 'hierarchy',
       label: 'memuat bagian',
       pedagogicalWeight: 3,
-      extractionMethod: 'direct',
-      confidence: 1.0,
+      extractionMethod: 'synthetic_fallback',
+      confidence: 0.6,
     });
 
     // Layer 3 edge: Learning Dependency between sequential concepts
@@ -940,8 +1670,8 @@ export function buildFallbackKnowledgeGraph(studySet: StudySet): KnowledgeGraphD
         layer: 'learning_dependency',
         label: 'prasyarat untuk',
         pedagogicalWeight: 5,
-        extractionMethod: 'direct',
-        confidence: 0.92,
+        extractionMethod: 'synthetic_fallback',
+        confidence: 0.55,
       });
     }
 
@@ -957,18 +1687,695 @@ export function buildFallbackKnowledgeGraph(studySet: StudySet): KnowledgeGraphD
     nodes,
     edges,
     evidence,
+    schemaVersion: KG_SCHEMA_VERSION,
+    sourceFingerprint: computeCanonicalMaterialFingerprint(studySet),
+    version: (studySet.knowledgeGraph?.version || 0) + 1,
+    pipelineStage: 'fallback',
     isLocalFallback: true,
     coverageAudit: {
       overallStatus: 'unverified',
       auditedAt: Date.now(),
+      conceptsIdentifiedCount: nodes.length,
+      conceptsWithEvidenceCount: nodes.filter((n) => n.evidenceIds.length > 0).length,
+      unverifiedClaimsCount: evidence.length,
       missingConceptsDetected: [],
       missingRelationshipsDetected: [],
       unsupportedRelationshipsRemoved: [],
       reconciledIssues: [],
-      coverageScorePercent: 65,
-      notes: 'Knowledge Graph Cadangan Lokal (belum diaudit AI).',
+      coverageScorePercent: 45,
+      notes: 'Knowledge Graph Cadangan Lokal sintetis (fondasi awal sebelum ekstraksi dokumen oleh AI).',
     },
   });
 
   return clean.graph;
+}
+
+export interface ExtractedGraphChunkInput {
+  chunkIndex: number;
+  ok: boolean;
+  error?: string;
+  data?: Partial<KnowledgeGraphData>;
+  sourceMaterialId?: string;
+}
+
+/**
+ * Stages 4 & 5: Global Knowledge Integration across multi-chunk extractions.
+ * - Seeds ConceptIdentityRegistry from existingGraph so canonical IDs persist across regenerations.
+ * - Resolves synonyms, aliases, and disambiguated homonyms across chunks.
+ * - Preserves cross-chapter/cross-chunk edges referencing concepts extracted in separate chunks.
+ * - Recovers gracefully when individual chunks fail without discarding successful chunks.
+ */
+export function mergeExtractedGraphChunks(params: {
+  title: string;
+  subjectFocus?: SubjectFocus;
+  existingGraph?: KnowledgeGraphData | null;
+  chunks: ExtractedGraphChunkInput[];
+  outlines?: DocumentChapterOutline[];
+  sourceFingerprint?: string;
+  modelId?: string;
+  validMaterialIds?: string[];
+  rawSourceSample?: string;
+}): {
+  graph: KnowledgeGraphData;
+  unresolvedConceptMatches: string[];
+  failedChunkIndices: number[];
+  warnings: string[];
+} {
+  const registry = ConceptIdentityRegistry.fromGraph(params.existingGraph);
+  const mergedNodesById = new Map<string, KnowledgeNode>();
+  const allEdges: KnowledgeEdge[] = [];
+  const allEvidence: KnowledgeEvidence[] = [];
+  const seenEvidenceIds = new Set<string>();
+  const chunkEvidenceRemaps = new Map<number, Map<string, string>>();
+  const globalRemap = new Map<string, string>();
+  const failedChunkIndices: number[] = [];
+  let extractedChunkCount = 0;
+
+  // Pass 1: resolve all node identities and assign collision-safe chunk evidence IDs
+  const chunkRemaps = new Map<number, Map<string, string>>();
+  for (const chunk of params.chunks) {
+    if (!chunk.ok || !chunk.data) {
+      failedChunkIndices.push(chunk.chunkIndex);
+      continue;
+    }
+    const rawNodes = Array.isArray(chunk.data.nodes) ? chunk.data.nodes : [];
+    const rawEdges = Array.isArray(chunk.data.edges) ? chunk.data.edges : [];
+    const rawEvidence = Array.isArray(chunk.data.evidence) ? chunk.data.evidence : [];
+    if (rawNodes.length > 0 || rawEdges.length > 0 || rawEvidence.length > 0) {
+      extractedChunkCount++;
+    }
+
+    const evRemap = new Map<string, string>();
+    chunkEvidenceRemaps.set(chunk.chunkIndex, evRemap);
+    for (let eIdx = 0; eIdx < rawEvidence.length; eIdx++) {
+      const ev = rawEvidence[eIdx];
+      if (!ev) continue;
+      const rawEvId = typeof ev.id === 'string' && ev.id.trim() ? ev.id.trim() : `ev_c${chunk.chunkIndex}_${eIdx + 1}`;
+      let safeEvId = rawEvId;
+      if (seenEvidenceIds.has(safeEvId)) {
+        safeEvId = `c${chunk.chunkIndex}_${rawEvId}`;
+        let suffix = 2;
+        while (seenEvidenceIds.has(safeEvId)) {
+          safeEvId = `c${chunk.chunkIndex}_${rawEvId}_${suffix++}`;
+        }
+      }
+      seenEvidenceIds.add(safeEvId);
+      evRemap.set(rawEvId, safeEvId);
+    }
+
+    const localRemap = new Map<string, string>();
+    chunkRemaps.set(chunk.chunkIndex, localRemap);
+
+    for (const rn of rawNodes) {
+      const label = String(rn?.label || '').trim();
+      if (!label) continue;
+      const entityType: KnowledgeEntityType = VALID_ENTITY_TYPES.includes(rn.entityType)
+        ? rn.entityType
+        : 'concept';
+      const { conceptId } = registry.resolveOrCreate({
+        label,
+        canonicalName: rn.canonicalName || label,
+        entityType,
+        aliases: Array.isArray(rn.aliases) ? rn.aliases : [],
+        disambiguation: rn.disambiguation,
+        domainId: rn.domainId,
+        subjectId: rn.subjectId,
+        materialId: rn.sourceMaterialId || chunk.sourceMaterialId,
+      });
+
+      if (rn.id) {
+        localRemap.set(rn.id, conceptId);
+        if (!globalRemap.has(rn.id)) globalRemap.set(rn.id, conceptId);
+      }
+      localRemap.set(label, conceptId);
+      const regEntry = registry.getEntry(conceptId);
+      const existingNode = params.existingGraph?.nodes?.find((n) => n.id === conceptId);
+      const remappedNodeEvIds = Array.isArray(rn.evidenceIds)
+        ? rn.evidenceIds.map((eid) => evRemap.get(eid) || eid)
+        : [];
+      const prior = mergedNodesById.get(conceptId);
+
+      if (prior) {
+        prior.canonicalName = regEntry?.canonicalName || prior.canonicalName || label;
+        prior.aliases = Array.from(
+          new Set([...(prior.aliases || []), ...(regEntry?.aliases || []), ...(rn.aliases || [])])
+        );
+        prior.keywords = Array.from(
+          new Set([...(prior.keywords || []), ...(Array.isArray(rn.keywords) ? rn.keywords : [])])
+        );
+        prior.evidenceIds = Array.from(new Set([...(prior.evidenceIds || []), ...remappedNodeEvIds]));
+        prior.sourceMaterialIds = regEntry?.sourceMaterialIds || prior.sourceMaterialIds;
+        if (!prior.sourceMaterialId && (rn.sourceMaterialId || chunk.sourceMaterialId)) {
+          prior.sourceMaterialId = rn.sourceMaterialId || chunk.sourceMaterialId;
+        }
+        if (typeof rn.stage === 'number' && Number.isFinite(rn.stage) && rn.stage < prior.stage) {
+          prior.stage = Math.max(0, rn.stage);
+        }
+        if (rn.summary && rn.summary.length > (prior.summary?.length || 0)) {
+          prior.summary = rn.summary;
+        }
+        if (
+          rn.detailedDescription &&
+          rn.detailedDescription.length > (prior.detailedDescription?.length || 0)
+        ) {
+          prior.detailedDescription = rn.detailedDescription;
+        }
+        if (!prior.definition && rn.definition) {
+          prior.definition = rn.definition;
+        }
+        if (!prior.chapterTitle && rn.chapterTitle) {
+          prior.chapterTitle = rn.chapterTitle;
+        }
+        if (typeof rn.sourcePageNumber === 'number' && !prior.sourcePageNumber) {
+          prior.sourcePageNumber = rn.sourcePageNumber;
+        }
+        if (typeof rn.confidence === 'number' && rn.confidence > prior.confidence) {
+          prior.confidence = rn.confidence;
+        }
+      } else {
+        mergedNodesById.set(conceptId, {
+          ...rn,
+          id: conceptId,
+          label,
+          canonicalName: regEntry?.canonicalName || rn.canonicalName || label,
+          aliases: regEntry?.aliases || rn.aliases || [],
+          keywords: Array.isArray(rn.keywords) ? [...rn.keywords] : [],
+          evidenceIds: remappedNodeEvIds,
+          sourceMaterialId: rn.sourceMaterialId || chunk.sourceMaterialId,
+          sourceMaterialIds: regEntry?.sourceMaterialIds,
+          masteryScore: existingNode?.masteryScore ?? rn.masteryScore,
+          relatedStudyGuideSectionIndex:
+            existingNode?.relatedStudyGuideSectionIndex ?? rn.relatedStudyGuideSectionIndex,
+        });
+      }
+    }
+  }
+  const allNodes = Array.from(mergedNodesById.values());
+
+  // Pass 2: remap edges and evidence using chunk-local map first, then global cross-chunk map & registry
+  for (const chunk of params.chunks) {
+    if (!chunk.ok || !chunk.data) continue;
+    const localRemap = chunkRemaps.get(chunk.chunkIndex) || new Map<string, string>();
+    const evRemap = chunkEvidenceRemaps.get(chunk.chunkIndex) || new Map<string, string>();
+    const resolveEndpoint = (ref: string): string => {
+      const trimmed = String(ref || '').trim();
+      if (!trimmed) return '';
+      if (localRemap.has(trimmed)) return localRemap.get(trimmed)!;
+      if (globalRemap.has(trimmed)) return globalRemap.get(trimmed)!;
+      if (registry.getEntry(trimmed)) return trimmed;
+      const byName = registry.resolve(trimmed);
+      return byName || trimmed;
+    };
+
+    const rawEdges = Array.isArray(chunk.data.edges) ? chunk.data.edges : [];
+    for (const re of rawEdges) {
+      if (!re) continue;
+      allEdges.push({
+        ...re,
+        from: resolveEndpoint(re.from),
+        to: resolveEndpoint(re.to),
+        evidenceIds: Array.isArray(re.evidenceIds)
+          ? re.evidenceIds.map((eid) => evRemap.get(eid) || eid)
+          : re.evidenceIds,
+      });
+    }
+
+    const rawEvidence = Array.isArray(chunk.data.evidence) ? chunk.data.evidence : [];
+    for (let eIdx = 0; eIdx < rawEvidence.length; eIdx++) {
+      const ev = rawEvidence[eIdx];
+      if (!ev) continue;
+      const rawEvId = typeof ev.id === 'string' && ev.id.trim() ? ev.id.trim() : `ev_c${chunk.chunkIndex}_${eIdx + 1}`;
+      allEvidence.push({
+        ...ev,
+        id: evRemap.get(rawEvId) || rawEvId,
+        sourceMaterialId: ev.sourceMaterialId || chunk.sourceMaterialId,
+        relatedConceptIds: Array.isArray(ev.relatedConceptIds)
+          ? ev.relatedConceptIds.map(resolveEndpoint)
+          : undefined,
+      });
+    }
+  }
+
+  const outlines = params.outlines || [];
+  const hierarchyOutlines = convertOutlinesToHierarchyOutlines(outlines);
+  const validation = validateKnowledgeGraphIntegrity(
+    {
+      id: params.existingGraph?.id || `kg_${Date.now()}`,
+      title: params.title,
+      subjectFocus: params.subjectFocus || 'general',
+      nodes: allNodes,
+      edges: allEdges,
+      evidence: allEvidence,
+      hierarchyOutlines,
+      schemaVersion: KG_SCHEMA_VERSION,
+      sourceFingerprint: params.sourceFingerprint,
+      version: (params.existingGraph?.version || 0) + 1,
+      pipelineStage: failedChunkIndices.length > 0 ? 'reconciled' : 'validated',
+      staleArtifacts: { studyGuide: false, questions: false, mindMap: false },
+      modelId: params.modelId,
+      isLocalFallback: false,
+    },
+    { validMaterialIds: params.validMaterialIds }
+  );
+
+  const unresolvedConceptMatches = registry
+    .getUnresolvedCases()
+    .map((d) => `"${d.input}" (kandidat: ${(d.candidates || []).join(', ')})`);
+
+  const coverageAudit = auditKnowledgeGraphCoverage(
+    validation.graph,
+    outlines,
+    params.rawSourceSample || ''
+  );
+  coverageAudit.sourceChunksProcessed = params.chunks.length;
+  coverageAudit.sourceChunksExtracted = extractedChunkCount;
+  coverageAudit.unresolvedChunksCount = failedChunkIndices.length;
+  coverageAudit.unresolvedConceptMatches =
+    unresolvedConceptMatches.length > 0 ? unresolvedConceptMatches : undefined;
+  coverageAudit.structuralErrors =
+    validation.structuralErrors.length > 0 ? validation.structuralErrors : undefined;
+  coverageAudit.pedagogicalCyclesDetected =
+    validation.pedagogicalCyclesDetected.length > 0
+      ? validation.pedagogicalCyclesDetected
+      : undefined;
+  coverageAudit.provenanceAnomalies = Array.from(
+    new Set([
+      ...(coverageAudit.provenanceAnomalies || []),
+      ...validation.provenanceAnomalies,
+    ])
+  );
+  if (failedChunkIndices.length > 0 && coverageAudit.overallStatus === 'pass') {
+    coverageAudit.overallStatus = 'pass_with_warnings';
+    coverageAudit.notes = `${extractedChunkCount}/${params.chunks.length} segmen berhasil diekstrak; ${failedChunkIndices.length} segmen gagal dan dapat dicoba ulang secara inkremental.`;
+  }
+
+  validation.graph.coverageAudit = coverageAudit;
+
+  return {
+    graph: validation.graph,
+    unresolvedConceptMatches,
+    failedChunkIndices,
+    warnings: validation.warnings,
+  };
+}
+
+/**
+ * Binds Study Guide sections explicitly to canonical Knowledge Graph nodes.
+ * Prefers explicit AI-provided conceptIds (validated or alias-resolved via ConceptIdentityRegistry)
+ * and falls back to label/keyword/chapter matching only when explicit IDs are absent.
+ */
+export function bindStudyGuideSectionsToGraph(
+  sections: StudyGuideSection[],
+  kg: KnowledgeGraphData
+): StudyGuideSection[] {
+  if (!kg?.nodes || kg.nodes.length === 0) {
+    return sections.map((sec, idx) => ({
+      ...sec,
+      sectionId: sec.sectionId || `sec-${idx + 1}`,
+    }));
+  }
+
+  const nodeById = new Map(kg.nodes.map((n) => [n.id, n]));
+  const registry = ConceptIdentityRegistry.fromGraph(kg);
+
+  const bound = sections.map((sec, idx) => {
+    const sectionId = sec.sectionId || `sec-${idx + 1}`;
+    const explicitResolved: KnowledgeNode[] = [];
+    for (const rawCid of sec.conceptIds || []) {
+      const trimmed = String(rawCid || '').trim();
+      if (!trimmed) continue;
+      const direct = nodeById.get(trimmed);
+      if (direct) {
+        explicitResolved.push(direct);
+        continue;
+      }
+      const viaAlias = registry.resolve(trimmed);
+      if (viaAlias && nodeById.has(viaAlias)) {
+        explicitResolved.push(nodeById.get(viaAlias)!);
+      }
+    }
+
+    let matched = explicitResolved;
+    if (matched.length === 0) {
+      const secHay = `${sec.title} ${sec.summary} ${(sec.keyPoints || []).join(' ')}`.toLowerCase();
+      matched = kg.nodes.filter((kn) => {
+        const knLower = kn.label.toLowerCase();
+        const canonLower = (kn.canonicalName || '').toLowerCase();
+        return (
+          (knLower.length >= 3 && secHay.includes(knLower)) ||
+          (canonLower.length >= 3 && secHay.includes(canonLower)) ||
+          (kn.aliases || []).some((al) => al.length >= 3 && secHay.includes(al.toLowerCase())) ||
+          kn.keywords.some((kw) => kw.length >= 4 && secHay.includes(kw.toLowerCase())) ||
+          (kn.chapterTitle && sec.title.toLowerCase().includes(kn.chapterTitle.toLowerCase()))
+        );
+      });
+    }
+
+    const uniqueMatched = Array.from(new Map(matched.map((m) => [m.id, m])).values());
+    if (uniqueMatched.length === 0) {
+      return { ...sec, sectionId };
+    }
+
+    const conceptIds = uniqueMatched.map((m) => m.id);
+    const prereqIds = Array.from(
+      new Set(
+        uniqueMatched.flatMap((m) => findPrerequisiteAncestors(kg, m.id, 2).map((a) => a.id))
+      )
+    );
+    const explicitEvIds = (sec.evidenceIds || []).filter((eid) =>
+      kg.evidence.some((e) => e.id === eid)
+    );
+    const evidenceIds = Array.from(
+      new Set([...explicitEvIds, ...uniqueMatched.flatMap((m) => m.evidenceIds)])
+    );
+    const sourceMaterialIds = Array.from(
+      new Set([
+        ...(sec.sourceMaterialIds || []),
+        ...(sec.sourceMaterialId ? [sec.sourceMaterialId] : []),
+        ...uniqueMatched.flatMap((m) => [
+          ...(m.sourceMaterialIds || []),
+          ...(m.sourceMaterialId ? [m.sourceMaterialId] : []),
+        ]),
+      ])
+    );
+
+    uniqueMatched.forEach((m) => {
+      m.relatedStudyGuideSectionIndex = idx;
+    });
+
+    return {
+      ...sec,
+      sectionId,
+      conceptIds,
+      prerequisiteIds: prereqIds,
+      evidenceIds,
+      sourceMaterialIds: sourceMaterialIds.length > 0 ? sourceMaterialIds : undefined,
+      sourceMaterialId: sec.sourceMaterialId || (sourceMaterialIds.length === 1 ? sourceMaterialIds[0] : undefined),
+    };
+  });
+
+  // Compute relatedSectionIds for sections sharing concepts or prerequisites
+  for (let i = 0; i < bound.length; i++) {
+    const mine = new Set([...(bound[i].conceptIds || []), ...(bound[i].prerequisiteIds || [])]);
+    if (mine.size === 0) continue;
+    const related: string[] = [];
+    for (let j = 0; j < bound.length; j++) {
+      if (i === j || !bound[j].sectionId) continue;
+      const theirs = bound[j].conceptIds || [];
+      if (theirs.some((cid) => mine.has(cid))) {
+        related.push(bound[j].sectionId!);
+      }
+    }
+    if (related.length > 0) {
+      bound[i].relatedSectionIds = related;
+    }
+  }
+
+  return bound;
+}
+
+/**
+ * Safely migrates legacy (schemaVersion < 2 or unversioned) Knowledge Graphs to v2,
+ * preserving recoverable data and checking sourceFingerprint staleness.
+ */
+export function migrateKnowledgeGraphSchema(
+  rawGraph: Partial<KnowledgeGraphData>,
+  studySet?: Pick<StudySet, 'title' | 'promptTopic' | 'materials'>
+): KnowledgeGraphData {
+  const prevSchema = typeof rawGraph.schemaVersion === 'number' ? rawGraph.schemaVersion : 1;
+  const migratedFrom =
+    prevSchema < KG_SCHEMA_VERSION ? prevSchema : rawGraph.migratedFromSchemaVersion;
+
+  const validMaterialIds = studySet?.materials?.map((m) => m.id);
+  const { graph } = validateKnowledgeGraphIntegrity(
+    {
+      ...rawGraph,
+      schemaVersion: KG_SCHEMA_VERSION,
+      migratedFromSchemaVersion: migratedFrom,
+      version: typeof rawGraph.version === 'number' && rawGraph.version >= 1 ? rawGraph.version : 1,
+    },
+    { validMaterialIds }
+  );
+
+  if (studySet) {
+    const currentFingerprint = computeCanonicalMaterialFingerprint(studySet);
+    if (graph.sourceFingerprint && graph.sourceFingerprint !== currentFingerprint) {
+      graph.staleArtifacts = {
+        ...graph.staleArtifacts,
+        studyGuide: true,
+        questions: true,
+        mindMap: true,
+      };
+    } else if (!graph.sourceFingerprint) {
+      graph.sourceFingerprint = currentFingerprint;
+    }
+  }
+
+  return graph;
+}
+
+/**
+ * Validates cross-artifact consistency across:
+ * Canonical Knowledge Graph <-> Study Guide <-> Concept/Mind Map <-> Question Bank.
+ * Detects orphaned concepts, dangling question targets, ungrounded sources, and obsolete versions.
+ */
+export function validateCrossArtifactConsistency(studySet: StudySet): CrossArtifactConsistencyAudit {
+  const kg = studySet.knowledgeGraph;
+  const guide = studySet.studyGuide;
+  const questions = studySet.questions || [];
+  const mindMap = studySet.mindMap;
+  const materials = studySet.materials || [];
+  const validMaterialIds = new Set(materials.map((m) => m.id));
+
+  const unmappedGraphConcepts: string[] = [];
+  const danglingGuideConcepts: string[] = [];
+  const danglingConceptIdsInStudyGuide: string[] = [];
+  const danglingQuestionConcepts: string[] = [];
+  const danglingConceptIdsInQuestions: string[] = [];
+  const unsupportedQuestionSources: string[] = [];
+  const unsupportedSourceMaterialIds: string[] = [];
+  const unsupportedRelationships: string[] = [];
+  const mindMapDivergentEdges: string[] = [];
+  const orphanedEvidenceIds: string[] = [];
+  const staleArtifactsDetected: string[] = [];
+  const staleArtifacts: string[] = [];
+
+  if (!kg || !Array.isArray(kg.nodes) || kg.nodes.length === 0) {
+    return {
+      overallStatus: 'failed',
+      isValid: false,
+      auditedAt: Date.now(),
+      unmappedGraphConcepts: [],
+      danglingGuideConcepts: [],
+      danglingConceptIdsInStudyGuide: [],
+      danglingQuestionConcepts: [],
+      danglingConceptIdsInQuestions: [],
+      unsupportedQuestionSources: [],
+      unsupportedSourceMaterialIds: [],
+      unsupportedRelationships: [],
+      mindMapDivergentEdges: [],
+      orphanedEvidenceIds: [],
+      staleArtifactsDetected: ['Knowledge Graph belum dibuat.'],
+      staleArtifacts: ['knowledgeGraph'],
+      warnings: ['Knowledge Graph belum dibuat.'],
+      summary: 'Knowledge Graph kosong atau belum diinisialisasi.',
+    };
+  }
+
+  const kgNodeIds = new Set(kg.nodes.map((n) => n.id));
+  const kgEdgeKeys = new Set(kg.edges.map((e) => `${e.from}|${e.to}|${e.relationType}`));
+  const referencedEvidenceIds = new Set<string>();
+
+  // Check concepts in graph vs Study Guide
+  const guideReferencedConceptIds = new Set<string>();
+  if (guide?.sections && guide.sections.length > 0) {
+    guide.sections.forEach((sec, idx) => {
+      for (const cid of sec.conceptIds || []) {
+        if (!kgNodeIds.has(cid)) {
+          danglingConceptIdsInStudyGuide.push(cid);
+          danglingGuideConcepts.push(
+            `Bagian Panduan #${idx + 1} ("${sec.title}") merujuk conceptId tidak valid: "${cid}"`
+          );
+        } else {
+          guideReferencedConceptIds.add(cid);
+        }
+      }
+      for (const eid of sec.evidenceIds || []) {
+        referencedEvidenceIds.add(eid);
+      }
+    });
+
+    // Find concepts in graph absent from Study Guide
+    for (const node of kg.nodes) {
+      if (node.layer === 'conceptual' && !guideReferencedConceptIds.has(node.id)) {
+        const mentioned = guide.sections.some(
+          (s) =>
+            s.title.toLowerCase().includes(node.label.toLowerCase()) ||
+            s.keyPoints.some((kp) => kp.toLowerCase().includes(node.label.toLowerCase()))
+        );
+        if (!mentioned) {
+          unmappedGraphConcepts.push(
+            `Simpul [${node.id}] "${node.label}" belum tercakup dalam Bab Panduan Belajar.`
+          );
+        }
+      }
+    }
+  }
+
+  // Check Question Bank mapping & source attribution
+  let hasStaleQuestionVersion = false;
+  for (const q of questions) {
+    for (const cid of q.targetConceptIds || []) {
+      if (!kgNodeIds.has(cid)) {
+        danglingConceptIdsInQuestions.push(cid);
+        danglingQuestionConcepts.push(
+          `Soal "${q.question.slice(0, 40)}..." menguji conceptId tidak valid: "${cid}"`
+        );
+      }
+    }
+    for (const eid of q.evidenceIds || []) {
+      referencedEvidenceIds.add(eid);
+    }
+    if (q.sourceMaterialId && validMaterialIds.size > 0 && !validMaterialIds.has(q.sourceMaterialId)) {
+      unsupportedSourceMaterialIds.push(q.sourceMaterialId);
+      unsupportedQuestionSources.push(
+        `Soal "${q.question.slice(0, 40)}..." merujuk materi sumber tidak dikenal: "${q.sourceMaterialId}"`
+      );
+    }
+    if (
+      typeof q.graphVersion === 'number' &&
+      typeof kg.version === 'number' &&
+      q.graphVersion < kg.version
+    ) {
+      hasStaleQuestionVersion = true;
+    }
+  }
+
+  // Check MindMap projection fidelity
+  if (mindMap?.edges) {
+    for (const me of mindMap.edges) {
+      const rel = me.relationType || 'RELATED_TO';
+      const key = `${me.from}|${me.to}|${rel}`;
+      if (!kgEdgeKeys.has(key)) {
+        mindMapDivergentEdges.push(
+          `Garis MindMap "${me.from}" -> "${me.to}" (${rel}) tidak ditemukan di Canonical Graph.`
+        );
+      }
+    }
+  }
+
+  // Check relationships lacking supporting evidence (causal/derivation claims marked direct)
+  for (const edge of kg.edges) {
+    if (
+      (edge.relationType === 'CAUSES' || edge.relationType === 'DERIVED_FROM') &&
+      edge.extractionMethod === 'direct' &&
+      !edge.sourceExcerpt &&
+      (!edge.evidenceIds || edge.evidenceIds.length === 0)
+    ) {
+      unsupportedRelationships.push(`${edge.from} --[${edge.relationType}]--> ${edge.to}`);
+    }
+  }
+
+  // Check orphaned evidence
+  const nodeEdgeEvidenceIds = new Set<string>();
+  kg.nodes.forEach((n) => (n.evidenceIds || []).forEach((e) => nodeEdgeEvidenceIds.add(e)));
+  kg.edges.forEach((e) => (e.evidenceIds || []).forEach((ev) => nodeEdgeEvidenceIds.add(ev)));
+  for (const ev of kg.evidence || []) {
+    if (!nodeEdgeEvidenceIds.has(ev.id) && !referencedEvidenceIds.has(ev.id)) {
+      orphanedEvidenceIds.push(ev.id);
+    }
+  }
+
+  // Check live fingerprint staleness
+  const liveFingerprint = computeCanonicalMaterialFingerprint(studySet);
+  if (kg.sourceFingerprint && kg.sourceFingerprint !== liveFingerprint) {
+    staleArtifacts.push('knowledgeGraph');
+    staleArtifactsDetected.push(
+      'Sidik jari materi berubah: Knowledge Graph usang terhadap versi sumber terbaru.'
+    );
+  }
+
+  // Check staleness flags & artifact versions
+  const guideVersionStale = Boolean(
+    guide &&
+      ((typeof guide.graphVersion === 'number' &&
+        typeof kg.version === 'number' &&
+        guide.graphVersion !== kg.version) ||
+        (guide.graphId && guide.graphId !== kg.id) ||
+        (kg.sourceFingerprint &&
+          guide.materialFingerprint &&
+          guide.materialFingerprint !== kg.sourceFingerprint))
+  );
+  if (kg.staleArtifacts?.studyGuide || guideVersionStale) {
+    staleArtifacts.push('studyGuide');
+    staleArtifactsDetected.push('Panduan Belajar usang terhadap versi materi/Knowledge Graph terbaru.');
+  }
+
+  if (kg.staleArtifacts?.questions || hasStaleQuestionVersion) {
+    staleArtifacts.push('questions');
+    staleArtifactsDetected.push('Bank Soal usang terhadap versi materi/Knowledge Graph terbaru.');
+  }
+
+  const mindMapVersionStale = Boolean(
+    mindMap &&
+      ((mindMap.kgGraphId && mindMap.kgGraphId !== kg.id) ||
+        (typeof mindMap.graphVersion === 'number' &&
+          typeof kg.version === 'number' &&
+          mindMap.graphVersion !== kg.version))
+  );
+  if (kg.staleArtifacts?.mindMap || mindMapVersionStale) {
+    staleArtifacts.push('mindMap');
+    staleArtifactsDetected.push('Mind Map usang terhadap versi materi/Knowledge Graph terbaru.');
+  }
+
+  let overallStatus: CrossArtifactConsistencyAudit['overallStatus'] = 'pass';
+  if (
+    danglingGuideConcepts.length > 0 ||
+    danglingQuestionConcepts.length > 0 ||
+    unsupportedQuestionSources.length > 0
+  ) {
+    overallStatus = 'needs_reconciliation';
+  } else if (
+    unmappedGraphConcepts.length > 3 ||
+    mindMapDivergentEdges.length > 2 ||
+    staleArtifactsDetected.length > 0 ||
+    unsupportedRelationships.length > 0
+  ) {
+    overallStatus = 'pass_with_warnings';
+  }
+
+  const isValid = overallStatus === 'pass' || overallStatus === 'pass_with_warnings';
+  const warnings = [
+    ...staleArtifactsDetected,
+    ...danglingGuideConcepts,
+    ...danglingQuestionConcepts,
+    ...unsupportedQuestionSources,
+    ...mindMapDivergentEdges,
+    ...unmappedGraphConcepts,
+  ];
+
+  return {
+    overallStatus,
+    isValid,
+    auditedAt: Date.now(),
+    unmappedGraphConcepts: unmappedGraphConcepts.slice(0, 10),
+    danglingGuideConcepts: danglingGuideConcepts.slice(0, 8),
+    danglingConceptIdsInStudyGuide: Array.from(new Set(danglingConceptIdsInStudyGuide)),
+    danglingQuestionConcepts: danglingQuestionConcepts.slice(0, 8),
+    danglingConceptIdsInQuestions: Array.from(new Set(danglingConceptIdsInQuestions)),
+    unsupportedQuestionSources: unsupportedQuestionSources.slice(0, 8),
+    unsupportedSourceMaterialIds: Array.from(new Set(unsupportedSourceMaterialIds)),
+    unsupportedRelationships: unsupportedRelationships.slice(0, 8),
+    mindMapDivergentEdges: mindMapDivergentEdges.slice(0, 8),
+    orphanedEvidenceIds: orphanedEvidenceIds.slice(0, 10),
+    staleArtifactsDetected,
+    staleArtifacts: Array.from(new Set(staleArtifacts)),
+    warnings,
+    summary:
+      overallStatus === 'pass'
+        ? 'Konsistensi lintas artefak valid: Panduan Belajar, Mind Map, dan Bank Soal tersinkronisasi penuh dengan Canonical Knowledge Graph.'
+        : overallStatus === 'pass_with_warnings'
+        ? `Terdapat ${unmappedGraphConcepts.length} simpul belum dipetakan atau ${staleArtifactsDetected.length} artefak yang berpotensi usang.`
+        : `Ditemukan ketidakkonsistenan referensi konsep atau sumber (${danglingGuideConcepts.length} di panduan, ${danglingQuestionConcepts.length} di soal, ${unsupportedQuestionSources.length} sumber tidak dikenal).`,
+  };
 }

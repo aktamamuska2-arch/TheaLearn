@@ -8,6 +8,7 @@ import {
   saveMaterialBinary,
 } from './nativeBinaryStore';
 import { buildDocumentHierarchy, saveDocumentHierarchy } from './documentHierarchy';
+import { migrateKnowledgeGraphSchema } from './knowledgeGraph';
 
 interface ZipBinaryManifestEntry {
   materialId: string;
@@ -359,7 +360,13 @@ export function parseImportedStudySetJson(rawJson: string): StudySet {
     flashcards: Array.isArray(candidate.flashcards) ? candidate.flashcards : [],
     studyGuide: candidate.studyGuide ?? null,
     mindMap: candidate.mindMap ?? null,
-    knowledgeGraph: candidate.knowledgeGraph ?? null,
+    knowledgeGraph: candidate.knowledgeGraph
+      ? migrateKnowledgeGraphSchema(candidate.knowledgeGraph, {
+          title: candidate.title,
+          promptTopic: typeof candidate.promptTopic === 'string' ? candidate.promptTopic : '',
+          materials: Array.isArray(candidate.materials) ? candidate.materials : [],
+        })
+      : null,
     mistakes: Array.isArray(candidate.mistakes)
       ? (candidate.mistakes as MistakeRecord[]).map((m) =>
           m?.question?.auditSummary

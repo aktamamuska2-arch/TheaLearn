@@ -1,5 +1,13 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { AiProvider, ApiKeySlot, CoarenaModel, SlotModelOverrides, UiLanguage } from '../types';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AiProvider,
+  ApiKeySlot,
+  CoarenaModel,
+  CustomApiFormat,
+  CustomRateLimits,
+  SlotModelOverrides,
+  UiLanguage,
+} from '../types';
 import { SIX_AGENT_ROLES, DEFAULT_SLOT_MODEL_OVERRIDES } from '../constants/agentRoles';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 import {
@@ -8,6 +16,7 @@ import {
   ParseApiKeysResult,
 } from '../utils/apiKeyParser';
 import {
+  buildProviderRequestHeaders,
   detectProviderFromApiKey,
   GEMINI_DEFAULT_MODEL,
   GEMINI_RECOMMENDED_MODELS,
@@ -21,10 +30,28 @@ import {
   isLikelyGroqModel,
   resolveSlotProvider,
 } from '../utils/aiProvider';
+import {
+  CUSTOM_PROVIDER_PRESETS,
+  detectCustomApiFormat,
+  getResolvedCustomEndpointPreview,
+  normalizeCustomBaseUrl,
+  syncCustomConfigToSlots,
+  validateCustomBaseUrlSyntax,
+} from '../utils/customProvider';
 import { clearSlotModelCooldowns } from '../utils/modelHealth';
 import {
+  formatDelaySeconds,
+  getCustomSlotRateSnapshot,
+  resetCustomRateDailyUsage,
+  sanitizeCustomRateLimits,
+  serializeCustomRateLimits,
+} from '../utils/customRateLimiter';
+import {
+  CustomRateLimitsSection,
+  SlotCustomRateLimitsToggle,
+} from './CustomRateLimitsPanel';
+import {
   AlertTriangle,
-  ArrowRight,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -33,12 +60,15 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Link2,
   RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
+  Unlink,
   X,
   Zap,
 } from 'lucide-react';
@@ -60,6 +90,7 @@ interface ApiKeyManagerModalProps {
   onResetAllExhausted: () => void;
   onSelectModel: (modelId: string) => void;
   onUpdateSlotModelOverride?: (slotIndex: number, modelId: string) => void;
+  onUpdateAllSlotModelOverrides?: (overrides: SlotModelOverrides) => void;
   onApplyOptimalPreset?: () => void;
   onRefreshModels: () => void;
 }
@@ -81,6 +112,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   onResetAllExhausted,
   onSelectModel,
   onUpdateSlotModelOverride,
+  onUpdateAllSlotModelOverrides,
   onApplyOptimalPreset,
   onRefreshModels,
 }) => {
@@ -88,6 +120,21 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const [modelQuery, setModelQuery] = useState('');
   const [testingSlot, setTestingSlot] = useState<number | null>(null);
   const [testMessage, setTestMessage] = useState<string | null>(null);
+
+  // Custom Mode (OpenAI & Anthropic compatible) state
+  const [providerMode, setProviderMode] = useState<'standard' | 'custom'>('standard');
+  const [autoSyncCustom, setAutoSyncCustom] = useState(true);
+  const [customBaseUrl, setCustomBaseUrl] = useState('');
+  const [customApiFormat, setCustomApiFormat] = useState<CustomApiFormat>('openai');
+  const [customModel, setCustomModel] = useState('');
+  const [formatManuallyChosen, setFormatManuallyChosen] = useState(false);
+  const [formatAutoDetected, setFormatAutoDetected] = useState(false);
+  const [customRateLimits, setCustomRateLimits] = useState<CustomRateLimits>({});
+  const [isAdvancedOpen, setIsAdvancedOpen] = useState(false);
+  const [openSlotAdvanced, setOpenSlotAdvanced] = useState<Record<number, boolean>>({});
+  const [rateCounterVersion, setRateCounterVersion] = useState(0);
+  const wasOpenRef = useRef(false);
+  const slotKeyInputRefs = useRef<Record<number, HTMLInputElement | null>>({});
 
   // Auto-Detect from Notes (Bulk Input) state
   const [batchInput, setBatchInput] = useState('');
@@ -108,6 +155,56 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const isId = uiLang === 'id';
+
+  const pickSeedCustomSlot = (list: ApiKeySlot[]): ApiKeySlot | undefined => {
+    const active = list.find((s) => s.slotIndex === activeSlotIndex);
+    if (active && resolveSlotProvider(active) === 'custom' && (active.customBaseUrl || active.customModel)) {
+      return active;
+    }
+    return (
+      list.find((s) => resolveSlotProvider(s) === 'custom' && (s.customBaseUrl || s.customModel)) ||
+      (active && resolveSlotProvider(active) === 'custom' ? active : undefined) ||
+      list.find((s) => resolveSlotProvider(s) === 'custom')
+    );
+  };
+
+  // Hydrate Custom Mode controls once each time the modal opens
+  useEffect(() => {
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
+    const customSlots = slots.filter((s) => resolveSlotProvider(s) === 'custom');
+    const seed = pickSeedCustomSlot(slots);
+    setIsAdvancedOpen(false);
+    setOpenSlotAdvanced({});
+    if (customSlots.length > 0 && seed) {
+      setProviderMode('custom');
+      setIsBatchOpen(false);
+      const inferredFmt = detectCustomApiFormat(seed.customBaseUrl, seed.customModel, seed.apiKey);
+      setCustomBaseUrl(seed.customBaseUrl || '');
+      setCustomApiFormat(seed.customApiFormat || inferredFmt);
+      setCustomModel(seed.customModel ?? slotModelOverrides[seed.slotIndex] ?? '');
+      setCustomRateLimits(sanitizeCustomRateLimits(seed.customRateLimits) ?? {});
+      setFormatManuallyChosen(Boolean(seed.customApiFormat && seed.customApiFormat !== inferredFmt));
+      setFormatAutoDetected(false);
+
+      const signatures = new Set(
+        slots.map((s) =>
+          `${resolveSlotProvider(s)}::${(s.customBaseUrl || '').trim()}::${s.customApiFormat || 'openai'}::${(s.customModel || '').trim()}::${serializeCustomRateLimits(s.customRateLimits)}`
+        )
+      );
+      setAutoSyncCustom(signatures.size <= 1);
+    } else {
+      setProviderMode('standard');
+      setIsBatchOpen(true);
+      setAutoSyncCustom(true);
+      setCustomRateLimits({});
+    }
+  }, [isOpen, slots, activeSlotIndex, slotModelOverrides]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -139,7 +236,199 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     return extractApiKeysFromText(batchInput);
   }, [batchInput]);
 
+  const customDatalistModels = useMemo(() => {
+    const ids = new Set<string>();
+    for (const m of availableModels) {
+      if (m.provider === 'custom' && m.id.trim()) {
+        ids.add(m.id.trim());
+      }
+    }
+    const matchingPreset = CUSTOM_PROVIDER_PRESETS.find(
+      (p) => normalizeCustomBaseUrl(p.baseUrl, p.apiFormat) === normalizeCustomBaseUrl(customBaseUrl, customApiFormat)
+    );
+    if (matchingPreset) {
+      ids.add(matchingPreset.defaultModel);
+    }
+    return Array.from(ids);
+  }, [availableModels, customBaseUrl, customApiFormat]);
+
   if (!isOpen) return null;
+
+  const isCustomMode = providerMode === 'custom';
+
+  const commitSlotUpdates = (nextSlots: ApiKeySlot[], nextOverrides: SlotModelOverrides) => {
+    if (onUpdateAllSlots) {
+      onUpdateAllSlots(nextSlots);
+    } else {
+      for (const s of nextSlots) {
+        onUpdateSlot(s.slotIndex, {
+          provider: s.provider,
+          customBaseUrl: s.customBaseUrl,
+          customApiFormat: s.customApiFormat,
+          customModel: s.customModel,
+          customRateLimits: s.customRateLimits,
+        });
+      }
+    }
+    if (onUpdateAllSlotModelOverrides) {
+      onUpdateAllSlotModelOverrides(nextOverrides);
+    } else if (onUpdateSlotModelOverride) {
+      for (const [k, v] of Object.entries(nextOverrides)) {
+        onUpdateSlotModelOverride(Number(k), v);
+      }
+    }
+  };
+
+  const applyCustomConfig = (
+    patch: Partial<{
+      baseUrl: string;
+      apiFormat: CustomApiFormat;
+      model: string;
+      rateLimits: CustomRateLimits;
+    }>,
+    options?: {
+      forceSyncAll?: boolean;
+      targetSlotIndex?: number;
+      allowAutoDetect?: boolean;
+      markFormatManual?: boolean;
+    }
+  ) => {
+    const nextBaseUrl = patch.baseUrl !== undefined ? patch.baseUrl : customBaseUrl;
+    const nextModel = patch.model !== undefined ? patch.model : customModel;
+    const nextRateLimits = patch.rateLimits !== undefined ? patch.rateLimits : customRateLimits;
+    const isManual = options?.markFormatManual ? true : formatManuallyChosen;
+    let nextFormat = patch.apiFormat !== undefined ? patch.apiFormat : customApiFormat;
+
+    if (options?.markFormatManual) {
+      setFormatManuallyChosen(true);
+      setFormatAutoDetected(false);
+    } else if (options?.allowAutoDetect && !isManual && (nextBaseUrl.trim() || nextModel.trim())) {
+      const inferred = detectCustomApiFormat(nextBaseUrl, nextModel);
+      if (inferred !== nextFormat) {
+        nextFormat = inferred;
+      }
+      setFormatAutoDetected(true);
+    }
+
+    const syncAll = options?.forceSyncAll ?? autoSyncCustom;
+    if (syncAll || typeof options?.targetSlotIndex !== 'number') {
+      setCustomBaseUrl(nextBaseUrl);
+      setCustomApiFormat(nextFormat);
+      setCustomModel(nextModel);
+      if (patch.rateLimits !== undefined) {
+        setCustomRateLimits(nextRateLimits);
+      }
+    }
+
+    if (syncAll) {
+      const synced = syncCustomConfigToSlots(slots, slotModelOverrides, {
+        baseUrl: nextBaseUrl,
+        apiFormat: nextFormat,
+        model: nextModel,
+        rateLimits: nextRateLimits,
+      });
+      commitSlotUpdates(synced.slots, synced.overrides);
+      onSelectModel(nextModel.trim());
+    } else if (typeof options?.targetSlotIndex === 'number') {
+      const synced = syncCustomConfigToSlots(
+        slots,
+        slotModelOverrides,
+        {
+          baseUrl: nextBaseUrl,
+          apiFormat: nextFormat,
+          model: nextModel,
+          ...(patch.rateLimits !== undefined ? { rateLimits: nextRateLimits } : {}),
+        },
+        { targetSlotIndices: [options.targetSlotIndex] }
+      );
+      commitSlotUpdates(synced.slots, synced.overrides);
+      if (options.targetSlotIndex === activeSlotIndex) {
+        onSelectModel(nextModel.trim());
+      }
+    }
+  };
+
+  const handleSelectMode = (nextMode: 'standard' | 'custom') => {
+    setProviderMode(nextMode);
+    if (nextMode === 'custom') {
+      setIsBatchOpen(false);
+      const seed = pickSeedCustomSlot(slots);
+      const nextUrl = seed?.customBaseUrl ?? customBaseUrl;
+      const nextModel = seed?.customModel ?? customModel;
+      const nextFmt =
+        seed?.customApiFormat ??
+        (nextUrl || nextModel ? detectCustomApiFormat(nextUrl, nextModel, seed?.apiKey) : customApiFormat);
+      const nextLimits =
+        sanitizeCustomRateLimits(seed?.customRateLimits) ??
+        sanitizeCustomRateLimits(customRateLimits) ??
+        {};
+      setCustomBaseUrl(nextUrl);
+      setCustomApiFormat(nextFmt);
+      setCustomModel(nextModel);
+      setCustomRateLimits(nextLimits);
+
+      // Immediately tag slots as custom when no filled standard keys would be affected
+      const hasFilledStandardKey = slots.some(
+        (s) => s.apiKey.trim().length > 0 && resolveSlotProvider(s) !== 'custom'
+      );
+      if (!hasFilledStandardKey && autoSyncCustom) {
+        const synced = syncCustomConfigToSlots(slots, slotModelOverrides, {
+          baseUrl: nextUrl,
+          apiFormat: nextFmt,
+          model: nextModel,
+          rateLimits: nextLimits,
+        });
+        commitSlotUpdates(synced.slots, synced.overrides);
+        if (nextModel.trim()) {
+          onSelectModel(nextModel.trim());
+        }
+      }
+    } else {
+      setIsBatchOpen(true);
+      // Cleanly revert empty custom slots back to default provider when returning to Standard mode
+      const hasEmptyCustom = slots.some((s) => !s.apiKey.trim() && s.provider === 'custom');
+      if (hasEmptyCustom) {
+        const nextSlots = slots.map((s) =>
+          !s.apiKey.trim() && s.provider === 'custom' ? { ...s, provider: undefined } : s
+        );
+        commitSlotUpdates(nextSlots, slotModelOverrides);
+      }
+    }
+  };
+
+  const handleToggleAutoSync = () => {
+    const next = !autoSyncCustom;
+    setAutoSyncCustom(next);
+    if (next) {
+      const seed = pickSeedCustomSlot(slots);
+      const nextUrl = customBaseUrl.trim() || seed?.customBaseUrl || '';
+      const nextModel = customModel.trim() || seed?.customModel || '';
+      const nextFmt = customBaseUrl.trim()
+        ? customApiFormat
+        : seed?.customApiFormat || detectCustomApiFormat(nextUrl, nextModel);
+      const nextLimits =
+        sanitizeCustomRateLimits(customRateLimits) ??
+        sanitizeCustomRateLimits(seed?.customRateLimits) ??
+        {};
+      setCustomBaseUrl(nextUrl);
+      setCustomApiFormat(nextFmt);
+      setCustomModel(nextModel);
+      setCustomRateLimits(nextLimits);
+      const synced = syncCustomConfigToSlots(slots, slotModelOverrides, {
+        baseUrl: nextUrl,
+        apiFormat: nextFmt,
+        model: nextModel,
+        rateLimits: nextLimits,
+      });
+      commitSlotUpdates(synced.slots, synced.overrides);
+      onSelectModel(nextModel.trim());
+      setTestMessage(
+        isId
+          ? 'Sinkronisasi 6 slot aktif: Base URL, format, model, dan batas laju disamakan. API key tiap slot tetap tidak berubah.'
+          : '6-slot sync enabled: Base URL, format, model, and rate limits aligned. Every slot API key stays untouched.'
+      );
+    }
+  };
 
   const filteredModels = availableModels.filter((m) =>
     m.id.toLowerCase().includes(modelQuery.toLowerCase())
@@ -149,28 +438,90 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const healthyCount = slots.filter(
     (s) => s.apiKey.trim().length > 0 && (s.status === 'ready' || s.status === 'active')
   ).length;
+  const customUrlCheck = customBaseUrl.trim()
+    ? validateCustomBaseUrlSyntax(customBaseUrl, customApiFormat)
+    : null;
+  const customEndpointPreview = getResolvedCustomEndpointPreview(customBaseUrl, customApiFormat);
+  const activePresetId =
+    CUSTOM_PROVIDER_PRESETS.find(
+      (p) =>
+        p.apiFormat === customApiFormat &&
+        normalizeCustomBaseUrl(p.baseUrl, p.apiFormat) ===
+          normalizeCustomBaseUrl(customBaseUrl, customApiFormat)
+    )?.id ?? null;
+  const hasTestableCustomSlot = slots.some(
+    (s) =>
+      resolveSlotProvider(s) === 'custom' &&
+      s.apiKey.trim().length > 0 &&
+      validateCustomBaseUrlSyntax(s.customBaseUrl || '', s.customApiFormat || 'openai').ok
+  );
+
+  const verifySlotConnection = async (
+    slot: ApiKeySlot
+  ): Promise<{ ok: boolean; status: number; error?: string; viaChatPing?: boolean }> => {
+    const provider = resolveSlotProvider(slot);
+    if (provider === 'custom') {
+      const fmt =
+        slot.customApiFormat || detectCustomApiFormat(slot.customBaseUrl, slot.customModel, slot.apiKey);
+      const check = validateCustomBaseUrlSyntax(slot.customBaseUrl || '', fmt);
+      if (!check.ok) {
+        return { ok: false, status: 400, error: check.error };
+      }
+    }
+
+    const headers = buildProviderRequestHeaders(slot);
+    const res = await fetch('/api/ai/models', { headers });
+    const parsed = await parseJsonResponseSafe<{ error?: { message?: string }; data?: unknown }>(res);
+    if (parsed.isHtml) {
+      return { ok: false, status: parsed.status, error: formatHtmlBackendError('/api/ai/models', parsed.status) };
+    }
+    if (parsed.ok && parsed.data) {
+      return { ok: true, status: res.status };
+    }
+
+    // Some custom OpenAI/Anthropic-compatible gateways omit GET /models (404/405); verify with a tiny chat ping if a model is configured
+    const modelToPing = (slot.customModel || slotModelOverrides[slot.slotIndex] || '').trim();
+    if (provider === 'custom' && (res.status === 404 || res.status === 405) && modelToPing) {
+      const pingRes = await fetch('/api/ai/chat', {
+        method: 'POST',
+        headers: buildProviderRequestHeaders(slot, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          model: modelToPing,
+          messages: [{ role: 'user', content: 'Reply OK' }],
+          max_tokens: 64,
+          temperature: 0,
+        }),
+      });
+      const pingParsed = await parseJsonResponseSafe<{ error?: { message?: string } }>(pingRes);
+      if (pingParsed.ok && !pingParsed.isHtml) {
+        return { ok: true, status: pingRes.status, viaChatPing: true };
+      }
+      return {
+        ok: false,
+        status: pingRes.status,
+        error: pingParsed.data?.error?.message || `HTTP ${pingRes.status}`,
+      };
+    }
+
+    return {
+      ok: false,
+      status: res.status,
+      error: parsed.data?.error?.message || `HTTP ${res.status}`,
+    };
+  };
 
   const handleTestSlot = async (slot: ApiKeySlot): Promise<boolean> => {
     if (!slot.apiKey.trim()) return false;
     const provider = resolveSlotProvider(slot);
-    const providerName = getProviderDisplayName(provider);
+    const providerName =
+      provider === 'custom'
+        ? `Custom (${(slot.customApiFormat || 'openai') === 'anthropic' ? 'Anthropic' : 'OpenAI'})`
+        : getProviderDisplayName(provider);
     setTestingSlot(slot.slotIndex);
     setTestMessage(null);
     try {
-      const res = await fetch('/api/ai/models', {
-        headers: {
-          'x-coarena-key': slot.apiKey.trim(),
-          'x-ai-provider': provider,
-        },
-      });
-      const parsed = await parseJsonResponseSafe<{ error?: { message?: string }; data?: unknown }>(res);
-
-      if (parsed.isHtml) {
-        setTestMessage(formatHtmlBackendError('/api/ai/models', parsed.status));
-        return false;
-      }
-
-      if (parsed.ok && parsed.data) {
+      const result = await verifySlotConnection(slot);
+      if (result.ok) {
         onUpdateSlot(slot.slotIndex, { status: 'active', provider, lastError: undefined });
         onSetActiveSlot(slot.slotIndex);
         if (provider === 'groq' && onUpdateSlotModelOverride) {
@@ -188,17 +539,22 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           if (!isLikelyGeminiModel(selectedModel)) {
             onSelectModel(GEMINI_DEFAULT_MODEL);
           }
+        } else if (provider === 'custom') {
+          const effective = (slot.customModel || slotModelOverrides[slot.slotIndex] || '').trim();
+          if (effective) {
+            onSelectModel(effective);
+          }
         }
         setTestMessage(
           isId
-            ? `Slot ${slot.slotIndex} (${providerName}) terhubung dan diaktifkan.`
-            : `Slot ${slot.slotIndex} (${providerName}) verified and activated.`
+            ? `Slot ${slot.slotIndex} (${providerName}) terhubung${result.viaChatPing ? ' via uji chat' : ''} dan diaktifkan.`
+            : `Slot ${slot.slotIndex} (${providerName}) verified${result.viaChatPing ? ' via chat ping' : ''} and activated.`
         );
         return true;
       } else {
-        const errText = parsed.data?.error?.message || `HTTP ${res.status}`;
+        const errText = result.error || `HTTP ${result.status}`;
         onUpdateSlot(slot.slotIndex, {
-          status: res.status === 401 || res.status === 403 ? 'invalid' : 'exhausted',
+          status: result.status === 400 || result.status === 401 || result.status === 403 ? 'invalid' : 'exhausted',
           lastError: errText,
         });
         setTestMessage(`Slot ${slot.slotIndex}: ${errText}`);
@@ -244,16 +600,9 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
       try {
         const provider = resolveSlotProvider(slot);
-        const res = await fetch('/api/ai/models', {
-          headers: {
-            'x-coarena-key': slot.apiKey.trim(),
-            'x-ai-provider': provider,
-          },
-        });
-        const parsed = await parseJsonResponseSafe<{ error?: { message?: string } }>(res);
+        const result = await verifySlotConnection(slot);
 
-        const isSuccess = parsed.ok && !parsed.isHtml;
-        if (isSuccess) {
+        if (result.ok) {
           passedCount++;
           const nextStatus = firstHealthySlot === null ? 'active' : 'ready';
           if (firstHealthySlot === null) {
@@ -267,8 +616,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           onUpdateSlot(slot.slotIndex, { provider, status: nextStatus, lastError: undefined });
         } else {
           failedCount++;
-          const errText = parsed.data?.error?.message || `HTTP ${res.status}`;
-          const nextStatus = res.status === 401 || res.status === 403 ? 'invalid' : 'exhausted';
+          const errText = result.error || `HTTP ${result.status}`;
+          const nextStatus =
+            result.status === 400 || result.status === 401 || result.status === 403
+              ? 'invalid'
+              : 'exhausted';
           currentSlotsState = currentSlotsState.map((s) =>
             s.slotIndex === slot.slotIndex
               ? { ...s, status: nextStatus, lastError: errText }
@@ -556,34 +908,35 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div className="w-full max-w-4xl max-h-[92vh] overflow-hidden rounded-xl bg-[#17191C] border border-[#272A30] shadow-2xl flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-2.5 sm:p-4">
+      <div className="w-full max-w-5xl max-h-[92vh] overflow-hidden rounded-xl bg-[#17191C] border border-[#272A30] shadow-2xl flex flex-col">
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-[#272A30] bg-[#0B0C0E]">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-[#17191C] border border-[#272A30] flex items-center justify-center text-[#E8A838]">
+        <div className="flex items-center justify-between gap-3 px-4 sm:px-6 py-3.5 sm:py-4 border-b border-[#272A30] bg-[#0B0C0E]">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-[#17191C] border border-[#272A30] flex items-center justify-center text-[#E8A838] shrink-0">
               <KeyRound className="w-4 h-4" />
             </div>
-            <div>
-              <h2 className="text-lg font-display font-semibold text-[#F4F3EF]">
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-display font-semibold text-[#F4F3EF] truncate">
                 {isId
-                  ? 'API Keys Multi-Provider: Coarena + Groq + Google AI Studio (Maks. 6 Slot)'
-                  : 'Multi-Provider API Keys: Coarena + Groq + Google AI Studio (Up to 6 Slots)'}
+                  ? 'API Keys Multi-Provider & Custom Mode (6 Slot)'
+                  : 'Multi-Provider & Custom Mode API Keys (6 Slots)'}
               </h2>
-              <p className="text-xs text-[#94969C]">
+              <p className="text-xs text-[#94969C] truncate tabular-nums">
                 {configuredCount}/6 {isId ? 'slot terisi' : 'configured'} · {healthyCount}{' '}
                 {isId ? 'siap pakai' : 'healthy'} ·{' '}
-                <span className="font-mono text-[#E8A838]">coarena.ai</span> +{' '}
-                <span className="font-mono text-[#34D399]">groq.com</span> +{' '}
-                <span className="font-mono text-[#38BDF8]">Google AI Studio ({GEMINI_DEFAULT_MODEL})</span>
+                <span className="font-mono text-[#E8A838]">Coarena</span> ·{' '}
+                <span className="font-mono text-[#34D399]">Groq</span> ·{' '}
+                <span className="font-mono text-[#38BDF8]">Gemini</span> ·{' '}
+                <span className="font-mono text-[#A5B4FC]">Custom (OpenAI · Anthropic)</span>
                 {serverGroqConfigured && (
                   <span className="text-[#34D399]">
-                    {' '}· {isId ? 'GROQ_API_KEY server aktif' : 'Server GROQ_API_KEY ready'}
+                    {' '}· {isId ? 'GROQ server' : 'GROQ server'}
                   </span>
                 )}
                 {serverGeminiConfigured && (
                   <span className="text-[#38BDF8]">
-                    {' '}· {isId ? 'GEMINI_API_KEY server aktif' : 'Server GEMINI_API_KEY ready'}
+                    {' '}· {isId ? 'GEMINI server' : 'GEMINI server'}
                   </span>
                 )}
               </p>
@@ -592,7 +945,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-2 rounded-lg text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#1E2025] transition-colors"
+            className="p-2 rounded-lg text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#1E2025] transition-colors shrink-0"
             aria-label="Close"
           >
             <X className="w-5 h-5" />
@@ -600,20 +953,49 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="overflow-y-auto p-6 space-y-6">
-          {/* Quick Actions & Failover summary bar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#0E0F11] border border-[#272A30] px-4 py-3 text-xs text-[#D4D3CE]">
-            <p className="leading-relaxed prose-measure">
-              {isId
-                ? `Failover Multi-Provider: campur key Google AI Studio (AQ.... / AIza..., default ${GEMINI_DEFAULT_MODEL}), Coarena (coa_...), dan Groq (gsk_...) di 6 slot agen.`
-                : `Multi-Provider Failover: mix Google AI Studio (AQ.... / AIza..., default ${GEMINI_DEFAULT_MODEL}), Coarena (coa_...), and Groq (gsk_...) keys across 6 slots.`}
-            </p>
+        <div className="overflow-y-auto overflow-x-hidden p-4 sm:p-6 space-y-5">
+          {/* Provider Mode Switch & Quick Actions */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              className="inline-flex max-w-full rounded-lg bg-[#0E0F11] border border-[#272A30] p-1 text-xs"
+              role="tablist"
+              aria-label={isId ? 'Mode provider AI' : 'AI provider mode'}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!isCustomMode}
+                onClick={() => handleSelectMode('standard')}
+                className={`px-2.5 sm:px-3 py-1.5 rounded-md font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  !isCustomMode
+                    ? 'bg-[#1E2025] text-[#F4F3EF] border border-[#343840]'
+                    : 'text-[#94969C] hover:text-[#F4F3EF] border border-transparent'
+                }`}
+              >
+                {isId ? 'Standar' : 'Standard'}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isCustomMode}
+                onClick={() => handleSelectMode('custom')}
+                className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md font-medium transition-colors whitespace-nowrap min-w-0 truncate ${
+                  isCustomMode
+                    ? 'bg-[#1E202B] text-[#A5B4FC] border border-[#818CF8]/45'
+                    : 'text-[#94969C] hover:text-[#F4F3EF] border border-transparent'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Custom (OpenAI · Anthropic)</span>
+              </button>
+            </div>
+
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => handleTestAllSlots()}
                 disabled={isBatchTesting || configuredCount === 0}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-40"
               >
                 <Zap className={`w-3.5 h-3.5 ${isBatchTesting ? 'animate-spin' : ''}`} />
                 {isBatchTesting
@@ -621,8 +1003,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     ? `Menguji (${batchTestProgress?.current || 1}/${batchTestProgress?.total || configuredCount})...`
                     : `Testing (${batchTestProgress?.current || 1}/${batchTestProgress?.total || configuredCount})...`
                   : isId
-                  ? 'Uji Semua Key Sekaligus'
-                  : 'Batch Test All Keys'}
+                  ? 'Uji Semua Key'
+                  : 'Test All Keys'}
               </button>
               <button
                 type="button"
@@ -630,7 +1012,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   clearSlotModelCooldowns();
                   onResetAllExhausted();
                 }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#343840] text-[#E8A838] font-medium transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#343840] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
                 title={isId ? 'Reset status limit slot' : 'Reset exhausted status'}
               >
                 <RotateCcw className="w-3.5 h-3.5" />
@@ -639,10 +1021,312 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </div>
           </div>
 
-          {/* AUTO-DETECT FROM NOTES / BULK PASTE PANEL */}
-          <div className="rounded-xl border border-[#E8A838]/40 bg-[#141518] p-4.5 space-y-3.5 shadow-lg">
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <div className="flex items-center gap-2.5">
+          {/* CUSTOM MODE ENDPOINT SYNC PANEL */}
+          {isCustomMode && (
+            <div className="rounded-xl border border-[#818CF8]/35 bg-[#121318] p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-display font-semibold text-[#F4F3EF]">
+                    {isId ? 'Konfigurasi Endpoint Custom' : 'Custom Endpoint Configuration'}
+                  </h3>
+                  <p className="text-xs text-[#94969C] mt-0.5">
+                    {autoSyncCustom
+                      ? isId
+                        ? 'Ubah Base URL, format, atau model sekali — otomatis diterapkan ke Slot 1–6. API key tetap diisi manual per slot.'
+                        : 'Set Base URL, format, or model once — synced across Slots 1–6. API keys remain strictly manual per slot.'
+                      : isId
+                      ? 'Mode independen aktif — atur Base URL, format, dan model langsung pada masing-masing slot di bawah.'
+                      : 'Independent mode active — configure Base URL, format, and model individually on each slot below.'}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleToggleAutoSync}
+                  aria-pressed={autoSyncCustom}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    autoSyncCustom
+                      ? 'bg-[#818CF8]/15 border-[#818CF8]/45 text-[#A5B4FC] hover:bg-[#818CF8]/20'
+                      : 'bg-[#17191C] border-[#343840] text-[#94969C] hover:text-[#F4F3EF]'
+                  }`}
+                >
+                  {autoSyncCustom ? <Link2 className="w-3.5 h-3.5" /> : <Unlink className="w-3.5 h-3.5" />}
+                  {autoSyncCustom
+                    ? isId
+                      ? 'Sinkron 6 Slot'
+                      : 'Sync 6 Slots'
+                    : isId
+                    ? 'Independen'
+                    : 'Independent'}
+                </button>
+              </div>
+
+              {autoSyncCustom && (
+                <>
+                  {/* Quick-fill endpoint presets (never touch API keys) */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-[#94969C] mr-1">
+                      {isId ? 'Preset cepat:' : 'Quick fill:'}
+                    </span>
+                    {CUSTOM_PROVIDER_PRESETS.map((preset) => {
+                      const isActivePreset = activePresetId === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() =>
+                            applyCustomConfig(
+                              {
+                                baseUrl: preset.baseUrl,
+                                apiFormat: preset.apiFormat,
+                                model: preset.defaultModel,
+                              },
+                              { forceSyncAll: true, markFormatManual: true }
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                            isActivePreset
+                              ? 'bg-[#818CF8]/18 border-[#818CF8]/55 text-[#C7D2FE]'
+                              : 'bg-[#0E0F11] border-[#272A30] text-[#D4D3CE] hover:border-[#343840] hover:text-[#F4F3EF]'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* 3-field synced config row */}
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5">
+                    <div className="md:col-span-3 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-[#D4D3CE]">
+                          {isId ? 'Format API' : 'API Format'}
+                        </span>
+                        {formatAutoDetected && (
+                          <span className="text-[10px] font-mono text-[#A5B4FC]">
+                            {isId ? 'otomatis' : 'auto'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 rounded-lg bg-[#0E0F11] border border-[#272A30] p-0.5 text-xs">
+                        <button
+                          type="button"
+                          aria-pressed={customApiFormat === 'openai'}
+                          onClick={() =>
+                            applyCustomConfig({ apiFormat: 'openai' }, { markFormatManual: true })
+                          }
+                          className={`py-1.5 rounded-md font-medium transition-colors ${
+                            customApiFormat === 'openai'
+                              ? 'bg-[#1E202B] text-[#C7D2FE]'
+                              : 'text-[#94969C] hover:text-[#F4F3EF]'
+                          }`}
+                        >
+                          OpenAI
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={customApiFormat === 'anthropic'}
+                          onClick={() =>
+                            applyCustomConfig({ apiFormat: 'anthropic' }, { markFormatManual: true })
+                          }
+                          className={`py-1.5 rounded-md font-medium transition-colors ${
+                            customApiFormat === 'anthropic'
+                              ? 'bg-[#1E202B] text-[#C7D2FE]'
+                              : 'text-[#94969C] hover:text-[#F4F3EF]'
+                          }`}
+                        >
+                          Anthropic
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="md:col-span-5 space-y-1.5 min-w-0">
+                      <label
+                        htmlFor="custom-sync-base-url"
+                        className="block text-[11px] font-medium text-[#D4D3CE]"
+                      >
+                        Base URL
+                      </label>
+                      <input
+                        id="custom-sync-base-url"
+                        type="url"
+                        value={customBaseUrl}
+                        onChange={(e) => {
+                          if (!e.target.value.trim()) {
+                            setFormatManuallyChosen(false);
+                            setFormatAutoDetected(false);
+                          }
+                          applyCustomConfig(
+                            { baseUrl: e.target.value },
+                            { allowAutoDetect: true }
+                          );
+                        }}
+                        placeholder={
+                          customApiFormat === 'anthropic'
+                            ? 'https://api.anthropic.com/v1'
+                            : 'https://api.openai.com/v1'
+                        }
+                        className={`w-full rounded-lg bg-[#0E0F11] border px-3 py-2 text-xs font-mono text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none ${
+                          customUrlCheck && !customUrlCheck.ok
+                            ? 'border-[#F87171]/70 focus:border-[#F87171]'
+                            : 'border-[#272A30] focus:border-[#818CF8]'
+                        }`}
+                      />
+                      {customUrlCheck && !customUrlCheck.ok ? (
+                        <p className="text-[11px] text-[#F87171] leading-snug">
+                          {customUrlCheck.error}
+                        </p>
+                      ) : customEndpointPreview ? (
+                        <p
+                          className="text-[11px] font-mono text-[#94969C] truncate"
+                          title={`POST ${customEndpointPreview}`}
+                        >
+                          → POST {customEndpointPreview}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-[#686B73]">
+                          {isId ? 'Wajib https:// (endpoint publik)' : 'Requires public https:// URL'}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="md:col-span-4 space-y-1.5 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="custom-sync-model"
+                          className="text-[11px] font-medium text-[#D4D3CE]"
+                        >
+                          {isId ? 'Nama Model' : 'Model Name'}
+                        </label>
+                        <button
+                          type="button"
+                          onClick={onRefreshModels}
+                          disabled={isLoadingModels || !hasTestableCustomSlot}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[#A5B4FC] hover:text-[#C7D2FE] disabled:opacity-40 transition-colors"
+                          title={
+                            hasTestableCustomSlot
+                              ? isId
+                                ? 'Ambil daftar model dari endpoint custom'
+                                : 'Fetch model list from custom endpoint'
+                              : isId
+                              ? 'Isi Base URL valid dan minimal 1 API key terlebih dahulu'
+                              : 'Enter a valid Base URL and at least 1 API key first'
+                          }
+                        >
+                          <RefreshCw className={`w-3 h-3 ${isLoadingModels ? 'animate-spin' : ''}`} />
+                          {isId ? 'Tarik Model' : 'Fetch'}
+                        </button>
+                      </div>
+                      <input
+                        id="custom-sync-model"
+                        type="text"
+                        list="thealearn-custom-models-datalist"
+                        value={customModel}
+                        onChange={(e) =>
+                          applyCustomConfig({ model: e.target.value }, { allowAutoDetect: true })
+                        }
+                        placeholder={
+                          customApiFormat === 'anthropic'
+                            ? 'claude-sonnet-4-20250514'
+                            : 'gpt-4o-mini'
+                        }
+                        className="w-full rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#818CF8] px-3 py-2 text-xs font-mono text-[#C7D2FE] placeholder:text-[#686B73] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <CustomRateLimitsSection
+                    limits={customRateLimits}
+                    isOpen={isAdvancedOpen}
+                    onToggleOpen={() => setIsAdvancedOpen((prev) => !prev)}
+                    onChange={(nextLimits) =>
+                      applyCustomConfig({ rateLimits: nextLimits }, { forceSyncAll: true })
+                    }
+                    onReset={() => applyCustomConfig({ rateLimits: {} }, { forceSyncAll: true })}
+                    hasDailyUsage={
+                      rateCounterVersion >= 0 &&
+                      slots.some(
+                        (s) =>
+                          resolveSlotProvider(s) === 'custom' &&
+                          getCustomSlotRateSnapshot(s, nowMs).rpdUsed > 0
+                      )
+                    }
+                    onResetDailyUsage={() => {
+                      resetCustomRateDailyUsage(
+                        slots.filter((s) => resolveSlotProvider(s) === 'custom')
+                      );
+                      setRateCounterVersion((v) => v + 1);
+                    }}
+                    uiLang={uiLang}
+                  />
+                </>
+              )}
+
+              {/* Glanceable 6-slot sync & manual API key matrix */}
+              <div className="pt-3 border-t border-[#272A30] flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <div className="flex items-center gap-1">
+                    {slots.map((slot) => {
+                      const isCustom = resolveSlotProvider(slot) === 'custom';
+                      const hasKey = slot.apiKey.trim().length > 0;
+                      const isSynced =
+                        isCustom &&
+                        (slot.customBaseUrl || '').trim() === customBaseUrl.trim() &&
+                        (slot.customModel || '').trim() === customModel.trim() &&
+                        Boolean(customBaseUrl.trim() || customModel.trim());
+                      return (
+                        <button
+                          key={slot.slotIndex}
+                          type="button"
+                          onClick={() => slotKeyInputRefs.current[slot.slotIndex]?.focus()}
+                          title={
+                            isId
+                              ? `Slot ${slot.slotIndex}${!autoSyncCustom && isCustom && !isSynced ? ' (endpoint khusus)' : ''}: ${hasKey ? 'API key terisi' : 'API key belum diisi (klik untuk fokus)'}`
+                              : `Slot ${slot.slotIndex}${!autoSyncCustom && isCustom && !isSynced ? ' (custom override)' : ''}: ${hasKey ? 'API key set' : 'API key empty (click to focus)'}`
+                          }
+                          className={`w-6 h-6 rounded border font-mono text-[11px] font-medium tabular-nums transition-colors ${
+                            hasKey && isCustom
+                              ? 'bg-[#818CF8]/25 border-[#818CF8] text-[#EEF2FF]'
+                              : isSynced
+                              ? 'bg-[#171923] border-[#818CF8]/45 text-[#A5B4FC] hover:border-[#818CF8]'
+                              : 'bg-[#0E0F11] border-[#272A30] text-[#686B73] hover:text-[#D4D3CE]'
+                          }`}
+                        >
+                          {slot.slotIndex}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <span className="text-[11px] text-[#94969C] tabular-nums">
+                    {autoSyncCustom
+                      ? isId
+                        ? `Tersinkron ke 6 slot · ${slots.filter((s) => resolveSlotProvider(s) === 'custom' && s.apiKey.trim()).length}/6 API key terisi`
+                        : `Synced across 6 slots · ${slots.filter((s) => resolveSlotProvider(s) === 'custom' && s.apiKey.trim()).length}/6 keys entered`
+                      : isId
+                      ? `${slots.filter((s) => resolveSlotProvider(s) === 'custom').length} slot custom · ${slots.filter((s) => resolveSlotProvider(s) === 'custom' && s.apiKey.trim()).length} API key terisi`
+                      : `${slots.filter((s) => resolveSlotProvider(s) === 'custom').length} custom slots · ${slots.filter((s) => resolveSlotProvider(s) === 'custom' && s.apiKey.trim()).length} keys entered`}
+                  </span>
+                </div>
+                <span className="text-[11px] text-[#94969C]">
+                  {isId
+                    ? 'API key tidak pernah disalin otomatis antar slot.'
+                    : 'API keys are never auto-copied across slots.'}
+                </span>
+              </div>
+              <datalist id="thealearn-custom-models-datalist">
+                {customDatalistModels.map((id) => (
+                  <option key={id} value={id} />
+                ))}
+              </datalist>
+            </div>
+          )}
+
+          {/* AUTO-DETECT FROM NOTES / BULK PASTE PANEL (Standard mode only) */}
+          {!isCustomMode && (
+          <div className="rounded-xl border border-[#272A30] bg-[#121316] p-4 sm:p-5 space-y-3.5">
+            <div className="flex flex-wrap sm:flex-nowrap items-start sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 flex-1 min-w-0">
                 <div className="w-7 h-7 rounded-lg bg-[#E8A838]/15 border border-[#E8A838]/40 flex items-center justify-center text-[#E8A838] shrink-0">
                   <Sparkles className="w-3.5 h-3.5" />
                 </div>
@@ -798,6 +1482,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* Batch Notice or Single Test Message */}
           {batchNotice && (
@@ -836,11 +1521,17 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
           {/* Section title for 6 Slots */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-[#94969C]">
-                {isId ? 'Daftar Slot Key Individu (1–6)' : 'Individual Key Slots (1–6)'}
+                {isCustomMode
+                  ? isId
+                    ? 'Slot API Key Manual (1–6)'
+                    : 'Manual API Key Slots (1–6)'
+                  : isId
+                  ? 'Daftar Slot Key Individu (1–6)'
+                  : 'Individual Key Slots (1–6)'}
               </h3>
-              {onUpdateSlotModelOverride && (
+              {!isCustomMode && onUpdateSlotModelOverride && (
                 <button
                   type="button"
                   onClick={() => {
@@ -863,7 +1554,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   {isId ? 'Formasi 3-Model Coarena' : 'Coarena 3-Model Combo'}
                 </button>
               )}
-              {onUpdateSlotModelOverride && slots.some((s) => resolveSlotProvider(s) === 'gemini') && (
+              {!isCustomMode && onUpdateSlotModelOverride && slots.some((s) => resolveSlotProvider(s) === 'gemini') && (
                 <button
                   type="button"
                   onClick={() => {
@@ -888,7 +1579,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   {`Gemini (${GEMINI_DEFAULT_MODEL})`}
                 </button>
               )}
-              {onUpdateSlotModelOverride && slots.some((s) => resolveSlotProvider(s) === 'groq') && (
+              {!isCustomMode && onUpdateSlotModelOverride && slots.some((s) => resolveSlotProvider(s) === 'groq') && (
                 <button
                   type="button"
                   onClick={() => {
@@ -936,12 +1627,22 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               const slotProvider = resolveSlotProvider(slot);
               const isGroqSlot = slotProvider === 'groq';
               const isGeminiSlot = slotProvider === 'gemini';
+              const isCustomSlot = slotProvider === 'custom';
+              const slotFormat: CustomApiFormat =
+                slot.customApiFormat ||
+                detectCustomApiFormat(slot.customBaseUrl, slot.customModel, slot.apiKey);
+              const slotCustomModelVal =
+                slot.customModel ?? slotModelOverrides[slot.slotIndex] ?? '';
+              const slotCustomUrlCheck =
+                isCustomSlot && !autoSyncCustom && (slot.customBaseUrl || '').trim()
+                  ? validateCustomBaseUrlSyntax(slot.customBaseUrl || '', slotFormat)
+                  : null;
               const dedicatedRole = SIX_AGENT_ROLES.find((r) => r.preferredSlot === slot.slotIndex);
               const groqModelIds = Array.from(
                 new Set([
                   ...GROQ_RECOMMENDED_MODELS.map((m) => m.id),
                   ...availableModels
-                    .filter((m) => m.provider === 'groq' || isLikelyGroqModel(m.id))
+                    .filter((m) => m.provider === 'groq' || (m.provider !== 'custom' && isLikelyGroqModel(m.id)))
                     .map((m) => m.id),
                 ])
               );
@@ -949,7 +1650,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 new Set([
                   ...GEMINI_RECOMMENDED_MODELS.map((m) => m.id),
                   ...availableModels
-                    .filter((m) => m.provider === 'gemini' || isLikelyGeminiModel(m.id))
+                    .filter((m) => m.provider === 'gemini' || (m.provider !== 'custom' && isLikelyGeminiModel(m.id)))
                     .map((m) => m.id.replace(/^models\//i, '')),
                 ])
               );
@@ -957,10 +1658,36 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 (m) =>
                   m.provider !== 'groq' &&
                   m.provider !== 'gemini' &&
+                  m.provider !== 'custom' &&
                   !isLikelyGroqModel(m.id) &&
                   !isLikelyGeminiModel(m.id)
               );
               const handleSwitchProvider = (nextProvider: AiProvider) => {
+                if (nextProvider === 'custom') {
+                  const seedUrl = slot.customBaseUrl || customBaseUrl;
+                  const seedFmt = slot.customApiFormat || customApiFormat;
+                  const seedModel = slot.customModel ?? customModel;
+                  const seedLimits =
+                    sanitizeCustomRateLimits(slot.customRateLimits) ??
+                    sanitizeCustomRateLimits(customRateLimits);
+                  onUpdateSlot(slot.slotIndex, {
+                    provider: 'custom',
+                    customBaseUrl: seedUrl,
+                    customApiFormat: seedFmt,
+                    customModel: seedModel,
+                    customRateLimits: seedLimits,
+                  });
+                  onUpdateSlotModelOverride?.(slot.slotIndex, seedModel);
+                  if (!isCustomMode) {
+                    setProviderMode('custom');
+                    setIsBatchOpen(false);
+                    setCustomBaseUrl(seedUrl);
+                    setCustomApiFormat(seedFmt);
+                    setCustomModel(seedModel);
+                    setCustomRateLimits(seedLimits ?? {});
+                  }
+                  return;
+                }
                 onUpdateSlot(slot.slotIndex, { provider: nextProvider });
                 if (onUpdateSlotModelOverride) {
                   if (nextProvider === 'groq') {
@@ -969,7 +1696,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     onUpdateSlotModelOverride(slot.slotIndex, getDefaultGeminiModelForSlot(slot.slotIndex));
                   } else if (
                     isLikelyGroqModel(slotModelOverrides[slot.slotIndex] || '') ||
-                    isLikelyGeminiModel(slotModelOverrides[slot.slotIndex] || '')
+                    isLikelyGeminiModel(slotModelOverrides[slot.slotIndex] || '') ||
+                    isCustomSlot
                   ) {
                     onUpdateSlotModelOverride(slot.slotIndex, DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] || '');
                   }
@@ -980,13 +1708,19 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   key={slot.slotIndex}
                   className={`rounded-xl p-4 border transition-colors ${
                     isCurrent
-                      ? 'bg-[#1E2025] border-[#E8A838]/70 shadow-sm'
+                      ? isCustomSlot
+                        ? 'bg-[#171923] border-[#818CF8]/65'
+                        : 'bg-[#1E2025] border-[#E8A838]/70'
                       : 'bg-[#0E0F11] border-[#272A30]'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 mb-1.5">
                     <div className="flex items-center gap-2 min-w-0">
-                      <span className="w-6 h-6 rounded-md bg-[#17191C] border border-[#272A30] text-[#E8A838] font-mono text-xs font-semibold flex items-center justify-center shrink-0 tabular-nums">
+                      <span
+                        className={`w-6 h-6 rounded-md bg-[#17191C] border border-[#272A30] font-mono text-xs font-semibold flex items-center justify-center shrink-0 tabular-nums ${
+                          isCustomSlot ? 'text-[#A5B4FC]' : 'text-[#E8A838]'
+                        }`}
+                      >
                         {slot.slotIndex}
                       </span>
                       <input
@@ -994,12 +1728,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                         value={slot.label}
                         onChange={(e) => onUpdateSlot(slot.slotIndex, { label: e.target.value })}
                         placeholder={`Key ${slot.slotIndex}`}
-                        className="bg-transparent text-sm font-medium text-[#F4F3EF] focus:outline-none border-b border-transparent focus:border-[#E8A838] w-20 truncate"
+                        aria-label={`Label slot ${slot.slotIndex}`}
+                        className="bg-transparent text-sm font-medium text-[#F4F3EF] focus:outline-none border-b border-transparent focus:border-[#E8A838] w-16 sm:w-20 min-w-0 truncate"
                       />
                       <div className="inline-flex rounded border border-[#272A30] bg-[#141619] p-0.5 text-[10px] font-mono shrink-0">
                         <button
                           type="button"
                           onClick={() => handleSwitchProvider('coarena')}
+                          title="Coarena"
                           className={`px-1.5 py-0.5 rounded-sm transition-colors ${
                             slotProvider === 'coarena'
                               ? 'bg-[#E8A838]/20 text-[#E8A838] font-semibold'
@@ -1011,6 +1747,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                         <button
                           type="button"
                           onClick={() => handleSwitchProvider('groq')}
+                          title="Groq"
                           className={`px-1.5 py-0.5 rounded-sm transition-colors ${
                             isGroqSlot
                               ? 'bg-[#34D399]/20 text-[#34D399] font-semibold'
@@ -1022,22 +1759,35 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                         <button
                           type="button"
                           onClick={() => handleSwitchProvider('gemini')}
+                          title="Google AI Studio (Gemini)"
                           className={`px-1.5 py-0.5 rounded-sm transition-colors ${
                             isGeminiSlot
                               ? 'bg-[#38BDF8]/20 text-[#38BDF8] font-semibold'
                               : 'text-[#686B73] hover:text-[#D4D3CE]'
                           }`}
                         >
-                          Gemini
+                          Gem
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchProvider('custom')}
+                          title="Custom AI (OpenAI / Anthropic)"
+                          className={`px-1.5 py-0.5 rounded-sm transition-colors ${
+                            isCustomSlot
+                              ? 'bg-[#818CF8]/22 text-[#C7D2FE] font-semibold'
+                              : 'text-[#686B73] hover:text-[#D4D3CE]'
+                          }`}
+                        >
+                          Custom
                         </button>
                       </div>
                     </div>
-                    {renderStatusLabel(slot)}
+                    <div className="shrink-0 whitespace-nowrap">{renderStatusLabel(slot)}</div>
                   </div>
 
                   {dedicatedRole && (
                     <div className="mb-2.5 flex items-center justify-between gap-2 text-[11px] px-2 py-1 rounded bg-[#141619] border border-[#272A30]">
-                      <span className="font-medium text-[#E8A838] truncate">
+                      <span className={`font-medium truncate ${isCustomSlot ? 'text-[#A5B4FC]' : 'text-[#E8A838]'}`}>
                         {dedicatedRole.preferredSlot}. {isId ? dedicatedRole.titleId : dedicatedRole.titleEn}
                       </span>
                       <span className="text-[#94969C] truncate max-w-[175px]" title={isId ? dedicatedRole.dimensionId : dedicatedRole.dimensionEn}>
@@ -1047,14 +1797,32 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   )}
 
                   <div className="flex items-center gap-2">
-                    <div className="relative flex-1">
+                    <div className="relative flex-1 min-w-0">
                       <input
+                        ref={(el) => {
+                          slotKeyInputRefs.current[slot.slotIndex] = el;
+                        }}
                         type={isVisible ? 'text' : 'password'}
                         value={slot.apiKey}
-                        onPaste={(e) => handleSlotPaste(e, slot.slotIndex)}
+                        aria-label={`API key slot ${slot.slotIndex}`}
+                        onPaste={(e) => {
+                          // Custom mode keeps API keys strictly manual per slot (no cross-slot auto-fill)
+                          if (isCustomSlot || isCustomMode) return;
+                          handleSlotPaste(e, slot.slotIndex);
+                        }}
                         onChange={(e) => {
                           const val = e.target.value;
                           const trimmed = val.trim();
+                          if (isCustomSlot) {
+                            onUpdateSlot(slot.slotIndex, {
+                              apiKey: val,
+                              provider: 'custom',
+                              status: trimmed ? 'ready' : 'empty',
+                              lastError: undefined,
+                              cooldownUntil: undefined,
+                            });
+                            return;
+                          }
                           const hasKnownPrefix =
                             trimmed.toLowerCase().startsWith('gsk_') ||
                             trimmed.toLowerCase().startsWith('coa_') ||
@@ -1089,13 +1857,25 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                           }
                         }}
                         placeholder={
-                          isGeminiSlot
+                          isCustomSlot
+                            ? slotFormat === 'anthropic'
+                              ? isId
+                                ? 'sk-ant-... (isi manual)'
+                                : 'sk-ant-... (manual entry)'
+                              : isId
+                              ? 'sk-... (isi manual)'
+                              : 'sk-... (manual entry)'
+                            : isGeminiSlot
                             ? 'AQ.... / AIza... (Google AI Studio)'
                             : isGroqSlot
                             ? 'gsk_... (Groq API)'
                             : 'AQ.... (Gemini) / coa_... / gsk_...'
                         }
-                        className="w-full rounded-lg bg-[#17191C] border border-[#272A30] focus:border-[#E8A838] px-3 py-2 pr-9 text-xs font-mono text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
+                        className={`w-full rounded-lg bg-[#17191C] border px-3 py-2 pr-9 text-xs font-mono text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none ${
+                          isCustomSlot
+                            ? 'border-[#272A30] focus:border-[#818CF8]'
+                            : 'border-[#272A30] focus:border-[#E8A838]'
+                        }`}
                       />
                       <button
                         type="button"
@@ -1145,11 +1925,64 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       }
                       return msg.length > 48 ? `${msg.slice(0, 48)}…` : msg;
                     };
+                    const rateSnapshot =
+                      isCustomSlot && rateCounterVersion >= 0
+                        ? getCustomSlotRateSnapshot(slot, nowMs)
+                        : null;
+                    const rateUsageParts =
+                      rateSnapshot?.enforced && rateSnapshot.limits
+                        ? [
+                            rateSnapshot.limits.requestsPerMinute !== undefined
+                              ? `${rateSnapshot.rpmUsed}/${rateSnapshot.limits.requestsPerMinute} ${isId ? 'mnt' : 'min'}`
+                              : null,
+                            rateSnapshot.limits.requestsPerDay !== undefined
+                              ? `${rateSnapshot.rpdUsed}/${rateSnapshot.limits.requestsPerDay} ${isId ? 'hari' : 'day'}`
+                              : null,
+                            rateSnapshot.limits.maxConcurrent !== undefined &&
+                            rateSnapshot.limits.requestsPerMinute === undefined &&
+                            rateSnapshot.limits.requestsPerDay === undefined
+                              ? `${rateSnapshot.inFlight}/${rateSnapshot.limits.maxConcurrent} ${isId ? 'paralel' : 'parallel'}`
+                              : rateSnapshot.inFlight > 0
+                              ? `${rateSnapshot.inFlight} ${isId ? 'aktif' : 'active'}`
+                              : null,
+                            rateSnapshot.limits.minDelayMs !== undefined &&
+                            rateSnapshot.limits.requestsPerMinute === undefined &&
+                            rateSnapshot.limits.requestsPerDay === undefined &&
+                            rateSnapshot.limits.maxConcurrent === undefined
+                              ? `${isId ? 'jeda' : 'delay'} ${formatDelaySeconds(rateSnapshot.limits.minDelayMs, uiLang)} ${isId ? 'dtk' : 's'}`
+                              : null,
+                            rateSnapshot.dailyExhausted ? (isId ? 'habis' : 'exhausted') : null,
+                          ].filter((part): part is string => Boolean(part))
+                        : [];
+                    const isRateAtMinuteOrParallelCap = Boolean(
+                      rateSnapshot?.enforced &&
+                        rateSnapshot.limits &&
+                        ((rateSnapshot.limits.requestsPerMinute !== undefined &&
+                          rateSnapshot.rpmUsed >= rateSnapshot.limits.requestsPerMinute) ||
+                          (rateSnapshot.limits.maxConcurrent !== undefined &&
+                            rateSnapshot.inFlight >= rateSnapshot.limits.maxConcurrent))
+                    );
                     return (
                       <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[#94969C] font-mono tabular-nums">
-                        <span className="shrink-0">
-                          {isId ? 'Permintaan:' : 'Requests:'} {slot.requestCount}
-                        </span>
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="shrink-0">
+                            {isId ? 'Permintaan:' : 'Requests:'} {slot.requestCount}
+                          </span>
+                          {rateUsageParts.length > 0 && (
+                            <span
+                              className={`text-[10px] truncate ${
+                                rateSnapshot?.dailyExhausted
+                                  ? 'text-[#F87171]'
+                                  : isRateAtMinuteOrParallelCap
+                                  ? 'text-[#FBBF24]'
+                                  : 'text-[#94969C]'
+                              }`}
+                              title={rateUsageParts.join(' · ')}
+                            >
+                              · {rateUsageParts.join(' · ')}
+                            </span>
+                          )}
+                        </div>
                         {rawErr && (
                           <span className="text-[#F87171] truncate" title={rawErr}>
                             {formatCompactError(rawErr)}
@@ -1159,7 +1992,135 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     );
                   })()}
 
-                  {onUpdateSlotModelOverride && (
+                  {isCustomSlot ? (
+                    <div className="mt-2.5 pt-2.5 border-t border-[#272A30] space-y-2">
+                      {!autoSyncCustom && (
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-1.5">
+                            <div className="inline-flex rounded border border-[#272A30] bg-[#141619] p-0.5 text-[10px] font-mono shrink-0">
+                              <button
+                                type="button"
+                                aria-label={`Format OpenAI slot ${slot.slotIndex}`}
+                                aria-pressed={slotFormat === 'openai'}
+                                title="OpenAI-compatible (/v1/chat/completions)"
+                                onClick={() =>
+                                  onUpdateSlot(slot.slotIndex, { customApiFormat: 'openai' })
+                                }
+                                className={`px-1.5 py-0.5 rounded-sm transition-colors ${
+                                  slotFormat === 'openai'
+                                    ? 'bg-[#818CF8]/22 text-[#C7D2FE] font-semibold'
+                                    : 'text-[#686B73] hover:text-[#D4D3CE]'
+                                }`}
+                              >
+                                OAI
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Format Anthropic slot ${slot.slotIndex}`}
+                                aria-pressed={slotFormat === 'anthropic'}
+                                title="Anthropic-compatible (/v1/messages)"
+                                onClick={() =>
+                                  onUpdateSlot(slot.slotIndex, { customApiFormat: 'anthropic' })
+                                }
+                                className={`px-1.5 py-0.5 rounded-sm transition-colors ${
+                                  slotFormat === 'anthropic'
+                                    ? 'bg-[#818CF8]/22 text-[#C7D2FE] font-semibold'
+                                    : 'text-[#686B73] hover:text-[#D4D3CE]'
+                                }`}
+                              >
+                                Anth
+                              </button>
+                            </div>
+                            <input
+                              type="url"
+                              aria-label={`Base URL slot ${slot.slotIndex}`}
+                              value={slot.customBaseUrl || ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                const inferred = val.trim()
+                                  ? detectCustomApiFormat(val, slot.customModel)
+                                  : slotFormat;
+                                onUpdateSlot(slot.slotIndex, {
+                                  customBaseUrl: val,
+                                  customApiFormat: inferred,
+                                });
+                              }}
+                              placeholder={
+                                slotFormat === 'anthropic'
+                                  ? 'https://api.anthropic.com/v1'
+                                  : 'https://api.openai.com/v1'
+                              }
+                              className={`flex-1 min-w-0 rounded-md bg-[#17191C] border px-2 py-1 text-[11px] font-mono text-[#D4D3CE] placeholder:text-[#686B73] focus:outline-none ${
+                                slotCustomUrlCheck && !slotCustomUrlCheck.ok
+                                  ? 'border-[#F87171]/70'
+                                  : 'border-[#272A30] focus:border-[#818CF8]'
+                              }`}
+                            />
+                          </div>
+                          {slotCustomUrlCheck && !slotCustomUrlCheck.ok && (
+                            <p className="text-[10px] text-[#F87171]">{slotCustomUrlCheck.error}</p>
+                          )}
+                        </div>
+                      )}
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] text-[#94969C] shrink-0">
+                          {isId ? 'Model:' : 'Model:'}
+                        </span>
+                        <input
+                          type="text"
+                          list="thealearn-custom-models-datalist"
+                          aria-label={`Model slot ${slot.slotIndex}`}
+                          value={slotCustomModelVal}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (autoSyncCustom) {
+                              applyCustomConfig({ model: val }, { forceSyncAll: true });
+                            } else {
+                              onUpdateSlot(slot.slotIndex, { customModel: val });
+                              onUpdateSlotModelOverride?.(slot.slotIndex, val);
+                            }
+                          }}
+                          placeholder={
+                            slotFormat === 'anthropic'
+                              ? 'claude-sonnet-4-20250514'
+                              : 'gpt-4o-mini'
+                          }
+                          className="flex-1 min-w-0 rounded-md bg-[#17191C] border border-[#272A30] px-2 py-1 text-[11px] font-mono text-[#C7D2FE] placeholder:text-[#686B73] focus:outline-none focus:border-[#818CF8]"
+                        />
+                        {autoSyncCustom && isCustomMode && (
+                          <span className="text-[10px] font-mono text-[#94969C] shrink-0">
+                            {isId ? 'sinkron' : 'synced'}
+                          </span>
+                        )}
+                      </div>
+                      {!autoSyncCustom && (
+                        <SlotCustomRateLimitsToggle
+                          slotIndex={slot.slotIndex}
+                          limits={slot.customRateLimits}
+                          isOpen={Boolean(openSlotAdvanced[slot.slotIndex])}
+                          onToggleOpen={() =>
+                            setOpenSlotAdvanced((prev) => ({
+                              ...prev,
+                              [slot.slotIndex]: !prev[slot.slotIndex],
+                            }))
+                          }
+                          onChange={(nextLimits) =>
+                            onUpdateSlot(slot.slotIndex, { customRateLimits: nextLimits })
+                          }
+                          rpdUsed={
+                            rateCounterVersion >= 0
+                              ? getCustomSlotRateSnapshot(slot, nowMs).rpdUsed
+                              : 0
+                          }
+                          onResetDailyUsage={() => {
+                            resetCustomRateDailyUsage(slot);
+                            setRateCounterVersion((v) => v + 1);
+                          }}
+                          uiLang={uiLang}
+                        />
+                      )}
+                    </div>
+                  ) : onUpdateSlotModelOverride && (
                     <div className="mt-2.5 pt-2.5 border-t border-[#272A30] flex items-center gap-2">
                       <span className="text-[11px] text-[#94969C] shrink-0">
                         {isId ? 'Model Agen:' : 'Agent Model:'}
@@ -1211,8 +2172,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                           value={
                             !isLikelyGroqModel(slotModelOverrides[slot.slotIndex] || '') &&
                             !isLikelyGeminiModel(slotModelOverrides[slot.slotIndex] || '')
-                              ? slotModelOverrides[slot.slotIndex] ??
-                                DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ??
+                              ? slotModelOverrides[slot.slotIndex] ||
+                                DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ||
                                 ''
                               : DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ?? ''
                           }
@@ -1236,8 +2197,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                           value={
                             !isLikelyGroqModel(slotModelOverrides[slot.slotIndex] || '') &&
                             !isLikelyGeminiModel(slotModelOverrides[slot.slotIndex] || '')
-                              ? slotModelOverrides[slot.slotIndex] ??
-                                DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ??
+                              ? slotModelOverrides[slot.slotIndex] ||
+                                DEFAULT_SLOT_MODEL_OVERRIDES[slot.slotIndex] ||
                                 ''
                               : ''
                           }
@@ -1260,12 +2221,16 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-display font-semibold text-[#F4F3EF]">
-                  {isId ? 'Pemilih Model Live (Google AI Studio, Coarena & Groq)' : 'Live Model Picker (Google AI Studio, Coarena & Groq)'}
+                  {isId
+                    ? 'Pemilih Model Live (Standar & Custom)'
+                    : 'Live Model Picker (Standard & Custom)'}
                 </h3>
                 <p className="text-xs text-[#94969C]">
                   {isId ? 'Default global:' : 'Global default:'}{' '}
-                  <span className="font-mono text-[#38BDF8]">{selectedModel}</span> · Google AI Studio:{' '}
-                  <span className="font-mono text-[#38BDF8]">{GEMINI_DEFAULT_MODEL}</span> · Groq:{' '}
+                  <span className={`font-mono ${isCustomMode ? 'text-[#C7D2FE]' : 'text-[#38BDF8]'}`}>
+                    {selectedModel || '—'}
+                  </span>{' '}
+                  · Gemini: <span className="font-mono text-[#38BDF8]">{GEMINI_DEFAULT_MODEL}</span> · Groq:{' '}
                   <span className="font-mono text-[#34D399]">{GROQ_OPTIMAL_MODEL}</span>
                 </p>
               </div>
@@ -1300,7 +2265,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               <input
                 type="text"
                 value={selectedModel}
-                onChange={(e) => onSelectModel(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (isCustomMode && autoSyncCustom) {
+                    applyCustomConfig({ model: val }, { forceSyncAll: true });
+                  } else {
+                    onSelectModel(val);
+                  }
+                }}
                 placeholder="Atau ketik model ID manual..."
                 className="sm:w-64 rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3 py-2 text-xs font-mono text-[#E8A838] focus:outline-none"
               />
@@ -1310,16 +2282,25 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               <div className="max-h-48 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
                 {filteredModels.map((m) => {
                   const active = m.id === selectedModel;
-                  const isGroqModel = m.provider === 'groq' || isLikelyGroqModel(m.id);
-                  const isGeminiModel = m.provider === 'gemini' || isLikelyGeminiModel(m.id);
+                  const isCustomModel = m.provider === 'custom';
+                  const isGroqModel = !isCustomModel && (m.provider === 'groq' || isLikelyGroqModel(m.id));
+                  const isGeminiModel = !isCustomModel && (m.provider === 'gemini' || isLikelyGeminiModel(m.id));
                   return (
                     <button
-                      key={m.id}
+                      key={`${m.provider || 'coa'}:${m.id}`}
                       type="button"
-                      onClick={() => onSelectModel(m.id)}
+                      onClick={() => {
+                        if (isCustomMode && autoSyncCustom) {
+                          applyCustomConfig({ model: m.id }, { forceSyncAll: true });
+                        } else {
+                          onSelectModel(m.id);
+                        }
+                      }}
                       className={`flex items-center justify-between gap-2 text-left px-3 py-2 rounded-lg border text-xs font-mono transition-colors ${
                         active
-                          ? 'bg-[#1E2025] border-[#E8A838] text-[#F4F3EF] font-semibold'
+                          ? isCustomModel
+                            ? 'bg-[#171923] border-[#818CF8] text-[#F4F3EF] font-semibold'
+                            : 'bg-[#1E2025] border-[#E8A838] text-[#F4F3EF] font-semibold'
                           : 'bg-[#0E0F11] border-[#272A30] text-[#94969C] hover:text-[#F4F3EF] hover:border-[#343840]'
                       }`}
                       title={m.id}
@@ -1327,14 +2308,16 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       <span className="truncate">{m.id}</span>
                       <span
                         className={`text-[10px] shrink-0 ${
-                          isGroqModel
+                          isCustomModel
+                            ? 'text-[#A5B4FC]'
+                            : isGroqModel
                             ? 'text-[#34D399]'
                             : isGeminiModel
                             ? 'text-[#38BDF8]'
                             : 'text-[#E8A838]/80'
                         }`}
                       >
-                        {isGroqModel ? 'groq' : isGeminiModel ? 'gemini' : 'coa'}
+                        {isCustomModel ? 'custom' : isGroqModel ? 'groq' : isGeminiModel ? 'gemini' : 'coa'}
                       </span>
                     </button>
                   );
@@ -1343,16 +2326,16 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             ) : (
               <p className="text-xs text-[#94969C] py-1">
                 {isId
-                  ? 'Klik "Muat Ulang Model" setelah mengisi minimal 1 API key Google AI Studio, Coarena, atau Groq untuk menarik daftar model terbaru.'
-                  : 'Click "Fetch Live Models" after adding at least 1 Google AI Studio, Coarena, or Groq API key to load live models.'}
+                  ? 'Klik "Muat Ulang Model" setelah mengisi minimal 1 API key (atau Base URL + API key pada Custom Mode) untuk menarik daftar model.'
+                  : 'Click "Fetch Live Models" after adding at least 1 API key (or Base URL + API key in Custom Mode) to load live models.'}
               </p>
             )}
           </div>
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between px-6 py-4 border-t border-[#272A30] bg-[#0B0C0E]">
-          <div className="text-xs text-[#94969C]">
+        <div className="flex items-center justify-between gap-3 px-4 sm:px-6 py-3.5 sm:py-4 border-t border-[#272A30] bg-[#0B0C0E]">
+          <div className="text-xs text-[#94969C] min-w-0">
             {isId ? (
               <span>
                 Key tersimpan aman di peramban lokal (<span className="font-mono text-[#E8A838]">localStorage</span>).
@@ -1366,7 +2349,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="px-5 py-2 rounded-lg bg-[#E8A838] text-[#111214] hover:bg-[#F0B954] text-xs font-semibold transition-colors"
+            className="px-5 py-2 rounded-lg bg-[#E8A838] text-[#111214] hover:bg-[#F0B954] text-xs font-semibold transition-colors shrink-0 whitespace-nowrap"
           >
             {isId ? 'Selesai' : 'Done'}
           </button>

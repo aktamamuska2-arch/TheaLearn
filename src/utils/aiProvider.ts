@@ -1,4 +1,5 @@
 import { AiProvider, ApiKeySlot, SlotModelOverrides } from '../types';
+import { detectCustomApiFormat, normalizeCustomBaseUrl } from './customProvider';
 
 export const COARENA_BASE_URL = 'https://coarena.ai/api/v1';
 export const GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
@@ -187,6 +188,8 @@ export function resolveSlotProvider(
   slot: Pick<ApiKeySlot, 'apiKey' | 'provider'> | null | undefined
 ): AiProvider {
   if (!slot) return 'coarena';
+  // Explicit Custom mode always wins so users can route any key prefix through a custom gateway
+  if (slot.provider === 'custom') return 'custom';
   const trimmed = (slot.apiKey || '').trim();
   const lower = trimmed.toLowerCase();
   if (lower.startsWith('gsk_')) return 'groq';
@@ -236,10 +239,18 @@ export function resolveEffectiveModelForProvider(
   requestedModel: string,
   slotOverride?: string,
   fallbackCoarenaModel = 'gemini-3-8-flash',
-  options?: { slotIndex?: number; hasVision?: boolean }
+  options?: { slotIndex?: number; hasVision?: boolean; customModel?: string }
 ): string {
   const cleanOverride = (slotOverride || '').trim();
   const cleanRequested = (requestedModel || '').trim();
+  const cleanCustom = (options?.customModel || '').trim();
+
+  if (provider === 'custom') {
+    if (cleanCustom) return cleanCustom;
+    if (cleanOverride) return cleanOverride;
+    if (cleanRequested) return cleanRequested;
+    return '';
+  }
 
   if (provider === 'groq') {
     if (options?.hasVision) {
@@ -277,11 +288,39 @@ export function resolveEffectiveModelForProvider(
 export function getProviderDisplayName(provider: AiProvider): string {
   if (provider === 'groq') return 'Groq';
   if (provider === 'gemini') return 'Google AI Studio';
+  if (provider === 'custom') return 'Custom AI';
   return 'Coarena';
 }
 
 export function getProviderBaseUrl(provider: AiProvider): string {
   if (provider === 'groq') return GROQ_BASE_URL;
   if (provider === 'gemini') return GEMINI_BASE_URL;
+  if (provider === 'custom') return '';
   return COARENA_BASE_URL;
+}
+
+export function buildProviderRequestHeaders(
+  slot: Pick<ApiKeySlot, 'apiKey' | 'provider' | 'customBaseUrl' | 'customApiFormat' | 'customModel'>,
+  extra?: Record<string, string>
+): Record<string, string> {
+  const provider = resolveSlotProvider(slot);
+  const headers: Record<string, string> = {
+    ...(extra || {}),
+    'x-ai-provider': provider,
+  };
+  const key = (slot.apiKey || '').trim();
+  if (key) {
+    headers['x-coarena-key'] = key;
+  }
+  if (provider === 'custom') {
+    const format =
+      slot.customApiFormat ||
+      detectCustomApiFormat(slot.customBaseUrl, slot.customModel, key);
+    headers['x-ai-format'] = format;
+    const rawBase = (slot.customBaseUrl || '').trim();
+    if (rawBase) {
+      headers['x-ai-base-url'] = normalizeCustomBaseUrl(rawBase, format);
+    }
+  }
+  return headers;
 }

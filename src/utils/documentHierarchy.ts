@@ -1,4 +1,10 @@
 import { ScannedPageNote, StudySet } from '../types';
+import {
+  formatSourceLabelForPrompt,
+  isLowSubstanceMetaPage,
+  stripAdminMetadataLines,
+  stripRepeatedRunningHeadersFooters,
+} from './substanceFilter';
 
 export interface DocumentChapterOutline {
   id: string;
@@ -349,7 +355,7 @@ export function buildHierarchicalContextForPrompt(
 
   if (!studySet.materials || studySet.materials.length === 0) {
     return [
-      studySet.title ? `Judul Study Set: ${studySet.title}` : '',
+      studySet.title ? `Judul Study Set: ${formatSourceLabelForPrompt(studySet.title)}` : '',
       studySet.promptTopic ? `Fokus Topik: ${studySet.promptTopic}` : '',
     ]
       .filter(Boolean)
@@ -387,12 +393,41 @@ export function buildHierarchicalContextForPrompt(
     allHierarchies.push(h);
   }
 
+  // Compute non-destructive per-page substance cleanup (keeps raw cached hierarchy & source grounding intact)
+  const cleanedByParentId = new Map<string, { cleaned: string; isMetaOnly: boolean }>();
+  for (const h of allHierarchies) {
+    const strippedPages = stripRepeatedRunningHeadersFooters(
+      h.parentBlocks.map((p) => ({ pageNumber: p.pageNumber, text: p.content }))
+    );
+    const totalPages = h.parentBlocks.length;
+    h.parentBlocks.forEach((p, idx) => {
+      const pageText = strippedPages[idx]?.text ?? p.content;
+      const res = stripAdminMetadataLines(pageText);
+      const isBoundary = p.pageNumber <= 1 || p.pageNumber >= totalPages;
+      const isMetaOnly =
+        isLowSubstanceMetaPage(pageText, p.pageNumber, totalPages) ||
+        (totalPages >= 2 &&
+          isBoundary &&
+          pageText.length < p.content.trim().length &&
+          res.substantiveCharCount < 140);
+      cleanedByParentId.set(p.id, {
+        cleaned: res.substantiveCharCount > 0 ? res.cleaned : '',
+        isMetaOnly,
+      });
+    });
+  }
+
   // 1. Build Global Chapter Outline Header
   const outlineLines: string[] = [];
   if (includeGlobalOutline) {
     outlineLines.push('=== PETA BAB & STRUKTUR DOKUMEN GLOBAL ===');
+    outlineLines.push(
+      '(Rujukan lokasi internal saja — JANGAN jadikan nama dokumen, nama file, atau nomor halaman sebagai pertanyaan.)'
+    );
     for (const h of allHierarchies) {
-      outlineLines.push(`• Dokumen: ${h.docMap.materialTitle} (${h.docMap.totalPages} Halaman)`);
+      outlineLines.push(
+        `• Referensi: ${formatSourceLabelForPrompt(h.docMap.materialTitle)} (${h.docMap.totalPages} Halaman)`
+      );
       for (const ch of h.docMap.outlines) {
         outlineLines.push(`  - ${ch.title} (Hal. ${ch.pageStart}–${ch.pageEnd})`);
       }
@@ -422,11 +457,15 @@ export function buildHierarchicalContextForPrompt(
         const parentIdx = h.parentBlocks.findIndex((p) => p.id === chunk.parentId);
         if (parentIdx !== -1) {
           const parent = h.parentBlocks[parentIdx];
+          const parentInfo = cleanedByParentId.get(parent.id);
+          const isExplicitTarget = targetPageNumbers.includes(parent.pageNumber);
+          const effectiveScore =
+            parentInfo?.isMetaOnly && !isExplicitTarget ? score * 0.05 : score;
           const existing = parentScores.get(parent.id);
-          if (!existing || existing.score < score) {
+          if (!existing || existing.score < effectiveScore) {
             parentScores.set(parent.id, {
               parent,
-              score,
+              score: effectiveScore,
               matchReasons: [chunk.breadcrumb],
             });
           }
@@ -435,7 +474,11 @@ export function buildHierarchicalContextForPrompt(
           for (const offset of [-1, 1]) {
             const neighbor = h.parentBlocks[parentIdx + offset];
             if (neighbor) {
-              const neighborScore = Math.max(0.4, score * 0.45);
+              const neighborInfo = cleanedByParentId.get(neighbor.id);
+              if (neighborInfo?.isMetaOnly && !targetPageNumbers.includes(neighbor.pageNumber)) {
+                continue;
+              }
+              const neighborScore = Math.max(0.4, effectiveScore * 0.45);
               const existingNeighbor = parentScores.get(neighbor.id);
               if (!existingNeighbor || existingNeighbor.score < neighborScore) {
                 parentScores.set(neighbor.id, {
@@ -451,16 +494,20 @@ export function buildHierarchicalContextForPrompt(
     }
   }
 
-  // If no parent matched (e.g. empty search terms or global overview), sample uniformly across ALL chapters/pages
+  // If no parent matched (e.g. empty search terms or global overview), sample uniformly across substantive pages
   if (parentScores.size === 0) {
     for (const h of allHierarchies) {
-      const total = h.parentBlocks.length;
+      const substantiveBlocks = h.parentBlocks.filter(
+        (p) => !cleanedByParentId.get(p.id)?.isMetaOnly
+      );
+      const samplePool = substantiveBlocks.length > 0 ? substantiveBlocks : h.parentBlocks;
+      const total = samplePool.length;
       if (total === 0) continue;
       const sampleCount = Math.min(total, 8);
       for (let i = 0; i < sampleCount; i++) {
         const idx =
           sampleCount === 1 ? 0 : Math.round((i * (total - 1)) / (sampleCount - 1));
-        const p = h.parentBlocks[idx];
+        const p = samplePool[idx];
         if (p && !parentScores.has(p.id)) {
           parentScores.set(p.id, {
             parent: p,
@@ -474,13 +521,22 @@ export function buildHierarchicalContextForPrompt(
 
   // Sort matched parents by score descending
   const sortedParents = Array.from(parentScores.values()).sort((a, b) => b.score - a.score);
+  const hasSubstantiveParent = sortedParents.some(
+    (item) => !cleanedByParentId.get(item.parent.id)?.isMetaOnly
+  );
 
-  // Format parent blocks with breadcrumbs
+  // Format parent blocks with clean internal reference headers
   const selectedBlocks: string[] = [];
   let currentChars = outlineLines.join('\n').length;
 
   for (const item of sortedParents) {
-    const formatted = `[Kutipan Dokumen: ${item.parent.materialTitle} · Bab: ${item.parent.chapterTitle || '-'} · Hal. ${item.parent.pageNumber}]\n${item.parent.content}`;
+    const pageInfo = cleanedByParentId.get(item.parent.id);
+    const isExplicitTarget = targetPageNumbers.includes(item.parent.pageNumber);
+    if (hasSubstantiveParent && pageInfo?.isMetaOnly && !isExplicitTarget) {
+      continue;
+    }
+    const bodyText = pageInfo?.cleaned || item.parent.content;
+    const formatted = `[Kutipan Referensi: ${formatSourceLabelForPrompt(item.parent.materialTitle)} · Bab: ${item.parent.chapterTitle || '-'} · Hal. ${item.parent.pageNumber}]\n${bodyText}`;
     if (currentChars + formatted.length > maxTotalChars && selectedBlocks.length > 0) {
       break;
     }

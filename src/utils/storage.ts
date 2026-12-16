@@ -12,6 +12,11 @@ import {
 import { CATALOG_STUDY_SETS } from '../data/catalogSets';
 import { normalizeAuditSummary } from './questionAudit';
 import { compressGzip, decompressGzip } from './compression';
+import {
+  computeCanonicalMaterialFingerprint,
+  migrateKnowledgeGraphSchema,
+} from './knowledgeGraph';
+import { sanitizeCustomRateLimits } from './customRateLimiter';
 
 function normalizeQuestionListAudit(items: unknown): QuestionItem[] {
   if (!Array.isArray(items)) return [];
@@ -306,42 +311,48 @@ const VALID_SUBJECT_FOCUSES = new Set([
   'upcoming',
 ]);
 
-function sanitizeLoadedStudySets(saved: StudySet[]): StudySet[] {
-  return saved.map((s) => ({
-    ...s,
-    subjectFocus:
-      s.subjectFocus && VALID_SUBJECT_FOCUSES.has(s.subjectFocus)
-        ? s.subjectFocus
-        : 'general',
-    explanationLanguage:
-      s.explanationLanguage === 'id' || s.explanationLanguage === 'en' || s.explanationLanguage === 'auto'
-        ? s.explanationLanguage
-        : 'auto',
-    optionCount: s.optionCount === 5 ? 5 : 4,
-    mindMap: s.mindMap ?? null,
-    knowledgeGraph: s.knowledgeGraph ?? null,
-    questions: normalizeQuestionListAudit(s.questions),
-    mistakes: Array.isArray(s.mistakes)
-      ? s.mistakes.map((m) =>
-          m?.question?.auditSummary
-            ? {
-                ...m,
-                question: {
-                  ...m.question,
-                  auditSummary: normalizeAuditSummary(m.question.auditSummary),
-                },
-              }
-            : m
-        )
-      : [],
-    weakSpotAnalysis: s.weakSpotAnalysis ?? null,
-    barBaseTarget: typeof s.barBaseTarget === 'number' && s.barBaseTarget > 0 ? s.barBaseTarget : 20,
-    barCompleted: typeof s.barCompleted === 'number' ? s.barCompleted : 0,
-    barRemedialAdded: typeof s.barRemedialAdded === 'number' ? s.barRemedialAdded : 0,
-    barChecklistStatuses: s.barChecklistStatuses && typeof s.barChecklistStatuses === 'object' ? s.barChecklistStatuses : {},
-    completedStarChecklists: Array.isArray(s.completedStarChecklists) ? s.completedStarChecklists : [],
-    feynmanSessions: s.feynmanSessions && typeof s.feynmanSessions === 'object' ? s.feynmanSessions : {},
-  }));
+export function sanitizeLoadedStudySets(saved: StudySet[]): StudySet[] {
+  return saved.map((s) => {
+    const sanitizedKg = s.knowledgeGraph
+      ? migrateKnowledgeGraphSchema(s.knowledgeGraph, s)
+      : null;
+
+    return {
+      ...s,
+      subjectFocus:
+        s.subjectFocus && VALID_SUBJECT_FOCUSES.has(s.subjectFocus)
+          ? s.subjectFocus
+          : 'general',
+      explanationLanguage:
+        s.explanationLanguage === 'id' || s.explanationLanguage === 'en' || s.explanationLanguage === 'auto'
+          ? s.explanationLanguage
+          : 'auto',
+      optionCount: s.optionCount === 5 ? 5 : 4,
+      mindMap: s.mindMap ?? null,
+      knowledgeGraph: sanitizedKg,
+      questions: normalizeQuestionListAudit(s.questions),
+      mistakes: Array.isArray(s.mistakes)
+        ? s.mistakes.map((m) =>
+            m?.question?.auditSummary
+              ? {
+                  ...m,
+                  question: {
+                    ...m.question,
+                    auditSummary: normalizeAuditSummary(m.question.auditSummary),
+                  },
+                }
+              : m
+          )
+        : [],
+      weakSpotAnalysis: s.weakSpotAnalysis ?? null,
+      barBaseTarget: typeof s.barBaseTarget === 'number' && s.barBaseTarget > 0 ? s.barBaseTarget : 20,
+      barCompleted: typeof s.barCompleted === 'number' ? s.barCompleted : 0,
+      barRemedialAdded: typeof s.barRemedialAdded === 'number' ? s.barRemedialAdded : 0,
+      barChecklistStatuses: s.barChecklistStatuses && typeof s.barChecklistStatuses === 'object' ? s.barChecklistStatuses : {},
+      completedStarChecklists: Array.isArray(s.completedStarChecklists) ? s.completedStarChecklists : [],
+      feynmanSessions: s.feynmanSessions && typeof s.feynmanSessions === 'object' ? s.feynmanSessions : {},
+    };
+  });
 }
 
 export function loadStudySets(): StudySet[] {
@@ -357,11 +368,10 @@ export function loadStudySets(): StudySet[] {
   return cachedStudySets;
 }
 
-export function computeMaterialFingerprint(studySet: Pick<StudySet, 'title' | 'promptTopic' | 'materials'>): string {
-  const matSig = (studySet.materials || [])
-    .map((m) => `${m.id}:${m.charCount}`)
-    .join('|');
-  return `${(studySet.title || '').trim()}::${(studySet.promptTopic || '').trim().slice(0, 200)}::${matSig}`;
+export function computeMaterialFingerprint(
+  studySet: Pick<StudySet, 'title' | 'promptTopic' | 'materials'>
+): string {
+  return computeCanonicalMaterialFingerprint(studySet);
 }
 
 export function saveStudySets(sets: StudySet[]): void {
@@ -402,14 +412,29 @@ export function loadApiKeySlots(): ApiKeySlot[] {
       ? 'ready'
       : slot.status;
 
+    const customRateLimits = sanitizeCustomRateLimits(slot.customRateLimits);
+
     return {
       slotIndex: idx + 1,
       label: slot.label || `Key ${idx + 1}`,
       apiKey: typeof slot.apiKey === 'string' ? slot.apiKey : '',
       provider:
-        slot.provider === 'groq' || slot.provider === 'gemini' || slot.provider === 'coarena'
+        slot.provider === 'groq' ||
+        slot.provider === 'gemini' ||
+        slot.provider === 'coarena' ||
+        slot.provider === 'custom'
           ? slot.provider
           : undefined,
+      ...(typeof slot.customBaseUrl === 'string' && slot.customBaseUrl.trim()
+        ? { customBaseUrl: slot.customBaseUrl.trim() }
+        : {}),
+      ...(slot.customApiFormat === 'openai' || slot.customApiFormat === 'anthropic'
+        ? { customApiFormat: slot.customApiFormat }
+        : {}),
+      ...(typeof slot.customModel === 'string' && slot.customModel.trim()
+        ? { customModel: slot.customModel.trim() }
+        : {}),
+      ...(customRateLimits ? { customRateLimits } : {}),
       status,
       lastError: cooldownExpired ? undefined : slot.lastError,
       lastUsedAt: slot.lastUsedAt,

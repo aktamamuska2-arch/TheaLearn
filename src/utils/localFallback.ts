@@ -9,8 +9,15 @@ import {
   VariabilityIndicatorId,
 } from '../types';
 import { computeMaterialFingerprint } from './storage';
+import { bindStudyGuideSectionsToGraph } from './knowledgeGraph';
 import { shuffleStringArrayDeterministic } from './questionHelpers';
 import { applyDeterministicEnglishSpec } from './englishEngine';
+import {
+  formatSourceLabelForPrompt,
+  isAdministrativeMetadataLine,
+  isLowSubstanceMetaPage,
+  sanitizeMaterialForSubstance,
+} from './substanceFilter';
 
 interface ExtractedFact {
   title: string;
@@ -43,6 +50,7 @@ function isImperativeWorksheetPrompt(s: string): boolean {
 }
 
 function isAdminHeaderNoise(s: string): boolean {
+  if (isAdministrativeMetadataLine(s)) return true;
   const lower = s.toLowerCase();
   if (
     /^(?:sumber|catatan|note|petunjuk|keterangan|level kognitif|indikator|kompetensi dasar|tujuan pembelajaran)\s*:/i.test(
@@ -124,23 +132,30 @@ function collectCorpusBlocks(studySet: StudySet): Array<{ title: string; text: s
   const blocks: Array<{ title: string; text: string }> = [];
 
   for (const mat of studySet.materials) {
+    const cleanMatTitle = formatSourceLabelForPrompt(mat.title);
     if (Array.isArray(mat.pageNotes) && mat.pageNotes.length > 0) {
-      for (const pn of mat.pageNotes) {
-        const body = (pn.aiSummaryNote || pn.rawText || '').trim();
+      const totalPages = mat.pageNotes.length;
+      const substantiveNotes = mat.pageNotes.filter((pn) => {
+        const rawBody = (pn.aiSummaryNote || pn.rawText || '').trim();
+        return rawBody.length > 0 && !isLowSubstanceMetaPage(rawBody, pn.pageNumber, totalPages);
+      });
+      const chosenNotes = substantiveNotes.length > 0 ? substantiveNotes : mat.pageNotes;
+      for (const pn of chosenNotes) {
+        const body = sanitizeMaterialForSubstance((pn.aiSummaryNote || pn.rawText || '').trim());
         if (body.length > 30) {
           blocks.push({
-            title: `${mat.title} (Hal. ${pn.pageNumber})`,
+            title: `${cleanMatTitle} (Hal. ${pn.pageNumber})`,
             text: body,
           });
         }
       }
     } else if (mat.content?.trim()) {
-      const content = mat.content.trim();
+      const content = sanitizeMaterialForSubstance(mat.content.trim());
       const pageSplits = content.split(/(?====\s*HALAMAN\s+\d+)/i).filter((p) => p.trim().length > 30);
       if (pageSplits.length > 1) {
         pageSplits.slice(0, 8).forEach((chunk, idx) => {
           blocks.push({
-            title: `${mat.title} · Bagian ${idx + 1}`,
+            title: `${cleanMatTitle} · Bagian ${idx + 1}`,
             text: chunk.trim(),
           });
         });
@@ -151,7 +166,7 @@ function collectCorpusBlocks(studySet: StudySet): Array<{ title: string; text: s
           const slice = content.slice(i, i + chunkLen).trim();
           if (slice.length > 20) {
             blocks.push({
-              title: blocks.length === 0 ? mat.title : `${mat.title} · Bagian ${blocks.length + 1}`,
+              title: blocks.length === 0 ? cleanMatTitle : `${cleanMatTitle} · Bagian ${blocks.length + 1}`,
               text: slice,
             });
           }
@@ -162,7 +177,7 @@ function collectCorpusBlocks(studySet: StudySet): Array<{ title: string; text: s
 
   if (blocks.length === 0 && studySet.promptTopic.trim()) {
     blocks.push({
-      title: studySet.title || 'Topik Belajar',
+      title: formatSourceLabelForPrompt(studySet.title) || 'Topik Belajar',
       text: studySet.promptTopic.trim(),
     });
   }
@@ -248,13 +263,20 @@ export function buildLocalStudyGuideFallback(studySet: StudySet): StudyGuideData
     });
   }
 
+  const activeKg = studySet.knowledgeGraph?.nodes?.length ? studySet.knowledgeGraph : null;
+  const boundSections = activeKg
+    ? bindStudyGuideSectionsToGraph(sections, activeKg)
+    : sections.map((sec, idx) => ({ ...sec, sectionId: sec.sectionId || `sec-${idx + 1}` }));
+
   return {
     overview: isEn
       ? `Structured local fallback guide synthesized from ${blocks.length || 1} material section(s) of "${studySet.title}". You can regenerate with AI anytime once a model/key responds normally.`
       : `Panduan cadangan lokal terstruktur yang disusun otomatis dari ${blocks.length || 1} bagian materi "${studySet.title}". Anda dapat menekan "Perbarui dengan AI" kapan saja saat model/API key siap.`,
-    sections,
+    sections: boundSections,
     checklist,
     materialFingerprint: fingerprint,
+    graphId: activeKg?.id,
+    graphVersion: activeKg?.version,
     auditSummary: {
       overallStatus: 'unverified',
       reconcilerDecision: 'unverified',
@@ -612,7 +634,8 @@ export function buildLocalQuestionsFallback(params: {
       ? activeIndicators.slice(0, 4)
       : (['bloom_depth'] as VariabilityIndicatorId[]);
 
-  const topicFallback = studySet.promptTopic.trim() || studySet.title || 'Topik Belajar';
+  const cleanSetTitle = formatSourceLabelForPrompt(studySet.title);
+  const topicFallback = studySet.promptTopic.trim() || cleanSetTitle || 'Topik Belajar';
   const genericStatements = [
     isEn
       ? `Core mechanism and foundational principle of ${topicFallback}`
@@ -632,10 +655,10 @@ export function buildLocalQuestionsFallback(params: {
     facts.length > 0
       ? facts
       : genericStatements.map((s, idx) => ({
-          title: `${studySet.title} #${idx + 1}`,
+          title: `${cleanSetTitle} #${idx + 1}`,
           sentence: s,
           keywords: extractKeywordsFromText(topicFallback, 3),
-          sourceLabel: studySet.title,
+          sourceLabel: cleanSetTitle,
         }));
 
   const questions: QuestionItem[] = [];
@@ -646,7 +669,7 @@ export function buildLocalQuestionsFallback(params: {
     const thirdFact = poolFacts[(i + 2) % poolFacts.length];
     const otherFacts = poolFacts.filter((_, idx) => idx !== i % poolFacts.length);
     const keywordFocus = primary.keywords[0] || primary.sourceLabel;
-    const secondaryKw = primary.keywords[1] || studySet.title;
+    const secondaryKw = primary.keywords[1] || cleanSetTitle;
     const chk = targetChecklistItems?.[i % (targetChecklistItems.length || 1)];
     const qId = `q-local-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
 
@@ -681,8 +704,8 @@ export function buildLocalQuestionsFallback(params: {
           id: qId,
           questionType: 'multiple_choice',
           question: isEn
-            ? `Select ALL statements that accurately reflect the principles in ${studySet.title}:`
-            : `Pilih SEMUA pernyataan yang tepat sesuai konsep inti pada ${studySet.title}:`,
+            ? `Select ALL statements that accurately reflect the principles in ${cleanSetTitle}:`
+            : `Pilih SEMUA pernyataan yang tepat sesuai konsep inti pada ${cleanSetTitle}:`,
           options: rotated.map((r) => r.text),
           correctIndex: correctIndices[0] ?? 0,
           correctIndices,
