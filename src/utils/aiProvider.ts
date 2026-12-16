@@ -181,6 +181,9 @@ export function detectProviderFromApiKey(apiKey: string): AiProvider {
   if (trimmed.startsWith('AQ.') || trimmed.startsWith('AIza')) {
     return 'gemini';
   }
+  if (lower.startsWith('sk-')) {
+    return 'custom';
+  }
   return 'coarena';
 }
 
@@ -195,7 +198,8 @@ export function resolveSlotProvider(
   if (lower.startsWith('gsk_')) return 'groq';
   if (trimmed.startsWith('AQ.') || trimmed.startsWith('AIza')) return 'gemini';
   if (lower.startsWith('coa_') || lower.startsWith('ca_')) return 'coarena';
-  if (slot.provider === 'groq' || slot.provider === 'gemini' || slot.provider === 'coarena') {
+  if (lower.startsWith('sk-')) return 'custom';
+  if (slot.provider === 'groq' || slot.provider === 'gemini' || slot.provider === 'coarena' || slot.provider === 'custom') {
     return slot.provider;
   }
   return 'coarena';
@@ -317,7 +321,7 @@ export function buildProviderRequestHeaders(
       slot.customApiFormat ||
       detectCustomApiFormat(slot.customBaseUrl, slot.customModel, key);
     headers['x-ai-format'] = format;
-    const rawBase = (slot.customBaseUrl || '').trim();
+    const rawBase = (slot.customBaseUrl || '').trim() || (key.toLowerCase().startsWith('sk-') ? 'https://api.deepseek.com/v1' : 'https://api.openai.com/v1');
     if (rawBase) {
       headers['x-ai-base-url'] = normalizeCustomBaseUrl(rawBase, format);
     }

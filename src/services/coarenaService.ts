@@ -198,6 +198,103 @@ export interface ChatMessagePayload {
       >;
 }
 
+export type ReasoningControlMode = 'disabled' | 'low' | 'default';
+
+const MAX_CONCURRENT_CUSTOM_PER_ENDPOINT = 4;
+const endpointInFlightCounts = new Map<string, number>();
+const endpointWaitQueues = new Map<string, Array<() => void>>();
+
+function isReasoningHeavyModelId(modelId: string): boolean {
+  const lower = (modelId || '').toLowerCase();
+  return /(deepseek|reasoner|\br1\b|v4\.?\d|thinking|\bqwq\b|\bo1\b|\bo3\b)/i.test(lower);
+}
+
+async function acquireEndpointConcurrencyPermit(
+  endpointKey: string,
+  maxConcurrent: number,
+  signal?: AbortSignal
+): Promise<() => void> {
+  throwIfAborted(signal);
+  const current = endpointInFlightCounts.get(endpointKey) ?? 0;
+  if (current < maxConcurrent) {
+    endpointInFlightCounts.set(endpointKey, current + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const nowActive = Math.max(0, (endpointInFlightCounts.get(endpointKey) ?? 1) - 1);
+      const queue = endpointWaitQueues.get(endpointKey);
+      if (queue && queue.length > 0) {
+        const nextWake = queue.shift()!;
+        if (queue.length === 0) endpointWaitQueues.delete(endpointKey);
+        endpointInFlightCounts.set(endpointKey, nowActive);
+        nextWake();
+      } else {
+        if (nowActive === 0) {
+          endpointInFlightCounts.delete(endpointKey);
+        } else {
+          endpointInFlightCounts.set(endpointKey, nowActive);
+        }
+      }
+    };
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const queue = endpointWaitQueues.get(endpointKey) ?? [];
+    let settled = false;
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      const idx = queue.indexOf(wake);
+      if (idx !== -1) {
+        queue.splice(idx, 1);
+        if (queue.length === 0) endpointWaitQueues.delete(endpointKey);
+      }
+      reject(createAbortError());
+    };
+
+    const wake = () => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      endpointInFlightCounts.set(endpointKey, (endpointInFlightCounts.get(endpointKey) ?? 0) + 1);
+      resolve();
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    queue.push(wake);
+    endpointWaitQueues.set(endpointKey, queue);
+  });
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const nowActive = Math.max(0, (endpointInFlightCounts.get(endpointKey) ?? 1) - 1);
+    const queue = endpointWaitQueues.get(endpointKey);
+    if (queue && queue.length > 0) {
+      const nextWake = queue.shift()!;
+      if (queue.length === 0) endpointWaitQueues.delete(endpointKey);
+      endpointInFlightCounts.set(endpointKey, nowActive);
+      nextWake();
+    } else {
+      if (nowActive === 0) {
+        endpointInFlightCounts.delete(endpointKey);
+      } else {
+        endpointInFlightCounts.set(endpointKey, nowActive);
+      }
+    }
+  };
+}
+
 interface FailoverCallOptions {
   slots: ApiKeySlot[];
   activeSlotIndex: number;
@@ -210,6 +307,7 @@ interface FailoverCallOptions {
   temperature?: number;
   maxTokens?: number;
   useJsonMode?: boolean;
+  reasoningMode?: ReasoningControlMode;
   stream?: boolean;
   signal?: AbortSignal;
   onSlotMutate?: SlotMutateFn;
@@ -399,7 +497,7 @@ async function readSseChatResponse(params: {
   modelId: string;
   signal?: AbortSignal;
   onStreamUpdate?: FailoverCallOptions['onStreamUpdate'];
-}): Promise<{ content: string; reasoning: string; requestId: string }> {
+}): Promise<{ content: string; reasoning: string; requestId: string; finishReason?: string }> {
   if (!params.response.body) {
     throw new Error('Streaming response body tidak tersedia.');
   }
@@ -412,6 +510,7 @@ async function readSseChatResponse(params: {
   let content = '';
   let reasoning = '';
   let requestId = '';
+  let finishReason: string | undefined;
   let lastNotifyAt = 0;
 
   const onAbort = () => {
@@ -440,72 +539,76 @@ async function readSseChatResponse(params: {
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() ?? '';
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
 
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith(':') || line.startsWith('event:')) continue;
-      if (!line.startsWith('data:')) continue;
-      const payloadStr = line.slice(5).trim();
-      if (!payloadStr || payloadStr === '[DONE]') continue;
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith(':') || line.startsWith('event:')) continue;
+        if (!line.startsWith('data:')) continue;
+        const payloadStr = line.slice(5).trim();
+        if (!payloadStr || payloadStr === '[DONE]') continue;
 
-      try {
-        const parsed = JSON.parse(payloadStr) as {
-          coarenaRequestId?: string;
-          id?: string;
-          message?: string;
-          error?: { message?: string };
-          choices?: Array<{
-            delta?: {
-              content?: string;
-              reasoning_content?: string;
-              reasoning?: string;
-            };
-            message?: {
-              content?: string;
-              reasoning_content?: string;
-              reasoning?: string;
-            };
-          }>;
-        };
+        try {
+          const parsed = JSON.parse(payloadStr) as {
+            coarenaRequestId?: string;
+            id?: string;
+            message?: string;
+            error?: { message?: string };
+            choices?: Array<{
+              finish_reason?: string | null;
+              delta?: {
+                content?: string;
+                reasoning_content?: string;
+                reasoning?: string;
+              };
+              message?: {
+                content?: string;
+                reasoning_content?: string;
+                reasoning?: string;
+              };
+            }>;
+          };
 
-        if (parsed.error?.message) {
-          throw new Error(parsed.error.message);
-        }
-        if (parsed.coarenaRequestId && !requestId) {
-          requestId = parsed.coarenaRequestId;
-        }
-        if (parsed.id && !requestId) {
-          requestId = parsed.id;
-        }
-
-        const choice = parsed.choices?.[0];
-        const delta = choice?.delta || choice?.message;
-        if (delta) {
-          if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
-            reasoning += delta.reasoning_content;
-          } else if (typeof delta.reasoning === 'string' && delta.reasoning.length > 0) {
-            reasoning += delta.reasoning;
+          if (parsed.error?.message) {
+            throw new Error(parsed.error.message);
           }
-          if (typeof delta.content === 'string') {
-            content += delta.content;
+          if (parsed.coarenaRequestId && !requestId) {
+            requestId = parsed.coarenaRequestId;
           }
-          notifyIfReady(false);
+          if (parsed.id && !requestId) {
+            requestId = parsed.id;
+          }
+
+          const choice = parsed.choices?.[0];
+          if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+            finishReason = choice.finish_reason;
+          }
+          const delta = choice?.delta || choice?.message;
+          if (delta) {
+            if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+              reasoning += delta.reasoning_content;
+            } else if (typeof delta.reasoning === 'string' && delta.reasoning.length > 0) {
+              reasoning += delta.reasoning;
+            }
+            if (typeof delta.content === 'string') {
+              content += delta.content;
+            }
+            notifyIfReady(false);
+          }
+        } catch (err) {
+          if (isAbortError(err, params.signal)) throw err;
+          if (err instanceof Error && !err.message.includes('JSON')) {
+            throw err;
+          }
+          // Ignore partial non-JSON SSE control frames
         }
-      } catch (err) {
-        if (isAbortError(err, params.signal)) throw err;
-        if (err instanceof Error && !err.message.includes('JSON')) {
-          throw err;
-        }
-        // Ignore partial non-JSON SSE control frames
       }
-    }
     }
 
     throwIfAborted(params.signal);
     notifyIfReady(true);
-    return { content, reasoning, requestId };
+    return { content, reasoning, requestId, finishReason };
   } finally {
     params.signal?.removeEventListener('abort', onAbort);
   }
@@ -523,6 +626,7 @@ export async function callCoarenaWithFailover({
   temperature = 0.7,
   maxTokens = 2600,
   useJsonMode = false,
+  reasoningMode,
   stream = false,
   signal,
   onSlotMutate,
@@ -631,6 +735,7 @@ export async function callCoarenaWithFailover({
   for (let waitRound = 0; waitRound <= maxWaitRounds; waitRound++) {
     throwIfAborted(signal);
     const attemptedPairs = new Set<string>();
+    const attemptedIdentities = new Set<string>();
     const consideredGroqPairs: Array<{ slotIndex: number; modelId: string }> = [];
     const customRateBlocks: CustomRateBlock[] = [];
 
@@ -706,6 +811,21 @@ export async function callCoarenaWithFailover({
         if (attemptedPairs.has(attemptKey)) continue;
         attemptedPairs.add(attemptKey);
 
+        // Avoid redundant retries against the exact same upstream credential + endpoint + model
+        const normalizedCustomBase =
+          provider === 'custom'
+            ? normalizeCustomBaseUrl(
+                candidate.customBaseUrl || '',
+                candidate.customApiFormat ||
+                  detectCustomApiFormat(candidate.customBaseUrl, effectiveModel, candidate.apiKey)
+              )
+            : provider;
+        const identityKey = `${provider}::${normalizedCustomBase}::${candidate.apiKey.trim()}::${effectiveModel}`;
+        if (attemptedIdentities.has(identityKey)) {
+          continue;
+        }
+        attemptedIdentities.add(identityKey);
+
         if (provider === 'groq') {
           consideredGroqPairs.push({ slotIndex: candidate.slotIndex, modelId: effectiveModel });
           if (isSlotModelCoolingDown(candidate.slotIndex, effectiveModel)) {
@@ -741,44 +861,107 @@ export async function callCoarenaWithFailover({
       onActiveSlotChange(candidate.slotIndex);
 
       const shouldSendJsonFormat = useJsonMode && !isJsonModeKnownUnsupported(effectiveModel);
+      const isReasoningHeavy = provider !== 'groq' && isReasoningHeavyModelId(effectiveModel);
+      const effectiveReasoningMode: ReasoningControlMode | undefined =
+        provider === 'groq'
+          ? undefined
+          : reasoningMode ?? (useJsonMode && maxTokens <= 4000 ? 'disabled' : isReasoningHeavy ? 'low' : undefined);
+      const effectiveStream =
+        stream || (provider === 'custom' && isReasoningHeavy && !hasVisionContent);
+      const effectiveMaxTokens =
+        isReasoningHeavy && effectiveReasoningMode !== 'disabled' && maxTokens > 512
+          ? Math.max(maxTokens, 6144)
+          : maxTokens;
+
       const startedAt = Date.now();
+      let endpointPermitRelease: (() => void) | null = null;
 
       try {
-        const endpoint = stream ? '/api/coarena/chat/stream' : '/api/coarena/chat';
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          signal,
-          headers: buildProviderRequestHeaders(candidate, {
-            'Content-Type': 'application/json',
-          }),
-          body: JSON.stringify({
-            model: effectiveModel,
-            messages,
-            temperature,
-            max_tokens: maxTokens,
-            ...(shouldSendJsonFormat ? { response_format: { type: 'json_object' } } : {}),
-          }),
-        });
+        if (provider === 'custom') {
+          endpointPermitRelease = await acquireEndpointConcurrencyPermit(
+            `custom:${normalizedCustomBase}`,
+            MAX_CONCURRENT_CUSTOM_PER_ENDPOINT,
+            signal
+          );
+        }
+
+        const runAttemptRequest = async (
+          reqStream: boolean,
+          reqMaxTokens: number,
+          reqReasoningMode?: ReasoningControlMode
+        ) => {
+          const endpoint = reqStream ? '/api/coarena/chat/stream' : '/api/coarena/chat';
+          const response = await fetch(endpoint, {
+            method: 'POST',
+            signal,
+            headers: buildProviderRequestHeaders(candidate, {
+              'Content-Type': 'application/json',
+            }),
+            body: JSON.stringify({
+              model: effectiveModel,
+              messages,
+              temperature,
+              max_tokens: reqMaxTokens,
+              ...(shouldSendJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+              ...(reqReasoningMode ? { reasoning_mode: reqReasoningMode } : {}),
+            }),
+          });
+          return { endpoint, response };
+        };
+
+        let { endpoint, response } = await runAttemptRequest(
+          effectiveStream,
+          effectiveMaxTokens,
+          effectiveReasoningMode
+        );
 
         const headerRetryAfter = Number.parseFloat(response.headers.get('retry-after') || '');
         const resolvedProviderLabel = `${providerName} · ${effectiveModel}`;
 
         const latencyMs = Date.now() - startedAt;
-        const respContentType = (response.headers.get('content-type') || '').toLowerCase();
+        let respContentType = (response.headers.get('content-type') || '').toLowerCase();
 
         // Streaming SSE branch
-        if (stream && response.ok && respContentType.includes('text/event-stream')) {
-          const sseRes = await readSseChatResponse({
+        if (effectiveStream && response.ok && respContentType.includes('text/event-stream')) {
+          let sseRes = await readSseChatResponse({
             response,
             slotIndex: candidate.slotIndex,
             modelId: effectiveModel,
             signal,
             onStreamUpdate,
           });
+
+          // Self-heal thinking-token starvation on reasoning models: retry once with thinking disabled
+          if (
+            !sseRes.content.trim() &&
+            provider !== 'groq' &&
+            effectiveReasoningMode !== 'disabled' &&
+            (sseRes.finishReason === 'length' || sseRes.reasoning.length > 0 || isReasoningHeavy)
+          ) {
+            const retryStream = await runAttemptRequest(
+              true,
+              Math.max(effectiveMaxTokens, 6144),
+              'disabled'
+            );
+            const retryCt = (retryStream.response.headers.get('content-type') || '').toLowerCase();
+            if (retryStream.response.ok && retryCt.includes('text/event-stream')) {
+              sseRes = await readSseChatResponse({
+                response: retryStream.response,
+                slotIndex: candidate.slotIndex,
+                modelId: effectiveModel,
+                signal,
+                onStreamUpdate,
+              });
+            }
+          }
+
           const totalLatency = Date.now() - startedAt;
 
           if (!sseRes.content.trim()) {
-            lastErrorMessage = 'Model mengembalikan respons stream kosong.';
+            lastErrorMessage =
+              sseRes.finishReason === 'length'
+                ? 'Reasoning model kehabisan batas token sebelum menulis jawaban (finish_reason: length).'
+                : 'Model mengembalikan respons stream kosong.';
             recordSlotModelCall({
               slotIndex: candidate.slotIndex,
               modelId: effectiveModel,
@@ -818,7 +1001,7 @@ export async function callCoarenaWithFailover({
         }
 
         // Standard JSON response (or error JSON from /stream before headers sent)
-        const parsed = await parseJsonResponseSafe<{
+        let parsed = await parseJsonResponseSafe<{
           choices?: Array<{
             message?: {
               content?: string;
@@ -837,25 +1020,58 @@ export async function callCoarenaWithFailover({
           throw new Error(formatHtmlBackendError(endpoint, parsed.status));
         }
 
-        const data = parsed.data;
+        let data = parsed.data;
 
         if (parsed.ok && data) {
-          const msgObj = data?.choices?.[0]?.message;
-          const content = msgObj?.content;
-          const extraReasoning =
+          let msgObj = data?.choices?.[0]?.message;
+          let content = msgObj?.content;
+          let finishReason = data?.choices?.[0]?.finish_reason;
+          let extraReasoning =
             typeof msgObj?.reasoning_content === 'string'
               ? msgObj.reasoning_content
               : typeof msgObj?.reasoning === 'string'
               ? msgObj.reasoning
               : undefined;
 
+          // Self-heal empty content caused by reasoning_content consuming max_tokens
+          if (
+            (typeof content !== 'string' || !content.trim()) &&
+            provider !== 'groq' &&
+            effectiveReasoningMode !== 'disabled' &&
+            (finishReason === 'length' || Boolean(extraReasoning) || isReasoningHeavy)
+          ) {
+            const retryJson = await runAttemptRequest(
+              false,
+              Math.max(effectiveMaxTokens, 6144),
+              'disabled'
+            );
+            const retryParsed = await parseJsonResponseSafe<typeof data>(retryJson.response);
+            if (retryParsed.ok && retryParsed.data) {
+              data = retryParsed.data;
+              msgObj = data?.choices?.[0]?.message;
+              content = msgObj?.content;
+              finishReason = data?.choices?.[0]?.finish_reason;
+              extraReasoning =
+                typeof msgObj?.reasoning_content === 'string'
+                  ? msgObj.reasoning_content
+                  : typeof msgObj?.reasoning === 'string'
+                  ? msgObj.reasoning
+                  : undefined;
+            }
+          }
+
+          const finalLatency = Date.now() - startedAt;
+
           if (typeof content !== 'string' || !content.trim()) {
-            lastErrorMessage = 'Model mengembalikan respons kosong.';
+            lastErrorMessage =
+              finishReason === 'length'
+                ? 'Reasoning model kehabisan batas token sebelum menulis jawaban (finish_reason: length).'
+                : 'Model mengembalikan respons kosong.';
             recordSlotModelCall({
               slotIndex: candidate.slotIndex,
               modelId: effectiveModel,
               ok: false,
-              latencyMs,
+              latencyMs: finalLatency,
             });
             coordinator.releaseSlot(candidate.slotIndex);
             if (i < ordered.length - 1) {
@@ -882,7 +1098,7 @@ export async function callCoarenaWithFailover({
             slotIndex: candidate.slotIndex,
             modelId: effectiveModel,
             ok: true,
-            latencyMs,
+            latencyMs: finalLatency,
           });
 
           const requestId = data?.coarenaRequestId || data?.id || '';
@@ -903,7 +1119,7 @@ export async function callCoarenaWithFailover({
             requestId,
             usedSlotIndex: candidate.slotIndex,
             modelId: effectiveModel,
-            latencyMs,
+            latencyMs: finalLatency,
           };
         }
 
@@ -1042,9 +1258,10 @@ export async function callCoarenaWithFailover({
           }
           continue;
         }
-      } finally {
-        rateLease.release();
-      }
+        } finally {
+          endpointPermitRelease?.();
+          rateLease.release();
+        }
       }
     }
 
@@ -1179,8 +1396,10 @@ async function repairJsonWithAi<T>(params: {
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
       temperature: 0.1,
-      maxTokens: params.maxTokens ?? 3200,
+      maxTokens: Math.max(params.maxTokens ?? 6144, 6144),
       useJsonMode: true,
+      reasoningMode: 'disabled',
+      stream: true,
       signal: params.signal,
       onSlotMutate: params.onSlotMutate,
       _slotCoordinator: params._slotCoordinator,
@@ -2390,8 +2609,9 @@ ${
     allowModelFallback: false,
     preferLightweightFallback: false,
     temperature: likertLevel >= 4 ? 0.6 : 0.5,
-    maxTokens: leanMode ? 3600 : 6000,
+    maxTokens: leanMode ? 6000 : 9000,
     useJsonMode: true,
+    reasoningMode: leanMode ? 'disabled' : 'low',
     stream: true,
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
@@ -2566,8 +2786,10 @@ async function auditQuestionsWithSixAgentCouncil(params: {
       availableModels: params.availableModels,
       allowModelFallback: false,
       temperature: 0.12,
-      maxTokens: isPostReconcile ? 1600 : 2200,
+      maxTokens: isPostReconcile ? 3600 : 4500,
       useJsonMode: true,
+      reasoningMode: 'low',
+      stream: true,
       signal: params.signal,
       _slotCoordinator: params.coordinator,
       messages: [
@@ -2650,8 +2872,10 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${substancePay
         availableModels: params.availableModels,
         allowModelFallback: false,
         temperature: 0.2,
-        maxTokens: 1800,
+        maxTokens: 4500,
         useJsonMode: true,
+        reasoningMode: 'disabled',
+        stream: true,
         signal: params.signal,
         _slotCoordinator: params.coordinator,
         messages: [
@@ -2702,8 +2926,10 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
         availableModels: params.availableModels,
         allowModelFallback: false,
         temperature: 0.2,
-        maxTokens: 2400,
+        maxTokens: 4800,
         useJsonMode: true,
+        reasoningMode: 'disabled',
+        stream: true,
         signal: params.signal,
         _slotCoordinator: params.coordinator,
         messages: [
@@ -2754,8 +2980,10 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
         availableModels: params.availableModels,
         allowModelFallback: false,
         temperature: 0.15,
-        maxTokens: 2800,
+        maxTokens: 6144,
         useJsonMode: true,
+        reasoningMode: 'low',
+        stream: true,
         signal: params.signal,
         _slotCoordinator: params.coordinator,
         messages: [
@@ -4557,8 +4785,9 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
     allowModelFallback: false,
     preferLightweightFallback: false,
     temperature: 0.3,
-    maxTokens: params.leanMode ? 4500 : 8200,
+    maxTokens: params.leanMode ? 6500 : 10000,
     useJsonMode: true,
+    reasoningMode: params.leanMode ? 'disabled' : 'low',
     stream: true,
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
@@ -4994,8 +5223,9 @@ export async function generateStudyGuide(params: {
         allowModelFallback: false,
         preferLightweightFallback: true,
         temperature,
-        maxTokens,
+        maxTokens: Math.max(maxTokens, 4800),
         useJsonMode: true,
+        reasoningMode: role === 'chief_editor' ? 'low' : 'disabled',
         stream: true,
         signal: params.signal,
         onSlotMutate: params.onSlotMutate,
@@ -5109,8 +5339,10 @@ export async function generateFlashcards(params: {
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
       temperature: 0.6,
-      maxTokens: 3800,
+      maxTokens: 5200,
       useJsonMode: true,
+      reasoningMode: 'disabled',
+      stream: true,
       signal: params.signal,
       onSlotMutate: params.onSlotMutate,
       messages: [
@@ -5275,7 +5507,9 @@ If the student asks for a 3D Calculus visualization (3D surface z=f(x,y), tangen
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.6,
-    maxTokens: 2800,
+    maxTokens: 4800,
+    reasoningMode: 'low',
+    stream: true,
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages,
@@ -5647,8 +5881,10 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           model: params.model,
           slotModelOverrides: params.slotModelOverrides,
           temperature: 0.3,
-          maxTokens: segments.length > 1 ? 4200 : 5500,
+          maxTokens: segments.length > 1 ? 6500 : 8000,
           useJsonMode: true,
+          reasoningMode: 'disabled',
+          stream: true,
           signal: params.signal,
           onSlotMutate: params.onSlotMutate,
           _slotCoordinator: coordinator,
@@ -5738,8 +5974,10 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           model: params.model,
           slotModelOverrides: params.slotModelOverrides,
           temperature: 0.25,
-          maxTokens: 2800,
+          maxTokens: 4800,
           useJsonMode: true,
+          reasoningMode: 'disabled',
+          stream: true,
           signal: params.signal,
           onSlotMutate: params.onSlotMutate,
           _slotCoordinator: coordinator,
@@ -6055,8 +6293,10 @@ export async function generateWeakSpotDrillQuestions(params: {
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.55,
-    maxTokens: 4800,
+    maxTokens: 6144,
     useJsonMode: true,
+    reasoningMode: 'low',
+    stream: true,
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     _slotCoordinator: coordinator,
@@ -6448,7 +6688,8 @@ export async function startFeynmanChallenge(params: {
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.65,
-    maxTokens: 600,
+    maxTokens: 1200,
+    reasoningMode: 'disabled',
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages: [
@@ -6510,8 +6751,10 @@ export async function evaluateFeynmanExplanation(params: {
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
     temperature: 0.4,
-    maxTokens: 1600,
+    maxTokens: 3200,
     useJsonMode: true,
+    reasoningMode: 'disabled',
+    stream: true,
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages: [

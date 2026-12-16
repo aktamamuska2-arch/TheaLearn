@@ -340,7 +340,11 @@ async function callSlotAgent(params: {
             { role: 'user', content: params.userPrompt },
           ],
           temperature: params.temperature ?? 0.35,
-          max_tokens: params.maxTokens ?? 3200,
+          reasoning_mode: (params.maxTokens ?? 3200) <= 1800 ? 'disabled' : 'low',
+          max_tokens:
+            (params.maxTokens ?? 3200) <= 1800
+              ? params.maxTokens ?? 1800
+              : Math.max(params.maxTokens ?? 3200, 6144),
         }),
       });
 

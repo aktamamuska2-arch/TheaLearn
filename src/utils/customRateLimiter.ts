@@ -1,5 +1,5 @@
-import type { ApiKeySlot, CustomApiFormat, CustomRateLimits, CustomRateLimitScope } from '../types';
-import { createAbortError, sleepWithAbort } from './abort';
+import type { ApiKeySlot, CustomApiFormat, CustomRateLimits, CustomRateLimitScope } from '../types.ts';
+import { createAbortError, sleepWithAbort } from './abort.ts';
 
 export const CUSTOM_RATE_DAILY_STORAGE_KEY = 'thealearn_custom_rate_daily_v1';
 export const CUSTOM_RATE_WAIT_CAP_MS = 65_000;

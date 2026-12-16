@@ -205,7 +205,9 @@ export default function App() {
   const prefetchLockRef = useRef(false);
   const prefetchCooldownUntilRef = useRef(0);
   const architectInFlightRef = useRef<Set<string>>(new Set());
+  const architectCooldownUntilRef = useRef<Record<string, number>>({});
   const reauditLockRef = useRef(false);
+  const reauditCooldownUntilRef = useRef(0);
   const slotsRef = useRef<ApiKeySlot[]>(slots);
   const activeSlotRef = useRef<number>(activeSlotIndex);
   const questionResetEpochRef = useRef<number>(0);
@@ -598,6 +600,9 @@ export default function App() {
 
       if (!needsArchitect) return targetSet;
       if (architectInFlightRef.current.has(targetSet.id)) return targetSet;
+      if (!notifyUser && Date.now() < (architectCooldownUntilRef.current[targetSet.id] ?? 0)) {
+        return targetSet;
+      }
 
       const controller = new AbortController();
       architectAbortRef.current = controller;
@@ -680,9 +685,13 @@ export default function App() {
           studyGuide: guide,
           updatedAt: Date.now(),
         }));
+        if (!guide.checklist || guide.checklist.length === 0 || guide.isLocalFallback) {
+          architectCooldownUntilRef.current[targetSet.id] = Date.now() + 120_000;
+        }
         return updated;
       } catch (err) {
         if (isAbortError(err, controller.signal)) return targetSet;
+        architectCooldownUntilRef.current[targetSet.id] = Date.now() + 120_000;
         throw err;
       } finally {
         if (architectAbortRef.current === controller) {
@@ -693,6 +702,19 @@ export default function App() {
     },
     [selectedModel, slotModelOverrides, availableModels, isId, showToast, updateSetById, mutateSlot, syncSlots, syncActiveSlot, appendTraceEvent]
   );
+
+  const usableSlotSignature = slots
+    .map((s) => {
+      const hasKey = s.apiKey.trim().length > 0;
+      const usable =
+        hasKey &&
+        s.status !== 'invalid' &&
+        s.status !== 'exhausted' &&
+        !isCustomSlotDailyExhausted(s);
+      const nonInvalid = hasKey && s.status !== 'invalid' && !isCustomSlotDailyExhausted(s);
+      return `${s.slotIndex}:${usable ? 'u' : nonInvalid ? 'c' : 'x'}:${s.customBaseUrl || ''}:${s.customModel || ''}`;
+    })
+    .join('|');
 
   // Aggressive Zero-Wait Prefetcher: keeps >=5 unanswered questions ready in Smart Study & pre-warms from nearby tabs
   useEffect(() => {
@@ -705,11 +727,16 @@ export default function App() {
     if (!isPrefetchTab || !activeSet) return;
     if (activeSet.materials.length === 0 && !activeSet.promptTopic.trim()) return;
     if (Date.now() < prefetchCooldownUntilRef.current) return;
-    const hasConfiguredKey = slots.some(
-      (s) => s.apiKey.trim().length > 0 && s.status !== 'invalid' && !isCustomSlotDailyExhausted(s)
+    const liveSlots = slotsRef.current;
+    const hasConfiguredKey = liveSlots.some(
+      (s) =>
+        s.apiKey.trim().length > 0 &&
+        s.status !== 'invalid' &&
+        s.status !== 'exhausted' &&
+        !isCustomSlotDailyExhausted(s)
     );
     if (!hasConfiguredKey) return;
-    if (prefetchLockRef.current || isGenerating) return;
+    if (prefetchLockRef.current || isGenerating || explicitGenAbortRef.current) return;
 
     const currentIdx = questionIndexBySet[activeSet.id] ?? 0;
     const unansweredAhead = activeSet.questions
@@ -735,8 +762,10 @@ export default function App() {
           ? Math.min(6, Math.max(3, barRemainingNeeded - unansweredAhead))
           : 3;
 
-      // Never block prefetch on Study Guide Architect — run in parallel if needed
-      void ensureStudyGuideArchitect(activeSet, false).catch(() => {});
+      // Never block prefetch on Study Guide Architect — run in parallel only when not cooling down
+      if (Date.now() >= (architectCooldownUntilRef.current[targetSetId] ?? 0)) {
+        void ensureStudyGuideArchitect(activeSet, false).catch(() => {});
+      }
 
       const targetChecklistItems = selectNextUncoveredChecklistItems(activeSet, batchSize);
       generateAdaptiveQuestions({
@@ -779,10 +808,17 @@ export default function App() {
           });
         },
       })
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          const aiCount = res.questions.filter((q) => !q.isLocalFallback).length;
+          if (aiCount === 0) {
+            prefetchCooldownUntilRef.current = Date.now() + 90_000;
+          }
+        })
         .catch((err) => {
           if (isAbortError(err, controller.signal)) return;
-          // Back off for 60s on failure so background prefetch never loops/spams API keys
-          prefetchCooldownUntilRef.current = Date.now() + 60_000;
+          // Back off for 90s on failure so background prefetch never loops/spams API keys
+          prefetchCooldownUntilRef.current = Date.now() + 90_000;
         })
         .finally(() => {
           if (prefetchAbortRef.current === controller) {
@@ -797,7 +833,7 @@ export default function App() {
     activeTab,
     activeSet,
     questionIndexBySet,
-    slots,
+    usableSlotSignature,
     selectedModel,
     slotModelOverrides,
     availableModels,
@@ -816,8 +852,10 @@ export default function App() {
 
   // Silent Background Auto-Reauditor: rescues unanswered non-fallback 'unverified' questions when idle
   useEffect(() => {
-    if (!storageReady || isApiKeyModalOpen || !activeSet || isGenerating || prefetchLockRef.current || reauditLockRef.current) return;
-    const hasHealthyKey = slots.some(
+    if (!storageReady || isApiKeyModalOpen || !activeSet || isGenerating || explicitGenAbortRef.current || prefetchLockRef.current || reauditLockRef.current) return;
+    if (Date.now() < reauditCooldownUntilRef.current) return;
+    const liveSlots = slotsRef.current;
+    const hasHealthyKey = liveSlots.some(
       (s) =>
         s.apiKey.trim().length > 0 &&
         s.status !== 'invalid' &&
@@ -846,6 +884,42 @@ export default function App() {
 
     const epochAtStart = questionResetEpochRef.current;
     const targetSetId = activeSet.id;
+    const candidateIds = new Set(candidates.map((c) => c.id));
+
+    const stampAttemptedCandidates = (updates?: Map<string, QuestionItem>) => {
+      const attemptTs = Date.now();
+      updateSetById(targetSetId, (prev) => ({
+        ...prev,
+        questions: prev.questions.map((q) => {
+          const updated = updates?.get(q.id);
+          if (updated) {
+            return {
+              ...updated,
+              auditSummary: updated.auditSummary
+                ? { ...updated.auditSummary, lastAuditAttemptAt: updated.auditSummary.lastAuditAttemptAt ?? attemptTs }
+                : undefined,
+            };
+          }
+          if (candidateIds.has(q.id)) {
+            return {
+              ...q,
+              auditSummary: {
+                ...(q.auditSummary || {
+                  substanceVerdict: 'unverified',
+                  psychometricVerdict: 'unverified',
+                  editorialVerdict: 'unverified',
+                  arbitratorDecision: 'unverified',
+                  overallStatus: 'unverified',
+                }),
+                lastAuditAttemptAt: attemptTs,
+              },
+            };
+          }
+          return q;
+        }),
+        updatedAt: attemptTs,
+      }));
+    };
 
     reauditUnverifiedQuestions({
       studySet: activeSet,
@@ -861,21 +935,25 @@ export default function App() {
       onTraceEvent: appendTraceEvent,
     })
       .then(({ updatedById }) => {
-        if (
-          controller.signal.aborted ||
-          questionResetEpochRef.current !== epochAtStart ||
-          updatedById.size === 0
-        ) {
+        if (controller.signal.aborted || questionResetEpochRef.current !== epochAtStart) {
           return;
         }
-        updateSetById(targetSetId, (prev) => ({
-          ...prev,
-          questions: prev.questions.map((q) => updatedById.get(q.id) ?? q),
-          updatedAt: Date.now(),
-        }));
+        const anyStillUnverified =
+          updatedById.size === 0 ||
+          Array.from(updatedById.values()).some(
+            (uq) => computeOverallAuditStatus(uq.auditSummary) === 'unverified'
+          );
+        if (anyStillUnverified) {
+          reauditCooldownUntilRef.current = Date.now() + 120_000;
+        }
+        stampAttemptedCandidates(updatedById);
       })
-      .catch(() => {
-        // Silent best-effort background upgrade
+      .catch((err) => {
+        if (isAbortError(err, controller.signal)) return;
+        reauditCooldownUntilRef.current = Date.now() + 120_000;
+        if (questionResetEpochRef.current === epochAtStart) {
+          stampAttemptedCandidates();
+        }
       })
       .finally(() => {
         if (reauditAbortRef.current === controller) {
@@ -888,7 +966,7 @@ export default function App() {
     activeSet,
     isApiKeyModalOpen,
     isGenerating,
-    slots,
+    usableSlotSignature,
     selectedModel,
     slotModelOverrides,
     availableModels,
@@ -936,6 +1014,8 @@ export default function App() {
       )
     );
     prefetchCooldownUntilRef.current = 0;
+    reauditCooldownUntilRef.current = 0;
+    architectCooldownUntilRef.current = {};
     showToast(
       isId ? 'Semua status limit key direset ke Siap.' : 'Exhausted key statuses reset.',
       'info'

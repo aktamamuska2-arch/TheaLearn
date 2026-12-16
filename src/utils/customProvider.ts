@@ -1,5 +1,5 @@
-import type { ApiKeySlot, CustomApiFormat, CustomRateLimits, SlotModelOverrides } from '../types';
-import { sanitizeCustomRateLimits } from './customRateLimiter';
+import type { ApiKeySlot, CustomApiFormat, CustomRateLimits, SlotModelOverrides } from '../types.ts';
+import { sanitizeCustomRateLimits } from './customRateLimiter.ts';
 
 export interface CustomProviderPreset {
   id: string;

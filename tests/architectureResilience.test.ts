@@ -190,15 +190,18 @@ function makeSampleStudySet(id: string, title: string): StudySet {
   };
 }
 
-function makeSlots(keys: Record<number, { apiKey: string; provider?: 'coarena' | 'groq' | 'gemini' }>): ApiKeySlot[] {
+function makeSlots(keys: Record<number, Partial<ApiKeySlot> & { apiKey: string }>): ApiKeySlot[] {
   return Array.from({ length: 6 }, (_, idx) => {
     const slotIndex = idx + 1;
     const cfg = keys[slotIndex];
     return {
       slotIndex,
-      label: `Key ${slotIndex}`,
+      label: cfg?.label ?? `Key ${slotIndex}`,
       apiKey: cfg?.apiKey ?? '',
       provider: cfg?.provider,
+      customBaseUrl: cfg?.customBaseUrl,
+      customApiFormat: cfg?.customApiFormat,
+      customModel: cfg?.customModel,
       status: cfg?.apiKey ? 'ready' : 'empty',
       requestCount: 0,
     };
@@ -664,3 +667,140 @@ describe('Architectural Fix #5: End-to-end AbortController cancellation', () => 
     }
   });
 });
+
+describe('Reasoning Model Resilience & Identical-Endpoint Deduplication', () => {
+  it('self-heals finish_reason=length empty content on reasoning models via reasoning_mode=disabled retry', async () => {
+    const prevFetch = globalThis.fetch;
+    clearSlotModelCooldowns();
+
+    try {
+      let parentSlots = makeSlots({
+        1: {
+          apiKey: 'rc_test_synthetic_key_1',
+          provider: 'custom',
+          customBaseUrl: 'https://api.example.com/v1',
+          customApiFormat: 'openai',
+          customModel: 'deepseek-v4.1-flash-1214-free',
+        },
+      });
+
+      const recordedPayloads: Array<{ reasoning_mode?: string; max_tokens?: number }> = [];
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          reasoning_mode?: string;
+          max_tokens?: number;
+        };
+        recordedPayloads.push(body);
+
+        if (recordedPayloads.length === 1) {
+          return new Response(
+            JSON.stringify({
+              id: 'resp-starved',
+              choices: [
+                {
+                  finish_reason: 'length',
+                  message: { content: '', reasoning_content: 'long chain of thought...' },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        return new Response(
+          JSON.stringify({
+            id: 'resp-recovered',
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: { content: '{"ok":true}' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const res = await callCoarenaWithFailover({
+        slots: parentSlots,
+        activeSlotIndex: 1,
+        model: 'deepseek-v4.1-flash-1214-free',
+        maxTokens: 2000,
+        messages: [{ role: 'user', content: 'Return JSON' }],
+        onSlotMutate: (slotIndex, updater) => {
+          parentSlots = applySingleSlotMutation(parentSlots, slotIndex, updater);
+        },
+        onSlotsChange: (next) => {
+          parentSlots = next;
+        },
+        onActiveSlotChange: () => {},
+      });
+
+      assert.equal(res.content, '{"ok":true}');
+      assert.equal(recordedPayloads.length, 2);
+      assert.equal(recordedPayloads[0].reasoning_mode, 'low');
+      assert.ok((recordedPayloads[0].max_tokens ?? 0) >= 6144);
+      assert.equal(recordedPayloads[1].reasoning_mode, 'disabled');
+      assert.equal(parentSlots[0].status, 'active');
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearSlotModelCooldowns();
+    }
+  });
+
+  it('deduplicates identical custom endpoint + API key + model across slots so failures do not spin 6x', async () => {
+    const prevFetch = globalThis.fetch;
+    clearSlotModelCooldowns();
+
+    try {
+      const sharedConfig = {
+        apiKey: 'rc_test_shared_key_only',
+        provider: 'custom' as const,
+        customBaseUrl: 'https://api.example.com/v1',
+        customApiFormat: 'openai' as const,
+        customModel: 'deepseek-v4.1-flash-1214-free',
+      };
+      let parentSlots = makeSlots({
+        1: sharedConfig,
+        2: sharedConfig,
+        3: sharedConfig,
+        4: sharedConfig,
+        5: sharedConfig,
+        6: sharedConfig,
+      });
+
+      let fetchCount = 0;
+      globalThis.fetch = (async () => {
+        fetchCount++;
+        return new Response(
+          JSON.stringify({ error: { message: 'Model error 502' } }),
+          { status: 502, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      await assert.rejects(() =>
+        callCoarenaWithFailover({
+          slots: parentSlots,
+          activeSlotIndex: 1,
+          model: 'deepseek-v4.1-flash-1214-free',
+          maxTokens: 1200,
+          useJsonMode: true,
+          messages: [{ role: 'user', content: 'Test' }],
+          onSlotMutate: (slotIndex, updater) => {
+            parentSlots = applySingleSlotMutation(parentSlots, slotIndex, updater);
+          },
+          onSlotsChange: (next) => {
+            parentSlots = next;
+          },
+          onActiveSlotChange: () => {},
+        })
+      );
+
+      assert.equal(fetchCount, 1, 'Identical custom credential + URL + model should only attempt once per round');
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearSlotModelCooldowns();
+    }
+  });
+});
+

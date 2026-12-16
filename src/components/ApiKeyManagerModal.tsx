@@ -488,7 +488,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         body: JSON.stringify({
           model: modelToPing,
           messages: [{ role: 'user', content: 'Reply OK' }],
-          max_tokens: 64,
+          max_tokens: 128,
+          reasoning_mode: 'disabled',
           temperature: 0,
         }),
       });

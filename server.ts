@@ -18,8 +18,8 @@ import {
   detectCustomApiFormat,
   normalizeCustomApiFormat,
   validateCustomBaseUrlSyntax,
-} from './src/utils/customProvider';
-import type { CustomApiFormat } from './src/types';
+} from './src/utils/customProvider.ts';
+import type { CustomApiFormat } from './src/types.ts';
 
 dotenv.config();
 
@@ -148,19 +148,21 @@ function resolveUpstreamConfig(req: express.Request): ResolvedUpstreamConfig {
 
   // Explicit Custom mode always takes precedence so users can route any key prefix through their own gateway.
   // Never attach server-side GROQ_API_KEY or GEMINI_API_KEY to a custom endpoint.
-  if (headerProviderRaw === 'custom') {
+  if (headerProviderRaw === 'custom' || lowerKey.startsWith('sk-')) {
     const rawBaseUrl =
-      typeof req.headers['x-ai-base-url'] === 'string' ? req.headers['x-ai-base-url'].trim() : '';
+      typeof req.headers['x-ai-base-url'] === 'string' && req.headers['x-ai-base-url'].trim()
+        ? req.headers['x-ai-base-url'].trim()
+        : 'https://api.deepseek.com/v1';
     const explicitFormat = normalizeCustomApiFormat(req.headers['x-ai-format']);
     const apiFormat = explicitFormat ?? detectCustomApiFormat(rawBaseUrl, undefined, rawKey);
     const syntax = validateCustomBaseUrlSyntax(rawBaseUrl, apiFormat);
     return {
       provider: 'custom',
       apiKey: rawKey,
-      baseUrl: syntax.ok ? syntax.normalized : '',
-      displayName: apiFormat === 'anthropic' ? 'Custom AI (Anthropic)' : 'Custom AI (OpenAI)',
+      baseUrl: syntax.ok ? syntax.normalized : 'https://api.deepseek.com/v1',
+      displayName: apiFormat === 'anthropic' ? 'Custom AI (Anthropic)' : 'DeepSeek / Custom AI (OpenAI)',
       apiFormat,
-      ...(syntax.ok ? {} : { customUrlError: syntax.error }),
+      ...(syntax.ok || lowerKey.startsWith('sk-') ? {} : { customUrlError: syntax.error }),
     };
   }
 
@@ -515,6 +517,20 @@ function trimMessagesForGroqBudget(messages: unknown[]): unknown[] {
   return cloned;
 }
 
+type ReasoningControlMode = 'disabled' | 'low' | 'default';
+
+function normalizeReasoningMode(raw: unknown): ReasoningControlMode | undefined {
+  if (raw === 'disabled' || raw === 'low' || raw === 'default') {
+    return raw;
+  }
+  return undefined;
+}
+
+function isReasoningHeavyModel(modelId: string): boolean {
+  const lower = (modelId || '').toLowerCase();
+  return /(deepseek|reasoner|\br1\b|v4\.?\d|thinking|\bqwq\b|\bo1\b|\bo3\b)/i.test(lower);
+}
+
 function buildUpstreamChatPayload(params: {
   provider: UpstreamProvider;
   model: string;
@@ -524,9 +540,21 @@ function buildUpstreamChatPayload(params: {
   responseFormat?: Record<string, unknown>;
   includeResponseFormat: boolean;
   includeReasoningEffort: boolean;
+  reasoningMode?: ReasoningControlMode;
   stream: boolean;
 }): Record<string, unknown> {
-  const { provider, model, messages, temperature, maxTokens, responseFormat, includeResponseFormat, includeReasoningEffort, stream } = params;
+  const {
+    provider,
+    model,
+    messages,
+    temperature,
+    maxTokens,
+    responseFormat,
+    includeResponseFormat,
+    includeReasoningEffort,
+    reasoningMode,
+    stream,
+  } = params;
   const hasVision = messagesContainImage(messages);
   const resolvedModel = provider === 'groq' && hasVision ? GROQ_VISION_MODEL : model;
 
@@ -541,10 +569,13 @@ function buildUpstreamChatPayload(params: {
       ? [{ role: 'system', content: 'Respond strictly in valid JSON.' }, ...budgetedMessages]
       : budgetedMessages;
 
+  const lowerResolvedModel = resolvedModel.toLowerCase();
+  const isDeepSeekReasoner = lowerResolvedModel.includes('reasoner');
+
   const payload: Record<string, unknown> = {
     model: resolvedModel,
     messages: finalMessages,
-    temperature,
+    ...(isDeepSeekReasoner ? {} : { temperature }),
   };
 
   if (provider === 'groq') {
@@ -579,7 +610,25 @@ function buildUpstreamChatPayload(params: {
       payload.max_completion_tokens = Math.min(2800, maxTokens, availableForOutput);
     }
   } else {
-    payload.max_tokens = maxTokens;
+    // Ensure always-on reasoning models (e.g. DeepSeek V4/R1/Reasoner) have enough headroom
+    // so reasoning_content never starves final content down to empty string.
+    const needsReasoningHeadroom =
+      isReasoningHeavyModel(resolvedModel) &&
+      reasoningMode !== 'disabled' &&
+      maxTokens > 512;
+    payload.max_tokens = needsReasoningHeadroom
+      ? Math.max(maxTokens, 6144)
+      : maxTokens;
+
+    if (includeReasoningEffort && reasoningMode && reasoningMode !== 'default') {
+      if (reasoningMode === 'disabled') {
+        // NEVER send reasoning_effort: "none" to OpenAI-compatible DeepSeek gateways (can trigger 503);
+        // thinking: { type: "disabled" } is the safe fast-JSON toggle.
+        payload.thinking = { type: 'disabled' };
+      } else if (reasoningMode === 'low') {
+        payload.reasoning_effort = 'low';
+      }
+    }
   }
 
   if (includeResponseFormat && responseFormat) {
@@ -591,7 +640,15 @@ function buildUpstreamChatPayload(params: {
   return payload;
 }
 
-function shouldRetryWithoutOptionalParams(status: number, errText: string): boolean {
+function shouldRetryWithoutOptionalParams(
+  status: number,
+  errText: string,
+  hadThinkingControl = false
+): boolean {
+  // Some gateways reject thinking/reasoning_effort with 400/422 or temporary 503
+  if (hadThinkingControl && (status === 400 || status === 422 || status === 503)) {
+    return true;
+  }
   if (status !== 400 && status !== 422) return false;
   const lower = errText.toLowerCase();
   return (
@@ -603,9 +660,12 @@ function shouldRetryWithoutOptionalParams(status: number, errText: string): bool
     lower.includes('failed_generation') ||
     lower.includes('reasoning_effort') ||
     lower.includes('reasoning_format') ||
+    lower.includes('thinking') ||
     lower.includes('unsupported') ||
     lower.includes('not supported') ||
-    lower.includes('invalid_request')
+    lower.includes('invalid_request') ||
+    lower.includes('temperature') ||
+    lower.includes('param')
   );
 }
 
@@ -1400,9 +1460,12 @@ function resolveServerPort(): number {
     if (Number.isFinite(cliPort) && cliPort > 0) return cliPort;
   }
   const envPort = Number(process.env.PORT || 0);
-  const nginxPort = Number(process.env.NGINX_PORT || 0);
-  if (envPort > 0 && envPort !== nginxPort) {
+  if (envPort > 0) {
     return envPort;
+  }
+  const nginxPort = Number(process.env.NGINX_PORT || 0);
+  if (nginxPort > 0) {
+    return nginxPort;
   }
   return Number(process.env.DEFAULT_APP_PORT || 3000);
 }
@@ -1596,15 +1659,16 @@ async function startServer() {
         : 0.7;
     const maxTokens =
       typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)
-        ? Math.max(64, Math.min(16000, Math.round(body.max_tokens)))
+        ? Math.max(64, Math.min(24000, Math.round(body.max_tokens)))
         : 2400;
     const responseFormat =
       body.response_format && typeof body.response_format === 'object'
         ? (body.response_format as Record<string, unknown>)
         : undefined;
+    const reasoningMode = normalizeReasoningMode(body.reasoning_mode);
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 85000);
+    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 105000);
     const onResClose = () => {
       if (!res.writableEnded) {
         controller.abort(new Error('client_closed'));
@@ -1776,6 +1840,7 @@ async function startServer() {
         responseFormat,
         includeResponseFormat,
         includeReasoningEffort,
+        reasoningMode,
         stream: false,
       });
 
@@ -1808,10 +1873,16 @@ async function startServer() {
 
     try {
       const hasResponseFormat = Boolean(responseFormat);
+      const hasThinkingControl = Boolean(reasoningMode && reasoningMode !== 'default' && cfg.provider !== 'groq');
       let attempt = await executeUpstream(hasResponseFormat, true);
 
-      // Automatically retry without response_format / reasoning_effort if upstream rejects them (400/422)
-      if (!attempt.upstream.ok && shouldRetryWithoutOptionalParams(attempt.upstream.status, JSON.stringify(attempt.data || {}))) {
+      // Step 1: if reasoning/thinking control caused 400/422/503, drop thinking control while preserving response_format
+      if (!attempt.upstream.ok && hasThinkingControl && shouldRetryWithoutOptionalParams(attempt.upstream.status, JSON.stringify(attempt.data || {}), true)) {
+        attempt = await executeUpstream(hasResponseFormat, false);
+      }
+
+      // Step 2: if still failing 400/422 on optional params like response_format, retry bare payload
+      if (!attempt.upstream.ok && shouldRetryWithoutOptionalParams(attempt.upstream.status, JSON.stringify(attempt.data || {}), false)) {
         attempt = await executeUpstream(false, false);
       }
 
@@ -1846,7 +1917,7 @@ async function startServer() {
       res.status(isTimeout ? 504 : 502).json({
         error: {
           message: isTimeout
-            ? `Permintaan ke ${cfg.displayName} melebihi batas waktu (85 detik).`
+            ? `Permintaan ke ${cfg.displayName} melebihi batas waktu (105 detik).`
             : formatUpstreamFetchError(error, cfg.displayName, cfg.provider === 'custom'),
           code: isTimeout ? 'upstream_timeout' : 'upstream_network_error',
         },
@@ -1892,15 +1963,16 @@ async function startServer() {
         : 0.7;
     const maxTokens =
       typeof body.max_tokens === 'number' && Number.isFinite(body.max_tokens)
-        ? Math.max(64, Math.min(16000, Math.round(body.max_tokens)))
+        ? Math.max(64, Math.min(24000, Math.round(body.max_tokens)))
         : 2400;
     const responseFormat =
       body.response_format && typeof body.response_format === 'object'
         ? (body.response_format as Record<string, unknown>)
         : undefined;
+    const reasoningMode = normalizeReasoningMode(body.reasoning_mode);
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 95000);
+    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 120000);
     const onResClose = () => {
       if (!res.writableEnded) {
         controller.abort(new Error('client_closed'));
@@ -2167,6 +2239,7 @@ async function startServer() {
         responseFormat,
         includeResponseFormat,
         includeReasoningEffort,
+        reasoningMode,
         stream: true,
       });
 
@@ -2185,11 +2258,29 @@ async function startServer() {
 
     try {
       const hasResponseFormat = Boolean(responseFormat);
+      const hasThinkingControl = Boolean(reasoningMode && reasoningMode !== 'default' && cfg.provider !== 'groq');
       let upstream = await openUpstreamStream(hasResponseFormat, true);
 
-      if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
+      if (!upstream.ok && (upstream.status === 400 || upstream.status === 422 || (hasThinkingControl && upstream.status === 503))) {
         const errText = await upstream.text();
-        if (shouldRetryWithoutOptionalParams(upstream.status, errText)) {
+        if (hasThinkingControl && shouldRetryWithoutOptionalParams(upstream.status, errText, true)) {
+          upstream = await openUpstreamStream(hasResponseFormat, false);
+          if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
+            const errText2 = await upstream.text();
+            if (shouldRetryWithoutOptionalParams(upstream.status, errText2, false)) {
+              upstream = await openUpstreamStream(false, false);
+            } else {
+              let errData2: Record<string, unknown>;
+              try {
+                errData2 = JSON.parse(errText2);
+              } catch {
+                errData2 = { error: { message: errText2 || `Upstream returned status ${upstream.status}` } };
+              }
+              res.status(upstream.status).json({ ...errData2, provider: cfg.provider });
+              return;
+            }
+          }
+        } else if (shouldRetryWithoutOptionalParams(upstream.status, errText, false)) {
           upstream = await openUpstreamStream(false, false);
         } else {
           let errData: Record<string, unknown>;
@@ -2749,12 +2840,12 @@ async function startServer() {
 
   const isExplicitDev = process.env.NODE_ENV === 'development';
   const isCloudRun = Boolean(process.env.K_SERVICE || process.env.K_REVISION);
-  const isProduction = !isExplicitDev && (process.env.NODE_ENV === 'production' || isCloudRun);
   const distPath = path.resolve(__dirname, 'dist');
   const distIndex = path.join(distPath, 'index.html');
   const hasDist = fs.existsSync(distIndex);
+  const isProduction = isCloudRun || (!isExplicitDev && (process.env.NODE_ENV === 'production' || hasDist));
 
-  if (isExplicitDev || (!isProduction && !hasDist)) {
+  if (!isProduction && (isExplicitDev || !hasDist)) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
