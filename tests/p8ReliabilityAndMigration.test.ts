@@ -49,7 +49,11 @@ import {
   orchestrateNextIntervention,
   orchestrateNextInterventionAsync,
 } from '../src/utils/adaptiveOrchestrator';
-import { completeGuidedApplication, createActiveLearningContext } from '../src/utils/activeLearning';
+import {
+  buildRapidGuidedProblemPayload,
+  createActiveLearningContext,
+  submitRapidGuidedProblem,
+} from '../src/utils/activeLearning';
 import { buildReviewQueue } from '../src/utils/knowledgeRetention';
 import { computeAllConceptMastery } from '../src/utils/masteryAnalytics';
 import { syncStudySetLearningState } from '../src/utils/learningSync';
@@ -579,16 +583,16 @@ describe('P8: 13-Step End-to-End Learning Workflow & Failure Scenarios', () => {
       nowMs: now + 1000,
     });
     set = syncStudySetLearningState(set, startEvent, null, now + 1000);
-    const { context: doneCtx, event: doneEv } = completeGuidedApplication(context, {
-      completedSteps: 4,
-      totalSteps: 5,
+    const guidedPayload = buildRapidGuidedProblemPayload(set, 'c_stoik', question);
+    const doneRes = submitRapidGuidedProblem(context, guidedPayload, {
+      selectedIndex: question.correctIndex,
       hintsRevealed: 1,
-      selfConfidence: 4,
+      optionalConfidence: 4,
       nowMs: now + 5000,
     });
     set = syncStudySetLearningState(
-      { ...set, activeLearningSessions: [doneCtx] },
-      doneEv,
+      { ...set, activeLearningSessions: [doneRes.context] },
+      doneRes.events,
       null,
       now + 5000
     );
@@ -704,6 +708,8 @@ describe('P8: Performance Sanity & SSR Smoke Tests', () => {
       sourceType: 'smart_study',
       outcomeKind: i % 3 === 0 ? 'incorrect_response' : 'correct_response',
       dimension: 'recognition',
+      evidenceClass: 'evaluated_performance',
+      evaluationStatus: 'evaluated',
       isCorrect: i % 3 !== 0,
       scoreNormalized: i % 3 !== 0 ? 1 : 0,
       isEvaluative: true,

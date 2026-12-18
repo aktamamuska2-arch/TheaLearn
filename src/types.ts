@@ -705,6 +705,7 @@ export interface QuestionItem {
   proceduralSteps?: ProceduralStepItem[];
   misconceptionTags?: string[];
   optionMisconceptions?: Record<number, string>;
+  optionMetadata?: QuestionOptionMetadata[];
   coarenaRequestId?: string;
   generatedBySlot?: number;
   modelId?: string;
@@ -1348,6 +1349,7 @@ export interface StudySet {
   // P2–P8 optional additive fields (safely migrated for legacy StudySets)
   studySetSchemaVersion?: number;
   learningEvidence?: LearningEvidenceEvent[];
+  prunedEvidenceSummary?: Record<string, PrunedEvidenceArchiveSummary>;
   diagnoses?: LearningDiagnosisRecord[];
   activeLearningSessions?: ActiveLearningContext[];
   retentionStates?: Record<string, ConceptRetentionState>;
@@ -1816,6 +1818,63 @@ export type LearningEvidenceSourceType =
   | 'study_guide'
   | 'concept_drill';
 
+export type LearningEvidenceClass =
+  | 'telemetry'
+  | 'self_report'
+  | 'evaluated_performance'
+  | 'legacy_unverified';
+
+export type LearningEvaluationStatus =
+  | 'evaluated'
+  | 'unevaluated'
+  | 'uncertain'
+  | 'needs_review';
+
+export type LearningEvaluationMethod =
+  | 'answer_key'
+  | 'deterministic_rule'
+  | 'rubric_ai'
+  | 'flashcard_recall'
+  | 'self_report'
+  | 'none';
+
+export type DistractorMisconceptionCategory =
+  | 'conceptual_confusion'
+  | 'reversed_relationship'
+  | 'overgeneralization'
+  | 'undergeneralization'
+  | 'sign_or_calculation_slip'
+  | 'formula_misapplication'
+  | 'procedural_step_omission'
+  | 'unit_or_scale_mismatch'
+  | 'surface_cue_trap'
+  | 'out_of_scope_assumption';
+
+export interface QuestionOptionMetadata {
+  optionId: string;
+  index: number;
+  text: string;
+  isCorrect: boolean;
+  misconceptionHypothesis?: string;
+  misconceptionCategory?: DistractorMisconceptionCategory;
+  relatedConceptIds?: string[];
+  rationale?: string;
+  whyIncorrect?: string;
+  sourceGrounding?: string;
+  difficultyHint?: 'easy' | 'medium' | 'hard';
+}
+
+export interface PrunedEvidenceArchiveSummary {
+  conceptId: string;
+  prunedCount: number;
+  prunedEvaluativeCount: number;
+  oldestRecordedAt: number;
+  newestRecordedAt: number;
+  outcomeCounts: Record<string, number>;
+  sourceCounts: Record<string, number>;
+  lastPrunedAt: number;
+}
+
 export type LearningEvidenceOutcomeKind =
   | 'correct_response'
   | 'partial_response'
@@ -1823,13 +1882,20 @@ export type LearningEvidenceOutcomeKind =
   | 'feynman_evaluation'
   | 'retrieval_known'
   | 'retrieval_learning'
+  | 'guided_problem_evaluated'
+  | 'contrast_evaluated'
   | 'guided_application_completed'
   | 'contrast_completed'
   | 'prediction_evaluated'
   | 'transfer_evaluated'
   | 'activity_started'
   | 'activity_completed'
-  | 'activity_abandoned';
+  | 'activity_abandoned'
+  | 'hint_revealed'
+  | 'activity_skipped'
+  | 'confidence_reported'
+  | 'self_rating_reported'
+  | 'note_submitted';
 
 export type CapabilityDimension =
   | 'recall'
@@ -1846,6 +1912,22 @@ export interface LearningEvidenceEvent {
   sourceType: LearningEvidenceSourceType;
   outcomeKind: LearningEvidenceOutcomeKind;
   dimension: CapabilityDimension;
+  evidenceClass?: LearningEvidenceClass;
+  evaluationStatus?: LearningEvaluationStatus;
+  evaluationMethod?: LearningEvaluationMethod;
+  assessmentType?: string;
+  optionId?: string;
+  selectedOptionIndex?: number;
+  evaluatorVersion?: string;
+  sourceReferences?: string[];
+  confidence?: number; // 0..1 evaluator/signal confidence
+  reliability?: number; // 0..1 evaluator reliability weight
+  hintsUsedBeforeAnswer?: number;
+  answerExposedBeforeResponse?: boolean;
+  contextKey?: string;
+  legacyReason?: string;
+  distractorCategory?: DistractorMisconceptionCategory;
+  misconceptionHypothesis?: string;
   scoreNormalized?: number; // 0..1 when evaluative
   isCorrect?: boolean;
   isEvaluative: boolean;
@@ -1878,6 +1960,10 @@ export interface DiagnosisObservedEvidence {
   conceptIds: string[];
   userAnswerSummary?: string;
   expectedAnswerSummary?: string;
+  selectedOptionId?: string;
+  distractorHypothesis?: string;
+  distractorCategory?: DistractorMisconceptionCategory;
+  interpretationStatus?: 'possible';
   hasWorkingSteps: boolean;
   workingStepCount: number;
   misconceptionTags: string[];
@@ -2037,6 +2123,12 @@ export interface RetentionReviewEntry {
   intervalDaysAfter: number;
   easeFactorAfter: number;
   evidenceId?: string;
+  questionId?: string;
+  contextKey?: string;
+  sessionId?: string;
+  hintsUsed?: number;
+  reliability?: number;
+  dampenedRepeat?: boolean;
 }
 
 export interface ConceptRetentionState {
@@ -2103,7 +2195,13 @@ export interface ConceptMasteryAnalytics {
   confidence: number; // 0..1
   consistency: number; // 0..1
   trend: 'improving' | 'stable' | 'declining' | 'insufficient_data';
-  evidenceCount: number; // evaluative events only
+  evidenceCount: number; // evaluated_performance events only
+  uniqueQuestionCount?: number;
+  distinctContextCount?: number;
+  distinctDimensionCount?: number;
+  averageReliability?: number;
+  legacyExcludedCount?: number;
+  modelVersion?: string;
   distinctSessionCount: number;
   distinctSourceTypeCount: number;
   lastEvaluatedAt?: number;

@@ -419,6 +419,9 @@ export function parseImportedStudySetJson(rawJson: string): StudySet {
     ...(candidate.learningEvidence !== undefined
       ? { learningEvidence: candidate.learningEvidence }
       : {}),
+    ...(candidate.prunedEvidenceSummary !== undefined
+      ? { prunedEvidenceSummary: candidate.prunedEvidenceSummary }
+      : {}),
     ...(candidate.diagnoses !== undefined ? { diagnoses: candidate.diagnoses } : {}),
     ...(candidate.activeLearningSessions !== undefined
       ? { activeLearningSessions: candidate.activeLearningSessions }

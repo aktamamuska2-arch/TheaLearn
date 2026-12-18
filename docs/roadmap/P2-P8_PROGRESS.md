@@ -4,13 +4,13 @@
 > Sebuah task hanya boleh `VERIFIED` setelah implementasi diperiksa **dan** pengujian relevan dijalankan dengan hasil valid.
 
 ## Overall Status
-`VERIFIED` — Seluruh fase P2–P8 (termasuk remediasi keamanan kritis, migrasi skema `StudySet` v2, validasi output AI, orkestrasi adaptif, active learning, retensi SM-2, analitik penguasaan, dan uji integrasi/E2E) telah diimplementasikan dan diverifikasi pada baseline lokal.
+`VERIFIED` — Seluruh fase P2–P8 (`v2.0`) beserta revisi terarah P5–P7 & integritas bukti (`v2.1`, termasuk skema `StudySet` v3, klasifikasi bukti 3 kategori + `legacy_unverified`, *distractor engineering*, redesign P5 bebas kewajiban menulis, hardening SM-2 anti-inflasi, dan *Estimated Mastery* `heuristic-v2`) telah diimplementasikan dan diverifikasi pada baseline lokal.
 
 ## Current Phase
-`P8` (Platform Reliability & Engineering Hardening) — seluruh fase P2–P8 berada pada status `VERIFIED` (dengan catatan batasan non-blocking di bagian Known Bugs / Limitations).
+`v2.1` (Revisi P5–P7 & Integritas Bukti) — seluruh fase P2–P8 dan `REV-00`–`REV-09` berada pada status `VERIFIED` (dengan catatan batasan non-blocking di bagian Known Bugs / Limitations).
 
 ## Current Task
-`P8-10` — Final Verification, PRD Sync & Execution Report (`VERIFIED`).
+`REV-09` — Laporan Akhir & Sinkronisasi Dokumen `v2.1` (`VERIFIED`).
 
 ## Phase & Task Status Matrix
 
@@ -97,6 +97,22 @@
 | `P8-09` | Cross-Phase Integration, Workflow E2E & Failure Tests | `VERIFIED` | `tests/p8ReliabilityAndMigration.test.ts` (13-step E2E, 9 skenario kegagalan, SSR smoke test 4 komponen UI, unit PoC keamanan). |
 | `P8-10` | Final Verification, PRD Sync & Execution Report | `VERIFIED` | `npm test` 204/204, `tsc --noEmit` 0 error, `vite build` sukses, smoke check HTTP & PoC langsung, `DOKUMENTASI_SISTEM_PRD.md` & `walkthrough.md` diperbarui. |
 
+### `v2.1` — P5–P7 Redirection & Evidence Integrity Revision
+> Detail lengkap tercatat pada `docs/roadmap/P5-P7_REVISION_PLAN.md` dan `docs/roadmap/P5-P7_REVISION_REPORT.md`. *(Catatan: `docs/roadmap/P5-P7_EXECUTION_PLAN.md` tidak ada pada repositori ini.)*
+
+| Task ID | Title | Status | Notes |
+|---|---|---|---|
+| `REV-00` | Audit aktual P5–P7 & modul pendukung | `VERIFIED` | Seluruh modul inti P3–P7, migrasi, dan UI dibaca langsung sebelum edit kode. |
+| `REV-01` | Penyusunan `docs/roadmap/P5-P7_REVISION_PLAN.md` | `VERIFIED` | 10 bagian wajib + checkpoint progres dibuat sebelum implementasi. |
+| `REV-02` | Skema `LearningEvidence` 3 kategori + allowlist + Feynman guard + arsip pruning | `VERIFIED` | `telemetry` / `self_report` / `evaluated_performance` / `legacy_unverified`, `isEvaluatedPerformanceEvent`, `feynman-rubric-v2`, `appendEvidenceWithArchive`. |
+| `REV-03` | Migrasi skema `StudySet` v3 & ekspor/impor | `VERIFIED` | `CURRENT_STUDY_SET_SCHEMA_VERSION = 3`; data lama 100% dipertahankan; rebuild `retentionStates` & `masteryRecords` saat ada penurunan ke `legacy_unverified`; idempoten. |
+| `REV-04` | Distractor engineering & kompatibilitas P3/P4 | `VERIFIED` | `src/utils/distractorEngineering.ts` (10 kategori, validator 8 kriteria, interpretasi tentatif `possible`); `learningDiagnosis.ts` & `adaptiveOrchestrator.ts` diselaraskan. |
+| `REV-05` | Redesign P5 (*choice-first*, tanpa penulisan wajib) | `VERIFIED` | *Rapid Guided Problem Solving*, *Conceptual Contrast* (label tersamar), *Predict & Explore* (opsi/honest open), *Transfer Challenge* (soal berbeda/honest open), *Explain Back* opsional. |
+| `REV-06` | Hardening P6 SM-2 & sync | `VERIFIED` | Guard hint/exposure/reliability, penghapusan cabang usang `'error_correction'`, anti-inflasi soal identik (`dampenedRepeat`), `rebuildRetentionStatesFromEvidence`. |
+| `REV-07` | Refinement P7 *Estimated Mastery* & wiring `App.tsx` | `VERIFIED` | `MASTERY_MODEL_METADATA` (`heuristic-v2`, `isEmpiricallyCalibrated: false`), bobot menurun item identik, filter KG kanonis, lencana provenance, wiring multi-event. |
+| `REV-08` | Pengujian & verifikasi `v2.1` | `VERIFIED` | `npm test` 215/215 lulus (54 suite), `tsc --noEmit` 0 error, `vite build` sukses, HTTP smoke check 6/6 (`200`). |
+| `REV-09` | Laporan akhir & sinkronisasi dokumen `v2.1` | `VERIFIED` | `P5-P7_REVISION_REPORT.md` dibuat; `P5-P7_REVISION_PLAN.md`, `P2-P8_PROGRESS.md`, dan `DOKUMENTASI_SISTEM_PRD.md` disinkronkan. |
+
 ## Files Created or Modified
 ### Created
 - `docs/roadmap/P2-P8_EXECUTION_PLAN.md`
@@ -123,6 +139,10 @@
 - `tests/p6KnowledgeRetention.test.ts`
 - `tests/p7MasteryAnalytics.test.ts`
 - `tests/p8ReliabilityAndMigration.test.ts`
+- `src/utils/distractorEngineering.ts` (`v2.1`)
+- `tests/p5P7EvidenceIntegrity.test.ts` (`v2.1`)
+- `docs/roadmap/P5-P7_REVISION_PLAN.md` (`v2.1`)
+- `docs/roadmap/P5-P7_REVISION_REPORT.md` (`v2.1`)
 
 ### Modified
 - `server.ts`
@@ -148,9 +168,15 @@
 - **AD-003 (Zero New Top-Level Tabs):** Seluruh UI baru ditempatkan di surface existing (`MistakeNotebookView` sub-tab `Penguasaan & Analitik`, `FlashcardsView` panel `Jadwal Review Konsep (SM-2)`, `ActiveLearningDrawer` overlay slide-over, dan bilah kontekstual di `SmartStudyView`/`QuestionLearningContextDrawer`).
 - **AD-004 (Backward Compatibility):** Semua field baru pada `StudySet` bersifat opsional dengan `studySetSchemaVersion = 2` dan migrasi idempoten; `bindStudyGuideSectionsToGraph` lama tetap dipertahankan agar kompatibel dengan kontrak P0/P1.
 - **AD-005 (Strict Separation of Concerns):** Mind Map ≠ KG kanonik; Diagnosis ≠ skor penguasaan; Rekomendasi ≠ eksekusi; Penyelesaian aktivitas ≠ keberhasilan belajar; Jadwal review ≠ penguasaan; XP/streak/bintang/level ≠ penguasaan.
+- **AD-006 (3-Category Evidence & `legacy_unverified`, `v2.1`):** Memisahkan `telemetry`, `self_report`, `evaluated_performance`, dan `legacy_unverified` melalui allowlist eksplisit; hanya `evaluated_performance` (`evaluated`) yang masuk mastery/SM-2; bobot P7 ditandai eksplisit sebagai heuristik (`heuristic-v2`, `isEmpiricallyCalibrated: false`).
 
 ## Tests Executed & Results
-- `npm test` (`tsx --test tests/*.test.ts`): **204/204 lulus** (48 suite, 0 gagal, 0 dilewati) — 154 baseline + 50 pengujian baru:
+- **`v2.1` (terbaru):**
+  - `npm test` (`tsx --test tests/*.test.ts`): **215/215 lulus** (54 suite, 0 gagal, 0 dibatalkan, 0 dilewati) — 204 baseline `v2.0` (termasuk `tests/p5ActiveLearning.test.ts` dan `tests/p8ReliabilityAndMigration.test.ts` yang diperbarui) + 11 pengujian baru (6 suite) pada `tests/p5P7EvidenceIntegrity.test.ts`.
+  - `tsc --noEmit`: **0 error**.
+  - `vite build`: **berhasil**.
+  - Pemeriksaan HTTP langsung pada `http://127.0.0.1:3000`: `GET /`, `/src/utils/activeLearning.ts`, `/src/utils/distractorEngineering.ts`, `/src/utils/learningEvidence.ts`, `/src/components/ActiveLearningDrawer.tsx`, `/src/components/MasteryAnalyticsPanel.tsx` seluruhnya mengembalikan `200`.
+- **`v2.0` (baseline sebelumnya):** `npm test` **204/204 lulus** (48 suite, 0 gagal, 0 dilewati) — 154 baseline + 50 pengujian P2–P8:
   - `tests/p2KnowledgeArchitecture.test.ts`: 8/8 lulus (1 suite)
   - `tests/p3LearningDiagnosis.test.ts`: 10/10 lulus (2 suite)
   - `tests/p4AdaptiveOrchestrator.test.ts`: 3/3 lulus (1 suite)
@@ -166,16 +192,19 @@
 - Tidak ada direktori `.git` pada lingkungan sandbox (`git status` keluar dengan kode 128), sehingga pemeriksaan diff/commit git tidak dapat dijalankan di sini.
 - Tidak tersedia *headless browser* (Playwright/Puppeteer) pada sandbox; verifikasi rendering UI menggunakan `react-dom/server` (`renderToStaticMarkup`) ditambah smoke check HTTP langsung.
 - Audit dependensi sebelumnya (`bun audit`) mencatat 11 advisory transitif (7 tinggi, 3 sedang, 1 rendah) yang berasal dari sub-dependensi `@excalidraw/excalidraw` (`mermaid` → `katex@0.16.47`, `lodash-es@4.17.21`) serta `nanoid` di rantai tooling; `package.json` tidak diubah sesuai batasan nol perubahan dependensi.
+- Dokumen `docs/roadmap/P5-P7_EXECUTION_PLAN.md` tidak tersedia pada repositori ini; seluruh jejak revisi `v2.1` dicatat di `P5-P7_REVISION_PLAN.md` dan `P5-P7_REVISION_REPORT.md`.
+- Bobot dimensi, peluruhan waktu, dan ambang status P7 (`heuristic-v2`) merupakan heuristik sistem yang belum dikalibrasi secara empiris (`isEmpiricallyCalibrated: false`).
 
 ## Blockers
 - None.
 
 ## Last Verified Repository State
-- Versi target: `v2.0` (P0–P8).
-- `npm test`: 204/204 pass (48 suites).
+- Versi target: `v2.1` (P0–P8 + Revisi P5–P7 & Integritas Bukti, `studySetSchemaVersion = 3`).
+- `npm test`: 215/215 pass (54 suites).
 - `tsc --noEmit`: 0 errors.
 - `vite build`: succeeded.
-- Dev server: restarted and verified on port 3000.
+- HTTP smoke check: 6/6 endpoints returned `200` on port `3000`.
+- `package.json`: untouched (0 new dependencies).
 
 ## Exact Next Action
-Jalankan pengujian interaktif singkat di browser nyata (Playwright/manual) untuk memverifikasi transisi `ActiveLearningDrawer`, override diagnosis di `MistakeNotebookView`, serta interaksi review SM-2 di `FlashcardsView`; secara terpisah, evaluasi pembaruan paket `@excalidraw/excalidraw` / tooling pada rilis dependensi berikutnya untuk menutup advisory transitif.
+Jalankan uji klik interaktif di browser nyata (Playwright/manual) untuk memverifikasi seluruh 5 pola `ActiveLearningDrawer`, umpan balik distraktor progresif, lencana provenance pada `MasteryAnalyticsPanel`, serta antrean SM-2 pada `FlashcardsView`; secara terpisah, evaluasi pembaruan paket pada rilis dependensi berikutnya untuk menutup advisory transitif.

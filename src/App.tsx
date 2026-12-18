@@ -147,6 +147,7 @@ import {
   createFeynmanEvidence,
   createFlashcardEvidence,
 } from './utils/learningEvidence';
+import { interpretDistractorSelection } from './utils/distractorEngineering';
 import {
   applyDiagnosisOverride,
   diagnoseLearningDifficulty,
@@ -836,8 +837,12 @@ export default function App() {
   );
 
   const handleCompleteActiveLearning = useCallback(
-    (completedContext: ActiveLearningContext, event?: LearningEvidenceEvent) => {
+    (
+      completedContext: ActiveLearningContext,
+      events?: LearningEvidenceEvent | LearningEvidenceEvent[]
+    ) => {
       if (!activeSet) return;
+      const eventList = Array.isArray(events) ? events : events ? [events] : [];
       updateSetById(activeSet.id, (prev) => {
         const existing = Array.isArray(prev.activeLearningSessions)
           ? prev.activeLearningSessions
@@ -851,7 +856,7 @@ export default function App() {
           activeLearningSessions: updatedSessions,
           updatedAt: Date.now(),
         };
-        return event ? syncStudySetLearningState(next, event) : next;
+        return eventList.length > 0 ? syncStudySetLearningState(next, eventList) : next;
       });
       setActiveLearningContext(null);
     },
@@ -2121,10 +2126,19 @@ export default function App() {
         : activeSet.knowledgeGraph;
 
     const answeredAt = updatedTargetQ.answeredAt ?? Date.now();
+    const distractorMeta =
+      chosenIdxForMistake >= 0
+        ? interpretDistractorSelection(updatedTargetQ, chosenIdxForMistake)
+        : null;
     const assessEv = createAssessmentEvidence({
       question: updatedTargetQ,
       isCorrect,
       sourceType: activeDrillContext ? 'concept_drill' : 'smart_study',
+      selectedOptionIndex: chosenIdxForMistake >= 0 ? chosenIdxForMistake : undefined,
+      optionId: distractorMeta?.optionId,
+      distractorCategory: distractorMeta && !distractorMeta.isCorrect ? distractorMeta.category : undefined,
+      misconceptionHypothesis:
+        distractorMeta && !distractorMeta.isCorrect ? distractorMeta.hypothesis : undefined,
       recordedAt: answeredAt,
     });
     const diagnosisRecord: LearningDiagnosisRecord | null = isCorrect
@@ -4222,6 +4236,10 @@ export default function App() {
                   { conceptId, conceptLabel },
                   { mappingSourceHint: 'contextual_drill', count: 3 }
                 );
+              }}
+              onOpenStudyGuideSection={(sectionId) => {
+                setActiveLearningContext(null);
+                handleOpenStudyGuideSectionById(sectionId);
               }}
             />
           )}

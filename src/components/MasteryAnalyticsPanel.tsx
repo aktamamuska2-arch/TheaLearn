@@ -12,6 +12,7 @@ import {
   ALL_MASTERY_STATES,
   computeAllConceptMastery,
   generateMasteryExplanation,
+  MASTERY_MODEL_METADATA,
   MASTERY_STATE_META,
   togglePriorityConcept,
 } from '../utils/masteryAnalytics';
@@ -119,10 +120,10 @@ export const MasteryAnalyticsPanel: React.FC<MasteryAnalyticsPanelProps> = ({
 
   const activeEvidence = useMemo(() => {
     if (!activeRecord) return [];
-    const idSet = new Set(activeRecord.supportingEvidenceIds);
+    const cid = activeRecord.conceptId;
     return (studySet.learningEvidence || [])
-      .filter((e) => idSet.has(e.evidenceId))
-      .slice(-8)
+      .filter((e) => e.conceptIds.includes(cid))
+      .slice(-10)
       .reverse();
   }, [activeRecord, studySet.learningEvidence]);
 
@@ -154,14 +155,23 @@ export const MasteryAnalyticsPanel: React.FC<MasteryAnalyticsPanelProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Separation notice */}
+      {/* Separation & heuristic transparency notice */}
       <div className="rounded-xl bg-[#17191C] border border-[#272A30] px-4 py-3 flex items-start gap-2.5 text-xs text-[#94969C]">
         <Info className="w-4 h-4 text-[#E8A838] shrink-0 mt-0.5" />
-        <span>
-          {isId
-            ? 'Penguasaan (mastery) dihitung hanya dari bukti evaluatif (kuis, ujian, Explain Back, flashcard recall, aktivitas terevaluasi). XP, bintang, dan streak tidak memengaruhi skor penguasaan.'
-            : 'Mastery is computed strictly from evaluative evidence (quizzes, exams, Explain Back, flashcard recall, evaluated activities). XP, stars, and streaks never inflate mastery.'}
-        </span>
+        <div className="space-y-1">
+          <div className="font-semibold text-[#F4F3EF]">
+            {isId ? 'Estimated Mastery (Estimasi Penguasaan)' : 'Estimated Mastery'}
+            <span className="ml-2 font-mono text-[10px] font-normal text-[#94969C]">
+              {MASTERY_MODEL_METADATA.version}
+            </span>
+          </div>
+          <p>{isId ? MASTERY_MODEL_METADATA.noteId : MASTERY_MODEL_METADATA.noteEn}</p>
+          <p className="text-[11px] text-[#686B73]">
+            {isId
+              ? 'Hanya bukti evaluated_performance yang valid (kuis, ujian, latihan objektif, flashcard recall, Explain Back opsional) yang masuk hitungan. Telemetri, self-report keyakinan, catatan legacy_unverified, XP, dan streak tidak memengaruhi estimasi.'
+              : 'Only valid evaluated_performance evidence (quizzes, exams, objective exercises, flashcard recall, optional Explain Back) is counted. Telemetry, self-reported confidence, legacy_unverified records, XP, and streaks never affect estimates.'}
+          </p>
+        </div>
       </div>
 
       {/* State filter strip */}
@@ -233,6 +243,7 @@ export const MasteryAnalyticsPanel: React.FC<MasteryAnalyticsPanelProps> = ({
                         {isId ? meta.labelId : meta.labelEn}
                       </span>
                       <span className="text-[10px] font-mono text-[#94969C] tabular-nums">
+                        {rec.uniqueQuestionCount ?? rec.evidenceCount} {isId ? 'unik' : 'uniq'} ·{' '}
                         {rec.evidenceCount} {isId ? 'bukti' : 'ev'} · {Math.round(rec.confidence * 100)}%
                       </span>
                     </div>
@@ -272,6 +283,30 @@ export const MasteryAnalyticsPanel: React.FC<MasteryAnalyticsPanelProps> = ({
                   <p className="text-xs text-[#D4D3CE] leading-relaxed">
                     {generateMasteryExplanation(activeRecord, activeLabel, isId)}
                   </p>
+                  <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px] font-mono text-[#94969C] tabular-nums">
+                    <span>
+                      {isId ? 'Item unik:' : 'Unique items:'}{' '}
+                      <strong className="text-[#F4F3EF]">
+                        {activeRecord.uniqueQuestionCount ?? activeRecord.evidenceCount}
+                      </strong>
+                    </span>
+                    <span>
+                      {isId ? 'Sesi:' : 'Sessions:'}{' '}
+                      <strong className="text-[#F4F3EF]">{activeRecord.distinctSessionCount}</strong>
+                    </span>
+                    <span>
+                      {isId ? 'Reliabilitas:' : 'Reliability:'}{' '}
+                      <strong className="text-[#F4F3EF]">
+                        {Math.round((activeRecord.averageReliability ?? 0) * 100)}%
+                      </strong>
+                    </span>
+                    {(activeRecord.legacyExcludedCount || 0) > 0 && (
+                      <span className="text-[#FBBF24]">
+                        {activeRecord.legacyExcludedCount}{' '}
+                        {isId ? 'legacy dikecualikan' : 'legacy excluded'}
+                      </span>
+                    )}
+                  </div>
                 </div>
                 {onUpdateLearnerGoals && (
                   <button
@@ -322,7 +357,7 @@ export const MasteryAnalyticsPanel: React.FC<MasteryAnalyticsPanelProps> = ({
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0E0F11] border border-[#272A30] hover:border-[#34D399] text-[#F4F3EF] text-xs font-medium"
                   >
                     <Brain className="w-3.5 h-3.5 text-[#34D399]" />
-                    Explain Back
+                    {isId ? 'Explain Back (Opsional)' : 'Explain Back (Optional)'}
                   </button>
                 )}
                 {onOpenStudyGuideSection && (() => {
@@ -445,28 +480,46 @@ export const MasteryAnalyticsPanel: React.FC<MasteryAnalyticsPanelProps> = ({
                 </div>
               )}
 
-              {/* Evidence timeline */}
+              {/* Evidence provenance timeline */}
               {activeEvidence.length > 0 && (
                 <div className="space-y-1.5">
                   <h4 className="text-[11px] font-mono uppercase tracking-wider text-[#94969C]">
-                    {isId ? 'Bukti Evaluatif Terbaru' : 'Recent Evaluative Evidence'}
+                    {isId ? 'Jejak Bukti & Provenance Terbaru' : 'Recent Evidence & Provenance'}
                   </h4>
                   <div className="space-y-1">
-                    {activeEvidence.map((ev) => (
-                      <div
-                        key={ev.evidenceId}
-                        className="flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded bg-[#0E0F11] border border-[#272A30]/70 font-mono"
-                      >
-                        <span className="text-[#D4D3CE] truncate">
-                          {ev.sourceType} · {ev.outcomeKind.replace(/_/g, ' ')} ({ev.dimension})
-                        </span>
-                        <span className="text-[#E8A838] tabular-nums shrink-0">
-                          {ev.scoreNormalized !== undefined
-                            ? `${Math.round(ev.scoreNormalized * 100)}%`
-                            : '—'}
-                        </span>
-                      </div>
-                    ))}
+                    {activeEvidence.map((ev) => {
+                      const cls = ev.evidenceClass || (ev.isEvaluative ? 'evaluated_performance' : 'telemetry');
+                      const badge =
+                        cls === 'evaluated_performance' && ev.evaluationStatus === 'evaluated'
+                          ? { label: 'Evaluated', style: 'bg-[#0F241C] border-[#34D399]/40 text-[#6EE7B7]' }
+                          : cls === 'evaluated_performance'
+                          ? { label: ev.evaluationStatus || 'Uncertain', style: 'bg-[#241D0F] border-[#FBBF24]/40 text-[#FDE68A]' }
+                          : cls === 'self_report'
+                          ? { label: 'Self-Report', style: 'bg-[#101D2E] border-[#60A5FA]/40 text-[#93C5FD]' }
+                          : cls === 'legacy_unverified'
+                          ? { label: 'Legacy Unverified', style: 'bg-[#241D0F] border-[#E8A838]/40 text-[#FBBF24]' }
+                          : { label: 'Telemetry', style: 'bg-[#17191C] border-[#272A30] text-[#94969C]' };
+                      return (
+                        <div
+                          key={ev.evidenceId}
+                          className="flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded bg-[#0E0F11] border border-[#272A30]/70 font-mono"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className={`px-1.5 py-0.5 rounded border text-[9px] shrink-0 ${badge.style}`}>
+                              {badge.label}
+                            </span>
+                            <span className="text-[#D4D3CE] truncate">
+                              {ev.sourceType} · {ev.outcomeKind.replace(/_/g, ' ')} ({ev.dimension})
+                            </span>
+                          </div>
+                          <span className="text-[#E8A838] tabular-nums shrink-0">
+                            {ev.isEvaluative && ev.scoreNormalized !== undefined
+                              ? `${Math.round(ev.scoreNormalized * 100)}%`
+                              : '—'}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}

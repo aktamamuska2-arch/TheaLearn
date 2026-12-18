@@ -1,14 +1,16 @@
 import type {
   ConceptRetentionState,
   LearningEvidenceEvent,
+  RetentionReviewEntry,
   RetrievalFormat,
   ReviewQueueItem,
   StudySet,
 } from '../types';
 import { isLearningDependencyEdge } from './knowledgeArchitecture';
-import { isRetrievalEvidence } from './learningEvidence';
+import { isEligibleRetrievalEvent } from './learningEvidence';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const SAME_SESSION_WINDOW_MS = 30 * 60 * 1000;
 const MAX_REVIEW_HISTORY = 100;
 const MIN_EASE_FACTOR = 1.3;
 const DEFAULT_EASE_FACTOR = 2.5;
@@ -37,12 +39,28 @@ export function createInitialRetentionState(
   };
 }
 
+export interface Sm2ReviewMeta {
+  questionId?: string;
+  contextKey?: string;
+  sessionId?: string;
+  hintsUsed?: number;
+  reliability?: number;
+  /**
+   * When true (e.g. exact same questionId repeated correctly within the same session),
+   * the review is logged for audit/deduplication without inflating SM-2 repetitions,
+   * intervalDays, easeFactor, or nextReviewAt.
+   */
+  dampenedRepeat?: boolean;
+}
+
 /**
  * Classic verified SM-2 update rule (algorithm: 'sm2-v1', stateVersion: 1).
  * - `quality` is clamped to integer 0..5.
  * - `q < 3`: reset `repetitions = 0`, `intervalDays = 1`, increment `lapses`.
  * - `q >= 3`: rep 0 -> 1d, rep 1 -> 6d, rep n -> round(intervalDays * easeFactor), increment `repetitions`.
  * - `EF' = max(1.3, EF + (0.1 - (5 - q) * (0.08 + (5 - q) * 0.02)))`.
+ * - When `meta.dampenedRepeat` is true and `q >= 3`, preserves repetitions/interval/EF to prevent
+ *   same-session identical-question inflation.
  * - Does NOT compute or overwrite mastery score (retention schedule != mastery).
  */
 export function applySm2Review(
@@ -51,41 +69,55 @@ export function applySm2Review(
   quality: number,
   format: RetrievalFormat,
   nowMs = Date.now(),
-  evidenceId?: string
+  evidenceId?: string,
+  meta?: Sm2ReviewMeta
 ): ConceptRetentionState {
   const base = previous ?? createInitialRetentionState(conceptId, nowMs);
   const q = Math.max(0, Math.min(5, Math.round(quality)));
+  const isDampened = Boolean(meta?.dampenedRepeat && q >= 3 && previous);
 
   let repetitions = base.repetitions;
   let intervalDays = base.intervalDays;
   let lapses = base.lapses;
+  let easeFactor = base.easeFactor;
+  let nextReviewAt = base.nextReviewAt;
+  let totalReviews = base.totalReviews || 0;
 
-  if (q < 3) {
-    repetitions = 0;
-    intervalDays = 1;
-    lapses += 1;
-  } else {
-    if (repetitions === 0) {
+  if (!isDampened) {
+    if (q < 3) {
+      repetitions = 0;
       intervalDays = 1;
-    } else if (repetitions === 1) {
-      intervalDays = 6;
+      lapses += 1;
     } else {
-      intervalDays = Math.max(1, Math.round(intervalDays * base.easeFactor));
+      if (repetitions === 0) {
+        intervalDays = 1;
+      } else if (repetitions === 1) {
+        intervalDays = 6;
+      } else {
+        intervalDays = Math.max(1, Math.round(intervalDays * base.easeFactor));
+      }
+      repetitions += 1;
     }
-    repetitions += 1;
+
+    const delta = 0.1 - (5 - q) * (0.08 + (5 - q) * 0.02);
+    easeFactor = Math.max(MIN_EASE_FACTOR, Number((base.easeFactor + delta).toFixed(4)));
+    nextReviewAt = nowMs + intervalDays * DAY_MS;
+    totalReviews += 1;
   }
 
-  const delta = 0.1 - (5 - q) * (0.08 + (5 - q) * 0.02);
-  const easeFactor = Math.max(MIN_EASE_FACTOR, Number((base.easeFactor + delta).toFixed(4)));
-  const nextReviewAt = nowMs + intervalDays * DAY_MS;
-
-  const entry = {
+  const entry: RetentionReviewEntry = {
     reviewedAt: nowMs,
     quality: q,
     format,
     intervalDaysAfter: intervalDays,
     easeFactorAfter: easeFactor,
     evidenceId,
+    ...(meta?.questionId ? { questionId: meta.questionId } : {}),
+    ...(meta?.contextKey ? { contextKey: meta.contextKey } : {}),
+    ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+    ...(typeof meta?.hintsUsed === 'number' ? { hintsUsed: meta.hintsUsed } : {}),
+    ...(typeof meta?.reliability === 'number' ? { reliability: meta.reliability } : {}),
+    ...(isDampened ? { dampenedRepeat: true } : {}),
   };
   const nextHistory = [...(base.reviewHistory || []), entry];
   const boundedHistory =
@@ -101,8 +133,8 @@ export function applySm2Review(
     intervalDays,
     easeFactor,
     lapses,
-    totalReviews: (base.totalReviews || 0) + 1,
-    lastReviewedAt: nowMs,
+    totalReviews,
+    lastReviewedAt: isDampened ? base.lastReviewedAt : nowMs,
     nextReviewAt,
     lastQuality: q,
     lastFormat: format,
@@ -125,63 +157,176 @@ export interface MappedRetrievalQuality {
   quality: number; // 0..5
   format: RetrievalFormat;
   weight: number;
+  dampenedRepeat: boolean;
+}
+
+export interface RetrievalMappingOptions {
+  /** Number of earlier successful reviews of the exact same questionId for this concept. */
+  priorReviewsForQuestion?: number;
+  /** True when the exact same questionId was already answered successfully in the same session. */
+  sameSessionRepeat?: boolean;
 }
 
 /**
- * Maps a shared LearningEvidenceEvent into an SM-2 retrieval quality grade (0..5).
- * Returns null for non-retrieval / passive events (`activity_started`, `activity_completed`, etc.).
- * Recognition MCQ correctness is capped at 4; free-recall Feynman/transfer/short-answer can reach 5.
+ * Maps a verified `LearningEvidenceEvent` into an SM-2 retrieval quality grade (0..5).
+ * Returns `null` for:
+ * - telemetry (`activity_started`, `activity_completed`, `hint_revealed`, etc.)
+ * - `self_report` (confidence sliders, self-ratings)
+ * - `legacy_unverified` (historical completion/self-rating events)
+ * - non-`evaluated` statuses (`unevaluated`, `uncertain`, `needs_review`)
+ * - responses answered after `answerExposedBeforeResponse === true`
+ *
+ * Quality adjustments (transparent heuristics):
+ * - Recognition MCQ / flashcard / objective active-learning capped at 4; constructed / Feynman / transfer can reach 5.
+ * - `hintsUsedBeforeAnswer`: 1 hint -> -1, 2+ hints -> -2 (floored at 2 if originally >= 3).
+ * - Low evaluator `reliability` (< 0.65) caps quality at 3.
+ * - Repeated identical `questionId` (`priorReviewsForQuestion >= 2` across sessions) reduces quality by 1 (min 3);
+ *   `sameSessionRepeat` flags `dampenedRepeat: true` so interval/repetitions do not inflate.
  */
 export function mapEvidenceToRetrievalQuality(
-  event: LearningEvidenceEvent
+  event: LearningEvidenceEvent,
+  options: RetrievalMappingOptions = {}
 ): MappedRetrievalQuality | null {
-  if (!isRetrievalEvidence(event)) return null;
+  if (!isEligibleRetrievalEvent(event)) return null;
+
+  let baseQuality: number;
+  let format: RetrievalFormat;
+  let weight: number;
 
   switch (event.outcomeKind) {
     case 'correct_response': {
       const qType = event.questionType || 'single_choice';
-      const isConstructed =
-        qType === 'short_answer' ||
-        qType === 'active_passive_rewrite' ||
-        qType === 'error_correction';
+      const isConstructed = qType === 'short_answer' || qType === 'active_passive_rewrite';
       if (isConstructed) {
-        return { quality: 5, format: 'constructed_response', weight: 1.2 };
+        baseQuality = 5;
+        format = 'constructed_response';
+        weight = 1.2;
+      } else {
+        baseQuality = 4;
+        format = 'mcq';
+        weight = 1.0;
       }
-      return { quality: 4, format: 'mcq', weight: 1.0 };
+      break;
     }
     case 'partial_response':
-      return { quality: 3, format: 'constructed_response', weight: 0.9 };
+      baseQuality = 3;
+      format = 'constructed_response';
+      weight = 0.9;
+      break;
     case 'incorrect_response':
-      return {
-        quality: 1,
-        format: event.questionType === 'short_answer' ? 'constructed_response' : 'mcq',
-        weight: 1.0,
-      };
+      baseQuality = 1;
+      format =
+        event.questionType === 'short_answer' || event.questionType === 'active_passive_rewrite'
+          ? 'constructed_response'
+          : 'mcq';
+      weight = 1.0;
+      break;
     case 'feynman_evaluation': {
       const s = event.scoreNormalized ?? 0;
-      const quality = s >= 0.85 ? 5 : s >= 0.7 ? 4 : s >= 0.5 ? 3 : s >= 0.3 ? 2 : 1;
-      return { quality, format: 'feynman', weight: 1.3 };
+      baseQuality = s >= 0.85 ? 5 : s >= 0.7 ? 4 : s >= 0.5 ? 3 : s >= 0.3 ? 2 : 1;
+      format = 'feynman';
+      weight = 1.3;
+      break;
     }
     case 'retrieval_known':
-      return { quality: 4, format: 'flashcard', weight: 0.9 };
+      baseQuality = 4;
+      format = 'flashcard';
+      weight = 0.8;
+      break;
     case 'retrieval_learning':
-      return { quality: 2, format: 'flashcard', weight: 0.9 };
+      baseQuality = 2;
+      format = 'flashcard';
+      weight = 0.8;
+      break;
+    case 'guided_problem_evaluated': {
+      const s = event.scoreNormalized ?? (event.isCorrect ? 1 : 0);
+      baseQuality = s >= 0.85 ? 4 : s >= 0.5 ? 3 : 1;
+      format = 'active_learning';
+      weight = 1.0;
+      break;
+    }
+    case 'contrast_evaluated': {
+      const s = event.scoreNormalized ?? (event.isCorrect ? 1 : 0);
+      baseQuality = s >= 0.85 ? 4 : s >= 0.5 ? 3 : 1;
+      format = 'active_learning';
+      weight = 0.95;
+      break;
+    }
     case 'prediction_evaluated': {
-      const s = event.scoreNormalized ?? 0;
-      return { quality: s >= 0.8 ? 4 : s >= 0.5 ? 3 : 2, format: 'active_learning', weight: 0.9 };
+      const s = event.scoreNormalized ?? (event.isCorrect ? 1 : 0);
+      baseQuality = s >= 0.8 ? 4 : s >= 0.5 ? 3 : 1;
+      format = 'active_learning';
+      weight = 0.95;
+      break;
     }
     case 'transfer_evaluated': {
-      const s = event.scoreNormalized ?? 0;
-      return { quality: s >= 0.85 ? 5 : s >= 0.55 ? 3 : 1, format: 'transfer', weight: 1.35 };
+      const s = event.scoreNormalized ?? (event.isCorrect ? 1 : 0);
+      baseQuality = s >= 0.85 ? 5 : s >= 0.55 ? 3 : 1;
+      format = 'transfer';
+      weight = 1.35;
+      break;
     }
     default:
       return null;
   }
+
+  let quality = baseQuality;
+  const wasPassing = baseQuality >= 3;
+
+  // Apply hint penalty on passing attempts (hints never rescue a wrong answer)
+  const hints = event.hintsUsedBeforeAnswer ?? 0;
+  if (wasPassing && hints > 0) {
+    const penalty = hints >= 2 ? 2 : 1;
+    quality = Math.max(2, quality - penalty);
+  }
+
+  // Cap quality when evaluator reliability is low
+  if (typeof event.reliability === 'number' && Number.isFinite(event.reliability) && event.reliability < 0.65) {
+    quality = Math.min(quality, 3);
+  }
+
+  // Dampen repeated identical-question passing attempts to resist memorization inflation
+  const priorRepeats = options.priorReviewsForQuestion ?? 0;
+  const dampenedRepeat = Boolean(options.sameSessionRepeat && quality >= 3);
+  if (quality >= 3 && (options.sameSessionRepeat || priorRepeats >= 2)) {
+    quality = Math.max(3, quality - 1);
+  }
+
+  return {
+    quality: Math.max(0, Math.min(5, Math.round(quality))),
+    format,
+    weight,
+    dampenedRepeat,
+  };
+}
+
+function inspectPriorQuestionRepeats(
+  prev: ConceptRetentionState | undefined,
+  event: LearningEvidenceEvent
+): RetrievalMappingOptions {
+  if (!prev || !event.questionId) return {};
+  let priorReviewsForQuestion = 0;
+  let sameSessionRepeat = false;
+  for (const r of prev.reviewHistory || []) {
+    if (r.questionId !== event.questionId) continue;
+    if (r.quality >= 3) {
+      priorReviewsForQuestion += 1;
+      const matchesSession = Boolean(event.sessionId && r.sessionId && event.sessionId === r.sessionId);
+      const withinShortWindow =
+        !event.sessionId &&
+        !r.sessionId &&
+        Math.abs(event.recordedAt - r.reviewedAt) < SAME_SESSION_WINDOW_MS;
+      if (matchesSession || withinShortWindow) {
+        sameSessionRepeat = true;
+      }
+    }
+  }
+  return { priorReviewsForQuestion, sameSessionRepeat };
 }
 
 /**
  * Applies a batch of evidence events to a retention state map, updating only concepts
- * associated with valid retrieval evidence.
+ * associated with eligible retrieval evidence.
  */
 export function updateRetentionStatesFromEvidence(
   existing: Record<string, ConceptRetentionState> | undefined,
@@ -191,28 +336,53 @@ export function updateRetentionStatesFromEvidence(
   let mutated = false;
 
   for (const ev of events) {
-    const mapped = mapEvidenceToRetrievalQuality(ev);
-    if (!mapped) continue;
+    if (!isEligibleRetrievalEvent(ev)) continue;
     for (const cid of ev.conceptIds) {
       if (!cid) continue;
-      // Avoid double-applying the exact same evidenceId to the same concept
       const prev = next[cid];
       if (prev && ev.evidenceId && prev.reviewHistory.some((r) => r.evidenceId === ev.evidenceId)) {
         continue;
       }
+      const repeatOpts = inspectPriorQuestionRepeats(prev, ev);
+      const mapped = mapEvidenceToRetrievalQuality(ev, repeatOpts);
+      if (!mapped) continue;
+
       next[cid] = applySm2Review(
         prev,
         cid,
         mapped.quality,
         mapped.format,
         ev.recordedAt,
-        ev.evidenceId
+        ev.evidenceId,
+        {
+          questionId: ev.questionId,
+          contextKey: ev.contextKey,
+          sessionId: ev.sessionId,
+          hintsUsed: ev.hintsUsedBeforeAnswer,
+          reliability: ev.reliability,
+          dampenedRepeat: mapped.dampenedRepeat,
+        }
       );
       mutated = true;
     }
   }
 
   return mutated ? next : existing || next;
+}
+
+/**
+ * Deterministically rebuilds the entire `retentionStates` map from a chronological replay
+ * of strictly eligible retrieval events (used after schema migration when legacy self-rated
+ * events are downgraded to `legacy_unverified`).
+ */
+export function rebuildRetentionStatesFromEvidence(
+  events: LearningEvidenceEvent[] | undefined
+): Record<string, ConceptRetentionState> {
+  if (!Array.isArray(events) || events.length === 0) return {};
+  const ordered = [...events]
+    .filter((ev) => isEligibleRetrievalEvent(ev))
+    .sort((a, b) => a.recordedAt - b.recordedAt || a.evidenceId.localeCompare(b.evidenceId));
+  return updateRetentionStatesFromEvidence({}, ordered);
 }
 
 /**
@@ -228,7 +398,6 @@ export function buildReviewQueue(studySet: StudySet, nowMs = Date.now()): Review
   const kg = studySet.knowledgeGraph;
   const labelById = new Map<string, string>((kg?.nodes || []).map((n) => [n.id, n.label]));
 
-  // Identify concepts that act as prerequisites for other concepts
   const prereqOfOthers = new Set<string>();
   for (const edge of kg?.edges || []) {
     if (!isLearningDependencyEdge(edge)) continue;
@@ -335,7 +504,6 @@ export function selectInterleavedConcepts(
       else if (edge.relationType === 'RELATED_TO' || edge.relationType === 'APPLIED_IN') bump(other, 1.5);
     }
 
-    // Shared prerequisite boost
     const seedPrereqs = new Set<string>();
     for (const edge of kg.edges) {
       if (!isLearningDependencyEdge(edge)) continue;

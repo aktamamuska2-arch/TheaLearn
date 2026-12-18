@@ -1,7 +1,7 @@
 # TheaLearn — Blueprint Sistem, PRD & Evaluasi Menyeluruh
 
 > **Dokumen Hidup (Living Document)**  
-> **Versi sistem:** v2.0 (P0–P8)  
+> **Versi sistem:** v2.1 (P0–P8 · Revisi P5–P7 & Integritas Bukti)  
 > **Terakhir diperbarui:** 18 Desember 2026  
 > **Lokasi file:** `/DOKUMENTASI_SISTEM_PRD.md`  
 > **Tujuan:** Menjadi panduan lengkap dalam bahasa manusia agar pemilik/pengembang aplikasi dapat memahami seluruh konteks, fitur, mekanisme internal, arsitektur AI, penyimpanan data, hingga hasil evaluasi jujur sistem saat ini beserta roadmap perbaikannya. Setiap perubahan besar pada sistem wajib dicatat di bagian **Log Pembaruan** pada akhir dokumen ini.
@@ -370,6 +370,38 @@ Pembaruan **v2.0** memperluas TheaLearn dari pemulihan belajar kontekstual (P1) 
 - `tsc --noEmit`: lulus tanpa error.
 - `vite build`: lulus tanpa error.
 - Pemeriksaan server langsung di port `3000`: seluruh endpoint utama mengembalikan `200`, header keamanan aktif, dan seluruh permintaan uji tidak valid ditolak dengan `400`.
+
+---
+
+## 13. Revisi P5–P7 & Integritas Bukti (v2.1)
+
+Pembaruan **v2.1** mengarahkan ulang P5–P7 agar seluruh pengukuran pemahaman bersifat **efisien, berbasis pilihan/evaluasi objektif, dan bebas kewajiban menulis panjang**, tanpa membangun ulang P0–P4, tanpa menambah tab top-level baru, dan tanpa menambah dependensi (`package.json` tetap tidak berubah). Laporan lengkap tersedia di `docs/roadmap/P5-P7_REVISION_REPORT.md`.
+
+### 13.1 Perubahan Utama
+- **Pemisahan Ketat Bukti (`src/utils/learningEvidence.ts`, `src/types.ts`):**
+  - Membagi event menjadi 3 kategori utama ditambah 1 kategori historis: `telemetry`, `self_report`, `evaluated_performance`, dan `legacy_unverified`.
+  - `isEvaluativeOutcome` memakai allowlist eksplisit (outcome tak dikenal, `guided_application_completed`, dan `contrast_completed` mengembalikan `false`). Hanya `evaluated_performance` berstatus `evaluated` yang memengaruhi mastery dan SM-2 yang memenuhi syarat (`answerExposedBeforeResponse !== true`).
+  - `createFeynmanEvidence` (`feynman-rubric-v2`) memvalidasi substansi penjelasan pengguna (input kosong/trivial → `uncertain`) serta keabsahan skor rubrik AI (`0..5` *finite*; malformed → `needs_review`).
+  - `appendEvidenceWithArchive` memangkas log di atas 2.500 event dengan urutan prioritas `telemetry` → `self_report` → `legacy_unverified` → non-evaluatif → `evaluated_performance` terlama, lalu meringkas bukti evaluatif yang terpotong ke `StudySet.prunedEvidenceSummary`.
+- **Distractor Engineering (`src/utils/distractorEngineering.ts`, `learningDiagnosis.ts`):**
+  - Menyediakan 10 kategori miskonsepsi distraktor, validator kualitas soal/distraktor 8 kriteria (`validateQuestionAndDistractors`), dan interpretasi tentatif (`status: 'possible'`) agar satu kesalahan tunggal tidak pernah otomatis dilabeli miskonsepsi terkonfirmasi.
+- **Redesign P5 (`src/utils/activeLearning.ts`, `ActiveLearningDrawer.tsx`, `FeynmanCoachPanel.tsx`):**
+  - *Rapid Guided Problem Solving* (`guided_application`): menjawab langsung tanpa wajib mengetik; hint, langkah solusi, catatan coretan, dan keyakinan `1–5` 100% opsional dan dicatat sebagai event terpisah.
+  - *Conceptual Contrast*: pencocokan cepat deterministik dengan label konsep disamarkan (tertaut pada kedua `conceptIds`).
+  - *Predict & Explore* & *Transfer Challenge*: memprioritaskan soal/opsi objektif terverifikasi; bila belum tersedia (misalnya hanya *worked example* atau belum ada soal transfer berbeda), berjalan dalam mode terbuka jujur (`canEvaluateObjectively: false`) yang dicatat sebagai `telemetry` / `self_report` saja.
+  - *Explain Back*: tetap memakai ulang `FeynmanCoachPanel` sebagai jalur opsional berbasis rubrik AI tervalidasi.
+- **Hardening P6 SM-2 (`src/utils/knowledgeRetention.ts`):**
+  - Mempertahankan SM-2 klasik (`sm2-v1`), menghapus cabang usang `'error_correction'`, menerapkan penalti hint & batas reliabilitas rendah, mencegah inflasi interval pada pengulangan `questionId` identik dalam sesi sama (`dampenedRepeat`), serta menambahkan `rebuildRetentionStatesFromEvidence`.
+- **Refinement P7 *Estimated Mastery* (`src/utils/masteryAnalytics.ts`, `MasteryAnalyticsPanel.tsx`):**
+  - Mengekspor `MASTERY_MODEL_METADATA` (`version: 'heuristic-v2'`, `isEmpiricallyCalibrated: false`), membatasi konsep strictly ke node KG kanonis saat tersedia, menerapkan bobot menurun pada pengulangan soal identik, memperketat ambang `proficient` / `strongly_demonstrated` dengan syarat `uniqueQuestionCount`, serta menampilkan framing *Estimated Mastery* dan lencana provenance di UI.
+- **Migrasi Skema v3 (`src/utils/schemaMigration.ts`, `exportImport.ts`):**
+  - Menaikkan `CURRENT_STUDY_SET_SCHEMA_VERSION` ke `3` secara idempoten. Seluruh catatan lama tetap dipertahankan tanpa dihapus; event lama berbasis penyelesaian/*self-rating* ditandai `legacy_unverified`, dan `retentionStates` + `masteryRecords` dibangun ulang otomatis saat terjadi penurunan kelas. `prunedEvidenceSummary` dipertahankan saat ekspor/impor JSON.
+
+### 13.2 Verifikasi v2.1
+- `npm test`: **215/215 lulus** (54 suite, 0 gagal, 0 dilewati), termasuk 11 pengujian baru (6 suite) di `tests/p5P7EvidenceIntegrity.test.ts` serta pembaruan `tests/p5ActiveLearning.test.ts` dan `tests/p8ReliabilityAndMigration.test.ts`.
+- `tsc --noEmit`: lulus tanpa error.
+- `vite build`: lulus tanpa error.
+- Smoke check HTTP pada `http://127.0.0.1:3000`: 6/6 rute/modul utama mengembalikan `200`.
 
 
 

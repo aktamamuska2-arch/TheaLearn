@@ -148,10 +148,10 @@ function buildCandidate(params: {
       labelEn: 'Start Explain Back',
     },
     guided_application: {
-      titleId: `Latihan Terpandu: ${conceptLabel}`,
-      titleEn: `Guided Practice: ${conceptLabel}`,
-      labelId: 'Mulai Panduan',
-      labelEn: 'Start Guided Steps',
+      titleId: `Pemecahan Masalah Cepat: ${conceptLabel}`,
+      titleEn: `Rapid Guided Problem Solving: ${conceptLabel}`,
+      labelId: 'Mulai Latihan Cepat',
+      labelEn: 'Start Rapid Problem',
     },
     conceptual_contrast: {
       titleId: `Bandingkan Konsep: ${conceptLabel}`,
@@ -382,8 +382,8 @@ export function generateDeterministicCandidates(
           conceptLabel: primaryLabel,
           questionId: question?.id,
           sourceLayer: 'deterministic',
-          reasonId: `Penguasaan "${primaryLabel}" sudah kuat (${m.estimatedMastery}%). Saatnya uji transfer ke konteks baru.`,
-          reasonEn: `Mastery of "${primaryLabel}" is strong (${m.estimatedMastery}%). Try a novel transfer challenge.`,
+          reasonId: `Estimasi penguasaan "${primaryLabel}" sudah kuat (${m.estimatedMastery}%). Saatnya uji transfer ke konteks baru.`,
+          reasonEn: `Estimated mastery of "${primaryLabel}" is strong (${m.estimatedMastery}%). Try a novel transfer challenge.`,
           nowMs,
         })
       );

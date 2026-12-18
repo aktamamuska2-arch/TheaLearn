@@ -11,6 +11,8 @@ import type {
   QuestionItem,
 } from '../types';
 import { isLearningDependencyEdge } from './knowledgeArchitecture';
+import { isEvaluatedPerformanceEvent } from './learningEvidence';
+import { interpretDistractorSelection } from './distractorEngineering';
 
 export interface ErrorCategoryMeta {
   id: LearningErrorCategory;
@@ -201,6 +203,11 @@ export function diagnoseLearningDifficulty(
   );
   const workingSteps = (input.workingSteps || []).map((s) => s.trim()).filter(Boolean);
 
+  const distractorInterp =
+    input.question && typeof input.selectedOptionIndex === 'number'
+      ? interpretDistractorSelection(input.question, input.selectedOptionIndex)
+      : null;
+
   const optionTag =
     typeof input.selectedOptionIndex === 'number' && input.question?.optionMisconceptions
       ? input.question.optionMisconceptions[input.selectedOptionIndex]
@@ -210,20 +217,25 @@ export function diagnoseLearningDifficulty(
       [
         ...(input.misconceptionTags || []),
         ...(optionTag ? [optionTag] : []),
+        ...(distractorInterp && !distractorInterp.isCorrect && distractorInterp.hypothesis
+          ? [distractorInterp.hypothesis]
+          : []),
       ].filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
     )
   );
 
-  const priorEvidence = input.priorEvidence || [];
+  // Strict evidence guard: ignore telemetry, self_report, legacy_unverified, and unevaluated events
+  const priorEvidence = (input.priorEvidence || []).filter((ev) =>
+    isEvaluatedPerformanceEvent(ev)
+  );
   const priorWrongForConcept = priorEvidence.filter(
     (ev) =>
-      ev.isEvaluative &&
       ev.isCorrect === false &&
       conceptIds.some((cid) => ev.conceptIds.includes(cid))
   );
   const priorWrongForQuestion = input.question
     ? priorEvidence.filter(
-        (ev) => ev.isEvaluative && ev.isCorrect === false && ev.questionId === input.question!.id
+        (ev) => ev.isCorrect === false && ev.questionId === input.question!.id
       )
     : [];
   const priorDiagnoses = (input.priorDiagnoses || []).filter((d) =>
@@ -242,7 +254,7 @@ export function diagnoseLearningDifficulty(
     const kgNode = input.knowledgeGraph?.nodes.find((n) => n.id === pid);
     if (typeof kgNode?.masteryScore === 'number' && kgNode.masteryScore < 55) {
       const prereqWrong = priorEvidence.some(
-        (ev) => ev.isEvaluative && ev.isCorrect === false && ev.conceptIds.includes(pid)
+        (ev) => ev.isCorrect === false && ev.conceptIds.includes(pid)
       );
       if (prereqWrong) weakPrerequisiteIds.push(pid);
     }
@@ -444,6 +456,14 @@ export function diagnoseLearningDifficulty(
     conceptIds,
     userAnswerSummary: input.userAnswerSummary,
     expectedAnswerSummary: input.expectedAnswerSummary,
+    ...(distractorInterp && !distractorInterp.isCorrect
+      ? {
+          selectedOptionId: distractorInterp.optionId,
+          distractorHypothesis: distractorInterp.hypothesis,
+          distractorCategory: distractorInterp.category,
+          interpretationStatus: 'possible' as const,
+        }
+      : {}),
     hasWorkingSteps: workingSteps.length > 0,
     workingStepCount: workingSteps.length,
     misconceptionTags,

@@ -3,7 +3,7 @@ import type {
   LearningEvidenceEvent,
   StudySet,
 } from '../types';
-import { appendEvidenceEvent } from './learningEvidence';
+import { appendEvidenceWithArchive } from './learningEvidence';
 import { updateRetentionStatesFromEvidence } from './knowledgeRetention';
 import { computeAllConceptMastery, recordMasterySnapshot } from './masteryAnalytics';
 
@@ -20,8 +20,14 @@ export function syncStudySetLearningState(
   nowMs = Date.now()
 ): StudySet {
   const incoming = Array.isArray(newEvents) ? newEvents : [newEvents];
-  const nextEvidence = appendEvidenceEvent(prev.learningEvidence, incoming);
-  const evidenceChanged = nextEvidence !== prev.learningEvidence;
+  const { events: nextEvidence, archiveSummary: nextArchive } = appendEvidenceWithArchive(
+    prev.learningEvidence,
+    incoming,
+    prev.prunedEvidenceSummary,
+    nowMs
+  );
+  const evidenceChanged =
+    nextEvidence !== prev.learningEvidence || nextArchive !== prev.prunedEvidenceSummary;
 
   let nextDiagnoses = prev.diagnoses;
   if (newDiagnosis) {
@@ -29,13 +35,15 @@ export function syncStudySetLearningState(
     const idx = existing.findIndex((d) => d.diagnosisId === newDiagnosis.diagnosisId);
     if (idx >= 0) existing[idx] = newDiagnosis;
     else existing.push(newDiagnosis);
-    nextDiagnoses = existing.length > MAX_DIAGNOSES ? existing.slice(existing.length - MAX_DIAGNOSES) : existing;
+    nextDiagnoses =
+      existing.length > MAX_DIAGNOSES ? existing.slice(existing.length - MAX_DIAGNOSES) : existing;
   }
 
   const nextRetention = updateRetentionStatesFromEvidence(prev.retentionStates, incoming);
   const draft: StudySet = {
     ...prev,
     learningEvidence: nextEvidence,
+    ...(nextArchive !== undefined ? { prunedEvidenceSummary: nextArchive } : {}),
     diagnoses: nextDiagnoses,
     retentionStates: nextRetention,
   };

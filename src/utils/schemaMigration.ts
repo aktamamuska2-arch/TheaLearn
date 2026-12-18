@@ -16,8 +16,11 @@ import {
   ensureStableStudyGuideSectionIds,
 } from './knowledgeArchitecture';
 import { isValidErrorCategory } from './learningDiagnosis';
+import { classifyAndMigrateLegacyEvidence } from './learningEvidence';
+import { rebuildRetentionStatesFromEvidence } from './knowledgeRetention';
+import { computeAllConceptMastery } from './masteryAnalytics';
 
-export const CURRENT_STUDY_SET_SCHEMA_VERSION = 2;
+export const CURRENT_STUDY_SET_SCHEMA_VERSION = 3;
 
 const VALID_SUBJECT_FOCUSES = new Set<SubjectFocus>([
   'general',
@@ -269,8 +272,9 @@ export function migrateStudySetSchema(
     }
   }
 
-  // 4. Filter optional P2-P8 collections (rescue valid items)
+  // 4. Filter & migrate optional P2-P8 collections (rescue valid items; classify legacy evidence into v3)
   let learningEvidence: LearningEvidenceEvent[] | undefined = base.learningEvidence;
+  let downgradedLegacyCount = 0;
   if (raw.learningEvidence !== undefined) {
     if (!Array.isArray(raw.learningEvidence)) {
       hadPartial = true;
@@ -291,8 +295,25 @@ export function migrateStudySetSchema(
       if (valid.length !== raw.learningEvidence.length) {
         hadPartial = true;
         warnings.push(`Dropped ${raw.learningEvidence.length - valid.length} malformed learning evidence events.`);
-        learningEvidence = valid;
         changed = true;
+      }
+      let anyEvClassified = false;
+      const classified = valid.map((ev) => {
+        const res = classifyAndMigrateLegacyEvidence(ev);
+        if (res.changed) anyEvClassified = true;
+        if (res.downgradedToLegacy) downgradedLegacyCount += 1;
+        return res.event;
+      });
+      if (anyEvClassified || valid.length !== raw.learningEvidence.length) {
+        learningEvidence = classified;
+        changed = true;
+      } else {
+        learningEvidence = valid;
+      }
+      if (downgradedLegacyCount > 0) {
+        warnings.push(
+          `Preserved ${downgradedLegacyCount} legacy self-rated/completion-scored event(s) as legacy_unverified (excluded from objective mastery & SM-2).`
+        );
       }
     }
   }
@@ -418,7 +439,19 @@ export function migrateStudySetSchema(
           })()
       : undefined;
 
-  const normalized: StudySet = {
+  const prunedEvidenceSummary =
+    raw.prunedEvidenceSummary !== undefined
+      ? isRecord(raw.prunedEvidenceSummary)
+        ? base.prunedEvidenceSummary
+        : (() => {
+            hadPartial = true;
+            warnings.push('Invalid prunedEvidenceSummary field cleared.');
+            changed = true;
+            return undefined;
+          })()
+      : undefined;
+
+  let normalized: StudySet = {
     ...base,
     id: rawId,
     title: rawTitle,
@@ -438,6 +471,7 @@ export function migrateStudySetSchema(
     knowledgeGraph: nextKg,
     studySetSchemaVersion: CURRENT_STUDY_SET_SCHEMA_VERSION,
     ...(learningEvidence !== undefined ? { learningEvidence } : {}),
+    ...(prunedEvidenceSummary !== undefined ? { prunedEvidenceSummary } : {}),
     ...(diagnoses !== undefined ? { diagnoses } : {}),
     ...(activeLearningSessions !== undefined ? { activeLearningSessions } : {}),
     ...(retentionStates !== undefined ? { retentionStates } : {}),
@@ -446,6 +480,22 @@ export function migrateStudySetSchema(
     ...(learnerGoals !== undefined ? { learnerGoals } : {}),
     ...(interventionHistory !== undefined ? { interventionHistory } : {}),
   };
+
+  // When upgrading from schema < 3 and legacy self-rated/completion events were downgraded,
+  // recompute derived retentionStates & masteryRecords so stale scores are cleared safely.
+  if (fromVersion < 3 && downgradedLegacyCount > 0 && Array.isArray(learningEvidence)) {
+    const rebuiltRetention = rebuildRetentionStatesFromEvidence(learningEvidence);
+    const rebuiltMastery = computeAllConceptMastery(
+      { ...normalized, retentionStates: rebuiltRetention },
+      nowMs
+    );
+    normalized = {
+      ...normalized,
+      retentionStates: rebuiltRetention,
+      masteryRecords: rebuiltMastery,
+    };
+    changed = true;
+  }
 
   const status: StudySetMigrationReport['status'] = hadPartial
     ? 'partial'

@@ -6,11 +6,24 @@ import type {
   KnowledgeNode,
   LearningEvidenceEvent,
   QuestionItem,
+  QuestionOptionMetadata,
   StudyGuideSection,
   StudySet,
 } from '../types';
 import { isLearningDependencyEdge, resolveSectionsForConcept } from './knowledgeArchitecture';
-import { createActiveLearningEvidence } from './learningEvidence';
+import {
+  createActiveLearningEvidence,
+  createSelfReportEvidence,
+  createTelemetryEvidence,
+  EVIDENCE_EVALUATOR_VERSIONS,
+} from './learningEvidence';
+import {
+  type DistractorSelectionInterpretation,
+  extractQuestionOptionMetadata,
+  interpretDistractorSelection,
+  makeStableOptionId,
+} from './distractorEngineering';
+import { evaluateQuestionSubmission } from './questionHelpers';
 
 export interface ActivityDefinition {
   pattern: ActiveLearningPattern;
@@ -25,19 +38,23 @@ export interface ActivityDefinition {
 export const ACTIVITY_REGISTRY: Record<ActiveLearningPattern, ActivityDefinition> = {
   explain_back: {
     pattern: 'explain_back',
-    labelId: 'Jelaskan Kembali (Feynman)',
-    labelEn: 'Explain Back (Feynman)',
-    descriptionId: 'Jelaskan konsep dengan bahasamu sendiri untuk menguji kedalaman pemahaman.',
-    descriptionEn: 'Explain the concept in your own words to verify conceptual depth.',
+    labelId: 'Jelaskan Kembali (Opsional · Feynman)',
+    labelEn: 'Explain Back (Optional · Feynman)',
+    descriptionId:
+      'Jalur opsional: jelaskan konsep dengan bahasamu sendiri untuk evaluasi rubrik AI berbasis materi.',
+    descriptionEn:
+      'Optional path: explain the concept in your own words for material-grounded AI rubric evaluation.',
     requiresDrawer: true,
     defaultDimension: 'conceptual',
   },
   guided_application: {
     pattern: 'guided_application',
-    labelId: 'Aplikasi Terpandu',
-    labelEn: 'Guided Application',
-    descriptionId: 'Latihan bertahap 5 langkah dengan petunjuk progresif tanpa langsung membuka jawaban.',
-    descriptionEn: 'Five-stage scaffolded walkthrough with progressive hints.',
+    labelId: 'Pemecahan Masalah Cepat',
+    labelEn: 'Rapid Guided Problem Solving',
+    descriptionId:
+      'Jawab langsung masalah yang dipilih untuk pemeriksaan objektif instan. Petunjuk, langkah, catatan, dan keyakinan sepenuhnya opsional.',
+    descriptionEn:
+      'Solve a targeted problem directly for instant objective checking. Hints, steps, scratchpad, and confidence are strictly optional.',
     requiresDrawer: true,
     defaultDimension: 'procedural',
   },
@@ -45,8 +62,10 @@ export const ACTIVITY_REGISTRY: Record<ActiveLearningPattern, ActivityDefinition
     pattern: 'conceptual_contrast',
     labelId: 'Kontras Konseptual',
     labelEn: 'Conceptual Contrast',
-    descriptionId: 'Bandingkan dua konsep yang saling terkait atau sering tertukar secara berdampingan.',
-    descriptionEn: 'Compare two related or commonly confused concepts side by side.',
+    descriptionId:
+      'Bedakan dua konsep terkait melalui pencocokan cepat tanpa wajib menulis. Refleksi tertulis bersifat opsional.',
+    descriptionEn:
+      'Distinguish two related concepts via quick matching with no required writing. Written reflection is optional.',
     requiresDrawer: true,
     defaultDimension: 'conceptual',
   },
@@ -54,8 +73,10 @@ export const ACTIVITY_REGISTRY: Record<ActiveLearningPattern, ActivityDefinition
     pattern: 'predict_and_explore',
     labelId: 'Prediksi & Eksplorasi',
     labelEn: 'Predict & Explore',
-    descriptionId: 'Tulis prediksimu terlebih dahulu sebelum membuka hasil terverifikasi dari materi.',
-    descriptionEn: 'Commit to a prediction before revealing a verified outcome from your material.',
+    descriptionId:
+      'Pilih prediksi hasil dari skenario terverifikasi sebelum membuka penjelasan dan kunci jawabannya.',
+    descriptionEn:
+      'Pick a predicted outcome for a verified scenario before revealing the explanation and verified answer.',
     requiresDrawer: true,
     defaultDimension: 'conceptual',
   },
@@ -63,8 +84,10 @@ export const ACTIVITY_REGISTRY: Record<ActiveLearningPattern, ActivityDefinition
     pattern: 'transfer_challenge',
     labelId: 'Tantangan Transfer',
     labelEn: 'Transfer Challenge',
-    descriptionId: 'Terapkan konsep pada konteks atau skenario baru sesuai tingkat penguasaanmu.',
-    descriptionEn: 'Apply the concept in a novel context adapted to your mastery evidence.',
+    descriptionId:
+      'Terapkan konsep pada skenario baru melalui soal objektif adaptif (atau catatan opsional & drill jika soal berbeda belum tersedia).',
+    descriptionEn:
+      'Apply the concept to a new scenario via an adaptive objective item (or optional note & drill when no distinct question exists).',
     requiresDrawer: true,
     defaultDimension: 'transfer',
   },
@@ -93,22 +116,56 @@ export interface ActivityEligibility {
   reason?: string;
 }
 
-export interface GuidedApplicationStep {
-  stepNumber: number;
-  stageTitleId: string;
-  stageTitleEn: string;
-  promptId: string;
-  promptEn: string;
-  hint: string;
-  checkpoint?: string;
+export interface RapidGuidedProblemPayload {
+  title: string;
+  conceptId: string;
+  problemStatement: string;
+  sourceKind: 'question' | 'worked_example' | 'concept';
+  canEvaluateObjectively: boolean;
+  question?: QuestionItem;
+  questionType: 'single_choice' | 'multiple_choice' | 'short_answer' | 'none';
+  options: QuestionOptionMetadata[];
+  correctIndex?: number;
+  correctIndices?: number[];
+  acceptedAnswers?: string[];
+  hints: string[];
+  solutionSteps: string[];
+  explanationBullets: string[];
+  finalTakeaway: string;
+  studyGuideSectionId?: string;
+  sourceReferences: string[];
 }
 
-export interface GuidedApplicationPayload {
-  title: string;
-  problemStatement: string;
-  steps: GuidedApplicationStep[];
-  finalTakeaway: string;
-  sourceKind: 'question' | 'worked_example' | 'concept';
+export interface RapidGuidedProblemSubmission {
+  selectedIndex?: number;
+  selectedIndices?: number[];
+  shortAnswer?: string;
+  hintsRevealed?: number;
+  solutionRevealedBeforeAnswer?: boolean;
+  optionalConfidence?: number; // 1..5, recorded strictly as self_report
+  optionalNote?: string; // recorded strictly as telemetry, never scored
+  nowMs?: number;
+}
+
+export interface RapidGuidedProblemResult {
+  evaluated: boolean;
+  isCorrect: boolean | null;
+  selectedOption?: QuestionOptionMetadata;
+  correctOption?: QuestionOptionMetadata;
+  explanationBullets: string[];
+  whyOthersWrong: Array<{ index: number; text: string; reason: string }>;
+  diagnosticHint?: DistractorSelectionInterpretation | null;
+  feedbackSummaryId: string;
+  feedbackSummaryEn: string;
+  context: ActiveLearningContext;
+  events: LearningEvidenceEvent[];
+}
+
+export interface ContrastDiscriminationItem {
+  itemId: string;
+  statement: string;
+  correctTarget: 'primary' | 'counterpart';
+  explanation: string;
 }
 
 export interface ConceptualContrastPayload {
@@ -128,8 +185,35 @@ export interface ConceptualContrastPayload {
   };
   relationReason: string;
   relationType: string;
+  canEvaluateObjectively: boolean;
+  quizItems: ContrastDiscriminationItem[];
   reflectionPromptId: string;
   reflectionPromptEn: string;
+}
+
+export interface ConceptualContrastSubmission {
+  answers: Record<string, 'primary' | 'counterpart'>;
+  referenceViewedBeforeAnswer?: boolean;
+  optionalReflection?: string;
+  optionalConfidence?: number;
+  nowMs?: number;
+}
+
+export interface ConceptualContrastResult {
+  evaluated: boolean;
+  answeredCount: number;
+  correctCount: number;
+  totalItems: number;
+  scoreNormalized: number | null;
+  itemResults: Array<{
+    itemId: string;
+    selected?: 'primary' | 'counterpart';
+    correctTarget: 'primary' | 'counterpart';
+    isCorrect: boolean;
+    explanation: string;
+  }>;
+  context: ActiveLearningContext;
+  events: LearningEvidenceEvent[];
 }
 
 export interface PredictAndExplorePayload {
@@ -137,9 +221,32 @@ export interface PredictAndExplorePayload {
   scenarioPrompt: string;
   predictionQuestionId: string;
   predictionQuestionEn: string;
+  canEvaluateObjectively: boolean;
+  options: QuestionOptionMetadata[];
+  correctIndex?: number;
+  questionId?: string;
   verifiedOutcome: string;
   explanation: string;
+  sourceReferences: string[];
   verificationSource: 'worked_example' | 'answered_question' | 'target_question' | 'common_pitfall';
+}
+
+export interface PredictAndExploreSubmission {
+  selectedOptionIndex?: number;
+  openPredictionText?: string;
+  optionalSelfRating?: 'accurate' | 'partial' | 'incorrect';
+  optionalConfidence?: number;
+  outcomeRevealedBeforeChoice?: boolean;
+  nowMs?: number;
+}
+
+export interface PredictAndExploreResult {
+  evaluated: boolean;
+  isCorrect: boolean | null;
+  selectedOption?: QuestionOptionMetadata;
+  correctOption?: QuestionOptionMetadata;
+  context: ActiveLearningContext;
+  events: LearningEvidenceEvent[];
 }
 
 export interface TransferChallengePayload {
@@ -147,19 +254,502 @@ export interface TransferChallengePayload {
   difficultyRationaleId: string;
   difficultyRationaleEn: string;
   conceptLabel: string;
+  canEvaluateObjectively: boolean;
+  question?: QuestionItem;
+  questionType: 'single_choice' | 'multiple_choice' | 'short_answer' | 'none';
+  options: QuestionOptionMetadata[];
   scenarioPromptId: string;
   scenarioPromptEn: string;
   guidingCriteria: string[];
+  sourceReferences: string[];
 }
 
-function getConceptNode(kg: KnowledgeGraphData | null | undefined, conceptId: string): KnowledgeNode | null {
+export interface TransferChallengeSubmission {
+  selectedIndex?: number;
+  selectedIndices?: number[];
+  shortAnswer?: string;
+  optionalResponseText?: string;
+  optionalSelfRating?: 'strong' | 'developing' | 'needs_work';
+  optionalConfidence?: number;
+  answerExposedBeforeResponse?: boolean;
+  nowMs?: number;
+}
+
+export interface TransferChallengeResult {
+  evaluated: boolean;
+  isCorrect: boolean | null;
+  correctOption?: QuestionOptionMetadata;
+  explanationBullets: string[];
+  context: ActiveLearningContext;
+  events: LearningEvidenceEvent[];
+}
+
+function getConceptNode(
+  kg: KnowledgeGraphData | null | undefined,
+  conceptId: string
+): KnowledgeNode | null {
   if (!kg || !conceptId) return null;
   return kg.nodes.find((n) => n.id === conceptId) ?? null;
 }
 
-function findPrimarySection(studySet: StudySet, conceptId: string): StudyGuideSection | null {
+function findPrimarySectionEntry(
+  studySet: StudySet,
+  conceptId: string
+): { sectionId: string; index: number; section: StudyGuideSection } | null {
   const linked = resolveSectionsForConcept(studySet.studyGuide, conceptId);
-  return linked[0]?.section ?? null;
+  return linked[0] ?? null;
+}
+
+function findPrimarySection(studySet: StudySet, conceptId: string): StudyGuideSection | null {
+  return findPrimarySectionEntry(studySet, conceptId)?.section ?? null;
+}
+
+function getObjectivelyEvaluableType(
+  q: QuestionItem | undefined
+): 'single_choice' | 'multiple_choice' | 'short_answer' | null {
+  if (!q) return null;
+  const qType = q.questionType || 'single_choice';
+  if (
+    qType === 'single_choice' &&
+    Array.isArray(q.options) &&
+    q.options.length >= 2 &&
+    Number.isInteger(q.correctIndex) &&
+    q.correctIndex >= 0 &&
+    q.correctIndex < q.options.length
+  ) {
+    return 'single_choice';
+  }
+  if (
+    qType === 'multiple_choice' &&
+    Array.isArray(q.options) &&
+    q.options.length >= 2 &&
+    Array.isArray(q.correctIndices) &&
+    q.correctIndices.length > 0
+  ) {
+    return 'multiple_choice';
+  }
+  if (
+    qType === 'short_answer' &&
+    Array.isArray(q.shortAnswerConfig?.acceptedAnswers) &&
+    q.shortAnswerConfig!.acceptedAnswers.some((a) => String(a || '').trim().length > 0)
+  ) {
+    return 'short_answer';
+  }
+  return null;
+}
+
+function collectQuestionSources(q?: QuestionItem, section?: StudyGuideSection | null): string[] {
+  return Array.from(
+    new Set(
+      [
+        ...(q?.evidenceIds || []),
+        ...(q?.sourceMaterialId ? [q.sourceMaterialId] : []),
+        ...(section?.sectionId ? [section.sectionId] : []),
+      ].filter(Boolean)
+    )
+  );
+}
+
+/**
+ * Builds the Rapid Guided Problem Solving payload (replaces the forced 5-textbox workflow).
+ * Presents an objectively evaluable question immediately when available; otherwise displays a
+ * read-only worked example / concept card with `canEvaluateObjectively: false` so it never
+ * fabricates mastery scores.
+ */
+export function buildRapidGuidedProblemPayload(
+  studySet: StudySet,
+  conceptId: string,
+  question?: QuestionItem
+): RapidGuidedProblemPayload {
+  const concept = getConceptNode(studySet.knowledgeGraph, conceptId);
+  const sectionEntry = findPrimarySectionEntry(studySet, conceptId);
+  const section = sectionEntry?.section ?? null;
+
+  const directType = getObjectivelyEvaluableType(question);
+  const fallbackQuestion = directType
+    ? question
+    : (studySet.questions || []).find(
+        (q) =>
+          (q.targetConceptIds || []).includes(conceptId) &&
+          getObjectivelyEvaluableType(q) !== null
+      );
+  const activeQuestion = directType ? question : fallbackQuestion;
+  const activeType = getObjectivelyEvaluableType(activeQuestion);
+
+  const worked = section?.workedExamples?.find(
+    (we) => we.problemOrCase && Array.isArray(we.stepByStepSolution) && we.stepByStepSolution.length > 0
+  );
+
+  const hints: string[] = [];
+  if (concept?.keywords && concept.keywords.length > 0) {
+    hints.push(
+      `Fokus pada kata kunci inti "${concept.label}": ${concept.keywords.slice(0, 3).join(', ')}.`
+    );
+  }
+  if (section?.keyPoints?.[0]) {
+    hints.push(`Prinsip relevan: ${section.keyPoints[0]}`);
+  } else if (concept?.definition) {
+    hints.push(`Definisi inti: ${concept.definition}`);
+  }
+  if (activeQuestion?.solutionSteps && activeQuestion.solutionSteps.length > 0) {
+    // Only add the first step as a progressive hint (do NOT leak the final step/answer as hint 1)
+    if (activeQuestion.solutionSteps.length > 1) {
+      hints.push(`Langkah awal: ${activeQuestion.solutionSteps[0]}`);
+    }
+  } else if (worked?.stepByStepSolution?.[0] && worked.stepByStepSolution.length > 1) {
+    hints.push(`Langkah awal: ${worked.stepByStepSolution[0]}`);
+  }
+
+  if (activeQuestion && activeType) {
+    const options = activeType === 'short_answer' ? [] : extractQuestionOptionMetadata(activeQuestion);
+    const solutionSteps =
+      activeQuestion.solutionSteps && activeQuestion.solutionSteps.length > 0
+        ? activeQuestion.solutionSteps
+        : worked?.stepByStepSolution || [];
+    const correctOption =
+      activeType === 'single_choice' ? options[activeQuestion.correctIndex] : undefined;
+    return {
+      title: concept?.label || section?.title || 'Pemecahan Masalah Cepat',
+      conceptId,
+      problemStatement: activeQuestion.question,
+      sourceKind: 'question',
+      canEvaluateObjectively: true,
+      question: activeQuestion,
+      questionType: activeType,
+      options,
+      correctIndex: activeType === 'single_choice' ? activeQuestion.correctIndex : undefined,
+      correctIndices: activeType === 'multiple_choice' ? activeQuestion.correctIndices : undefined,
+      acceptedAnswers:
+        activeType === 'short_answer' ? activeQuestion.shortAnswerConfig?.acceptedAnswers : undefined,
+      hints,
+      solutionSteps,
+      explanationBullets: activeQuestion.explanationBullets || [],
+      finalTakeaway:
+        activeQuestion.explanationBullets?.[0] ||
+        (correctOption ? `Jawaban tepat: ${correctOption.text}` : worked?.takeaway || ''),
+      studyGuideSectionId: sectionEntry?.sectionId,
+      sourceReferences: collectQuestionSources(activeQuestion, section),
+    };
+  }
+
+  if (worked) {
+    return {
+      title: worked.title || concept?.label || section?.title || 'Contoh Kasus',
+      conceptId,
+      problemStatement: worked.problemOrCase,
+      sourceKind: 'worked_example',
+      canEvaluateObjectively: false,
+      questionType: 'none',
+      options: [],
+      hints,
+      solutionSteps: worked.stepByStepSolution,
+      explanationBullets: worked.takeaway ? [worked.takeaway] : [],
+      finalTakeaway: worked.takeaway || '',
+      studyGuideSectionId: sectionEntry?.sectionId,
+      sourceReferences: collectQuestionSources(undefined, section),
+    };
+  }
+
+  return {
+    title: concept?.label || section?.title || 'Tinjauan Konsep',
+    conceptId,
+    problemStatement: concept
+      ? concept.definition || concept.summary || `Tinjau konsep "${concept.label}" lalu lanjutkan ke drill soal.`
+      : 'Belum ada soal objektif untuk konsep ini. Gunakan tombol Drill Soal untuk menghasilkan soal tervalidasi.',
+    sourceKind: 'concept',
+    canEvaluateObjectively: false,
+    questionType: 'none',
+    options: [],
+    hints,
+    solutionSteps: section?.keyPoints || [],
+    explanationBullets: section?.synthesisNote ? [section.synthesisNote] : [],
+    finalTakeaway: concept?.summary || '',
+    studyGuideSectionId: sectionEntry?.sectionId,
+    sourceReferences: collectQuestionSources(undefined, section),
+  };
+}
+
+function appendOptionalCompanionEvents(
+  events: LearningEvidenceEvent[],
+  context: ActiveLearningContext,
+  dimension: LearningEvidenceEvent['dimension'],
+  nowMs: number,
+  options: {
+    optionalConfidence?: number;
+    optionalNote?: string;
+    optionalSelfRating?: string;
+    questionId?: string;
+    hintsRevealed?: number;
+  }
+): void {
+  if (typeof options.hintsRevealed === 'number' && options.hintsRevealed > 0) {
+    events.push(
+      createTelemetryEvidence({
+        dedupeKey: `al:${context.sessionId}:hint_revealed`,
+        conceptIds: context.conceptIds,
+        sourceType: 'active_learning',
+        outcomeKind: 'hint_revealed',
+        dimension,
+        sessionId: context.sessionId,
+        questionId: options.questionId ?? context.questionId,
+        activityPattern: context.pattern,
+        recordedAt: nowMs,
+        metadata: { hintsRevealed: Math.floor(options.hintsRevealed) },
+      })
+    );
+  }
+  if (
+    typeof options.optionalConfidence === 'number' &&
+    Number.isFinite(options.optionalConfidence)
+  ) {
+    const clamped = Math.max(1, Math.min(5, Math.round(options.optionalConfidence)));
+    events.push(
+      createSelfReportEvidence({
+        dedupeKey: `al:${context.sessionId}:confidence_reported`,
+        conceptIds: context.conceptIds,
+        sourceType: 'active_learning',
+        outcomeKind: 'confidence_reported',
+        dimension,
+        sessionId: context.sessionId,
+        questionId: options.questionId ?? context.questionId,
+        activityPattern: context.pattern,
+        recordedAt: nowMs,
+        metadata: { selfConfidence: clamped },
+      })
+    );
+  }
+  if (options.optionalSelfRating) {
+    events.push(
+      createSelfReportEvidence({
+        dedupeKey: `al:${context.sessionId}:self_rating_reported`,
+        conceptIds: context.conceptIds,
+        sourceType: 'active_learning',
+        outcomeKind: 'self_rating_reported',
+        dimension,
+        sessionId: context.sessionId,
+        questionId: options.questionId ?? context.questionId,
+        activityPattern: context.pattern,
+        recordedAt: nowMs,
+        metadata: { selfRating: options.optionalSelfRating },
+      })
+    );
+  }
+  const trimmedNote = options.optionalNote?.trim();
+  if (trimmedNote) {
+    events.push(
+      createTelemetryEvidence({
+        dedupeKey: `al:${context.sessionId}:note_submitted`,
+        conceptIds: context.conceptIds,
+        sourceType: 'active_learning',
+        outcomeKind: 'note_submitted',
+        dimension,
+        sessionId: context.sessionId,
+        questionId: options.questionId ?? context.questionId,
+        activityPattern: context.pattern,
+        recordedAt: nowMs,
+        metadata: {
+          noteLength: trimmedNote.length,
+          preview: trimmedNote.slice(0, 120),
+        },
+      })
+    );
+  }
+}
+
+/**
+ * Evaluates a Rapid Guided Problem Solving submission objectively.
+ * - Empty submissions or non-objective worked examples emit ONLY `telemetry` (no mastery score).
+ * - Hints NEVER convert a wrong answer into a correct answer.
+ * - Optional notes & confidence are recorded as separate `telemetry` / `self_report` events.
+ */
+export function submitRapidGuidedProblem(
+  context: ActiveLearningContext,
+  payload: RapidGuidedProblemPayload,
+  input: RapidGuidedProblemSubmission
+): RapidGuidedProblemResult {
+  const nowMs = input.nowMs ?? Date.now();
+  const events: LearningEvidenceEvent[] = [];
+  const hintsUsed = Math.max(0, Math.floor(input.hintsRevealed ?? 0));
+  const solutionExposed = input.solutionRevealedBeforeAnswer === true;
+  const conceptIds = Array.from(
+    new Set([...context.conceptIds, ...(payload.conceptId ? [payload.conceptId] : [])].filter(Boolean))
+  );
+  const effectiveContext: ActiveLearningContext = { ...context, conceptIds };
+
+  const hasChoice =
+    payload.questionType === 'single_choice' &&
+    typeof input.selectedIndex === 'number' &&
+    Number.isInteger(input.selectedIndex) &&
+    input.selectedIndex >= 0 &&
+    input.selectedIndex < payload.options.length;
+  const hasMulti =
+    payload.questionType === 'multiple_choice' &&
+    Array.isArray(input.selectedIndices) &&
+    input.selectedIndices.length > 0;
+  const hasShort =
+    payload.questionType === 'short_answer' &&
+    typeof input.shortAnswer === 'string' &&
+    input.shortAnswer.trim().length > 0;
+
+  if (!payload.canEvaluateObjectively || !payload.question || (!hasChoice && !hasMulti && !hasShort)) {
+    events.push(
+      createTelemetryEvidence({
+        dedupeKey: `al:${context.sessionId}:activity_completed`,
+        conceptIds,
+        sourceType: 'active_learning',
+        outcomeKind: 'activity_completed',
+        dimension: 'procedural',
+        sessionId: context.sessionId,
+        questionId: payload.question?.id ?? context.questionId,
+        activityPattern: 'guided_application',
+        recordedAt: nowMs,
+        metadata: {
+          reason: !payload.canEvaluateObjectively
+            ? 'no_objective_answer_key'
+            : 'empty_submission',
+          hintsUsed,
+        },
+      })
+    );
+    appendOptionalCompanionEvents(events, effectiveContext, 'procedural', nowMs, {
+      optionalConfidence: input.optionalConfidence,
+      optionalNote: input.optionalNote,
+      questionId: payload.question?.id,
+      hintsRevealed: hintsUsed,
+    });
+    return {
+      evaluated: false,
+      isCorrect: null,
+      explanationBullets: payload.explanationBullets,
+      whyOthersWrong: [],
+      diagnosticHint: null,
+      feedbackSummaryId: !payload.canEvaluateObjectively
+        ? 'Tidak ada kunci jawaban objektif pada contoh ini — dicatat sebagai aktivitas belajar tanpa mengubah skor penguasaan.'
+        : 'Tidak ada jawaban yang dipilih — tidak ada skor penguasaan yang dicatat.',
+      feedbackSummaryEn: !payload.canEvaluateObjectively
+        ? 'No objective answer key is available for this item — logged as activity telemetry without changing mastery.'
+        : 'No answer was submitted — no mastery score was recorded.',
+      context: {
+        ...effectiveContext,
+        completionStatus: 'completed',
+        completedAt: nowMs,
+        outcomeSummary: 'Selesai tanpa evaluasi objektif (telemetri saja).',
+      },
+      events,
+    };
+  }
+
+  const evalRes = evaluateQuestionSubmission(payload.question, {
+    singleIndex: hasChoice ? input.selectedIndex : undefined,
+    multipleIndices: hasMulti ? input.selectedIndices : undefined,
+    shortAnswer: hasShort ? input.shortAnswer : undefined,
+  });
+  const isCorrect = evalRes.isCorrect === true;
+
+  const selectedOption = hasChoice ? payload.options[input.selectedIndex!] : undefined;
+  const correctOption =
+    payload.questionType === 'single_choice' && typeof payload.correctIndex === 'number'
+      ? payload.options[payload.correctIndex]
+      : payload.options.find((o) => o.isCorrect);
+  const diagnosticHint = hasChoice
+    ? interpretDistractorSelection(payload.question, input.selectedIndex!)
+    : null;
+
+  const whyOthersWrong = payload.options
+    .filter((o) => !o.isCorrect)
+    .map((o) => ({
+      index: o.index,
+      text: o.text,
+      reason:
+        o.whyIncorrect ||
+        (o.misconceptionHypothesis
+          ? `Kemungkinan pola keliru: ${o.misconceptionHypothesis}`
+          : 'Tidak memenuhi syarat atau kunci jawaban yang tepat.'),
+    }));
+
+  const evalMethod = payload.questionType === 'short_answer' ? 'deterministic_rule' : 'answer_key';
+  const reliability = solutionExposed ? 0.5 : hintsUsed >= 2 ? 0.8 : hintsUsed === 1 ? 0.9 : 0.95;
+
+  events.push(
+    createActiveLearningEvidence({
+      dedupeKey: `al:${context.sessionId}:guided_problem_evaluated`,
+      sessionId: context.sessionId,
+      pattern: 'guided_application',
+      conceptIds,
+      outcomeKind: 'guided_problem_evaluated',
+      dimension: 'procedural',
+      evidenceClass: 'evaluated_performance',
+      evaluationStatus: 'evaluated',
+      evaluationMethod: evalMethod,
+      evaluatorVersion:
+        evalMethod === 'deterministic_rule'
+          ? EVIDENCE_EVALUATOR_VERSIONS.deterministicRule
+          : EVIDENCE_EVALUATOR_VERSIONS.answerKey,
+      assessmentType: `guided_problem:${payload.questionType}`,
+      optionId: selectedOption?.optionId,
+      selectedOptionIndex: hasChoice ? input.selectedIndex : undefined,
+      hintsUsedBeforeAnswer: hintsUsed,
+      answerExposedBeforeResponse: solutionExposed,
+      reliability,
+      contextKey: `guided_problem:${payload.question.id}`,
+      sourceReferences: payload.sourceReferences,
+      distractorCategory: diagnosticHint && !diagnosticHint.isCorrect ? diagnosticHint.category : undefined,
+      misconceptionHypothesis:
+        diagnosticHint && !diagnosticHint.isCorrect ? diagnosticHint.hypothesis : undefined,
+      scoreNormalized: isCorrect ? 1 : 0,
+      isCorrect,
+      isEvaluative: true,
+      isRetrieval: !solutionExposed,
+      questionId: payload.question.id,
+      sectionId: payload.studyGuideSectionId ?? context.sectionId,
+      difficultyLikert: payload.question.difficultyLikert,
+      recordedAt: nowMs,
+      metadata: {
+        hintsUsed,
+        solutionExposedBeforeAnswer: solutionExposed,
+      },
+    })
+  );
+
+  appendOptionalCompanionEvents(events, effectiveContext, 'procedural', nowMs, {
+    optionalConfidence: input.optionalConfidence,
+    optionalNote: input.optionalNote,
+    questionId: payload.question.id,
+    hintsRevealed: hintsUsed,
+  });
+
+  const feedbackSummaryId = isCorrect
+    ? solutionExposed
+      ? 'Jawaban tepat, tetapi langkah solusi sudah dibuka sebelum menjawab sehingga tidak dihitung sebagai recall mandiri (SM-2).'
+      : 'Jawaban tepat! Bukti evaluasi objektif telah dicatat.'
+    : 'Jawaban belum tepat. Periksa penjelasan kunci dan alasan opsi lain di bawah ini.';
+  const feedbackSummaryEn = isCorrect
+    ? solutionExposed
+      ? 'Correct, though the solution was revealed beforehand so it does not count as independent recall (SM-2).'
+      : 'Correct! Objective evaluated performance has been recorded.'
+    : 'Not quite right. Review the verified explanation and why the other options fall short.';
+
+  return {
+    evaluated: true,
+    isCorrect,
+    selectedOption,
+    correctOption,
+    explanationBullets: payload.explanationBullets,
+    whyOthersWrong,
+    diagnosticHint,
+    feedbackSummaryId,
+    feedbackSummaryEn,
+    context: {
+      ...effectiveContext,
+      completionStatus: 'completed',
+      completedAt: nowMs,
+      scoreNormalized: isCorrect ? 1 : 0,
+      outcomeSummary: isCorrect
+        ? `Pemecahan masalah cepat: benar (${hintsUsed} petunjuk).`
+        : `Pemecahan masalah cepat: belum tepat (${hintsUsed} petunjuk).`,
+    },
+    events,
+  };
 }
 
 /**
@@ -175,7 +765,6 @@ function findContrastCounterpart(
   const nodeById = new Map(kg.nodes.map((n) => [n.id, n]));
   if (!nodeById.has(conceptId)) return null;
 
-  // 1. Direct CONTRASTS_WITH
   for (const e of kg.edges) {
     if (e.relationType !== 'CONTRASTS_WITH') continue;
     const otherId = e.from === conceptId ? e.to : e.to === conceptId ? e.from : null;
@@ -188,7 +777,6 @@ function findContrastCounterpart(
     }
   }
 
-  // 2. Shared direct prerequisite
   const prereqsOf = (cid: string): Set<string> => {
     const out = new Set<string>();
     for (const e of kg.edges) {
@@ -218,7 +806,6 @@ function findContrastCounterpart(
     }
   }
 
-  // 3. Sibling PART_OF / IS_A under same parent
   const parentsOf = (cid: string): Set<string> => {
     const out = new Set<string>();
     for (const e of kg.edges) {
@@ -246,7 +833,6 @@ function findContrastCounterpart(
     }
   }
 
-  // 4. Direct RELATED_TO
   for (const e of kg.edges) {
     if (e.relationType !== 'RELATED_TO') continue;
     const otherId = e.from === conceptId ? e.to : e.to === conceptId ? e.from : null;
@@ -262,6 +848,79 @@ function findContrastCounterpart(
   return null;
 }
 
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function maskConceptLabel(statement: string, labels: string[]): string {
+  let out = statement.trim();
+  for (const label of labels) {
+    const clean = label.trim();
+    if (clean.length < 3) continue;
+    const re = new RegExp(`\\b${escapeRegex(clean)}\\b`, 'gi');
+    out = out.replace(re, '[konsep ini]');
+  }
+  return out;
+}
+
+function buildContrastQuizItems(
+  primary: KnowledgeNode,
+  counterpart: KnowledgeNode,
+  primaryKeyPoints: string[],
+  counterKeyPoints: string[]
+): ContrastDiscriminationItem[] {
+  const labels = [primary.label, counterpart.label];
+  const primaryPool = [
+    primary.definition || primary.summary,
+    ...primaryKeyPoints,
+  ]
+    .map((s) => String(s || '').trim())
+    .filter((s) => s.length >= 8);
+  const counterPool = [
+    counterpart.definition || counterpart.summary,
+    ...counterKeyPoints,
+  ]
+    .map((s) => String(s || '').trim())
+    .filter((s) => s.length >= 8);
+
+  const primaryNormSet = new Set(primaryPool.map((s) => s.toLowerCase()));
+  const counterNormSet = new Set(counterPool.map((s) => s.toLowerCase()));
+
+  const uniquePrimary = primaryPool.filter((s) => !counterNormSet.has(s.toLowerCase()));
+  const uniqueCounter = counterPool.filter((s) => !primaryNormSet.has(s.toLowerCase()));
+
+  const items: ContrastDiscriminationItem[] = [];
+  const seenMasked = new Set<string>();
+
+  const pushItem = (
+    raw: string,
+    target: 'primary' | 'counterpart',
+    targetNode: KnowledgeNode
+  ) => {
+    const masked = maskConceptLabel(raw, labels);
+    const key = masked.toLowerCase();
+    if (masked.length < 8 || masked === '[konsep ini]' || seenMasked.has(key)) return;
+    seenMasked.add(key);
+    items.push({
+      itemId: makeStableOptionId(`contrast_${primary.id}_${counterpart.id}`, items.length, raw),
+      statement: masked,
+      correctTarget: target,
+      explanation: `Ciri ini milik "${targetNode.label}": ${raw}`,
+    });
+  };
+
+  if (uniquePrimary[0]) pushItem(uniquePrimary[0], 'primary', primary);
+  if (uniqueCounter[0]) pushItem(uniqueCounter[0], 'counterpart', counterpart);
+  if (uniquePrimary[1]) pushItem(uniquePrimary[1], 'primary', primary);
+  else if (uniqueCounter[1]) pushItem(uniqueCounter[1], 'counterpart', counterpart);
+
+  // Need at least 1 primary and 1 counterpart statement for fair discrimination
+  const hasBothSides =
+    items.some((i) => i.correctTarget === 'primary') &&
+    items.some((i) => i.correctTarget === 'counterpart');
+  return hasBothSides ? items.slice(0, 3) : [];
+}
+
 export function buildConceptualContrastPayload(
   studySet: StudySet,
   conceptId: string
@@ -274,13 +933,16 @@ export function buildConceptualContrastPayload(
 
   const primarySec = findPrimarySection(studySet, conceptId);
   const counterSec = findPrimarySection(studySet, match.node.id);
+  const primaryKeyPoints = (primarySec?.keyPoints || primaryNode.keywords || []).slice(0, 4);
+  const counterKeyPoints = (counterSec?.keyPoints || match.node.keywords || []).slice(0, 4);
+  const quizItems = buildContrastQuizItems(primaryNode, match.node, primaryKeyPoints, counterKeyPoints);
 
   return {
     primary: {
       conceptId: primaryNode.id,
       label: primaryNode.label,
       summary: primaryNode.definition || primaryNode.summary,
-      keyPoints: (primarySec?.keyPoints || primaryNode.keywords || []).slice(0, 4),
+      keyPoints: primaryKeyPoints,
       pitfalls: (primarySec?.commonPitfalls || [])
         .map((p) => `${p.misconception} → ${p.correction}`)
         .slice(0, 2),
@@ -289,21 +951,145 @@ export function buildConceptualContrastPayload(
       conceptId: match.node.id,
       label: match.node.label,
       summary: match.node.definition || match.node.summary,
-      keyPoints: (counterSec?.keyPoints || match.node.keywords || []).slice(0, 4),
+      keyPoints: counterKeyPoints,
       pitfalls: (counterSec?.commonPitfalls || [])
         .map((p) => `${p.misconception} → ${p.correction}`)
         .slice(0, 2),
     },
     relationReason: match.reason,
     relationType: match.relationType,
-    reflectionPromptId: `Jelaskan satu perbedaan kunci antara "${primaryNode.label}" dan "${match.node.label}" serta kapan masing-masing digunakan.`,
-    reflectionPromptEn: `State one key difference between "${primaryNode.label}" and "${match.node.label}" and when to use each.`,
+    canEvaluateObjectively: quizItems.length >= 2,
+    quizItems,
+    reflectionPromptId: `Catatan opsional: tulis satu perbedaan kunci antara "${primaryNode.label}" dan "${match.node.label}" (tidak wajib & tidak dinilai dari panjang teks).`,
+    reflectionPromptEn: `Optional note: jot down one key difference between "${primaryNode.label}" and "${match.node.label}" (not required & never graded by length).`,
+  };
+}
+
+/**
+ * Evaluates a Conceptual Contrast matching submission objectively.
+ * Links evaluated evidence to BOTH compared conceptIds. Written reflection is strictly optional
+ * telemetry and never contributes to score.
+ */
+export function submitConceptualContrast(
+  context: ActiveLearningContext,
+  payload: ConceptualContrastPayload,
+  input: ConceptualContrastSubmission
+): ConceptualContrastResult {
+  const nowMs = input.nowMs ?? Date.now();
+  const conceptIds = Array.from(
+    new Set([payload.primary.conceptId, payload.counterpart.conceptId].filter(Boolean))
+  );
+  const effectiveContext: ActiveLearningContext = { ...context, conceptIds };
+  const events: LearningEvidenceEvent[] = [];
+
+  const itemResults = payload.quizItems.map((item) => {
+    const selected = input.answers[item.itemId];
+    return {
+      itemId: item.itemId,
+      selected,
+      correctTarget: item.correctTarget,
+      isCorrect: selected === item.correctTarget,
+      explanation: item.explanation,
+    };
+  });
+  const answered = itemResults.filter((r) => r.selected !== undefined);
+  const correctCount = answered.filter((r) => r.isCorrect).length;
+
+  if (!payload.canEvaluateObjectively || answered.length === 0) {
+    events.push(
+      createTelemetryEvidence({
+        dedupeKey: `al:${context.sessionId}:activity_completed`,
+        conceptIds,
+        sourceType: 'active_learning',
+        outcomeKind: 'activity_completed',
+        dimension: 'conceptual',
+        sessionId: context.sessionId,
+        activityPattern: 'conceptual_contrast',
+        recordedAt: nowMs,
+        metadata: { reason: 'no_objective_contrast_answers' },
+      })
+    );
+    appendOptionalCompanionEvents(events, effectiveContext, 'conceptual', nowMs, {
+      optionalConfidence: input.optionalConfidence,
+      optionalNote: input.optionalReflection,
+    });
+    return {
+      evaluated: false,
+      answeredCount: 0,
+      correctCount: 0,
+      totalItems: payload.quizItems.length,
+      scoreNormalized: null,
+      itemResults,
+      context: {
+        ...effectiveContext,
+        completionStatus: 'completed',
+        completedAt: nowMs,
+        outcomeSummary: 'Kontras konseptual ditinjau (tanpa jawaban evaluatif).',
+      },
+      events,
+    };
+  }
+
+  const scoreNormalized = Number((correctCount / answered.length).toFixed(4));
+  const refViewed = input.referenceViewedBeforeAnswer === true;
+  events.push(
+    createActiveLearningEvidence({
+      dedupeKey: `al:${context.sessionId}:contrast_evaluated`,
+      sessionId: context.sessionId,
+      pattern: 'conceptual_contrast',
+      conceptIds,
+      outcomeKind: 'contrast_evaluated',
+      dimension: 'conceptual',
+      evidenceClass: 'evaluated_performance',
+      evaluationStatus: 'evaluated',
+      evaluationMethod: 'deterministic_rule',
+      evaluatorVersion: EVIDENCE_EVALUATOR_VERSIONS.deterministicRule,
+      assessmentType: 'conceptual_contrast_matching',
+      answerExposedBeforeResponse: refViewed,
+      reliability: refViewed ? 0.65 : 0.9,
+      contextKey: `contrast:${[payload.primary.conceptId, payload.counterpart.conceptId].sort().join(':')}`,
+      scoreNormalized,
+      isCorrect: correctCount === answered.length,
+      isEvaluative: true,
+      isRetrieval: !refViewed,
+      recordedAt: nowMs,
+      metadata: {
+        correctCount,
+        answeredCount: answered.length,
+        totalItems: payload.quizItems.length,
+        referenceViewedBeforeAnswer: refViewed,
+      },
+    })
+  );
+
+  appendOptionalCompanionEvents(events, effectiveContext, 'conceptual', nowMs, {
+    optionalConfidence: input.optionalConfidence,
+    optionalNote: input.optionalReflection,
+  });
+
+  return {
+    evaluated: true,
+    answeredCount: answered.length,
+    correctCount,
+    totalItems: payload.quizItems.length,
+    scoreNormalized,
+    itemResults,
+    context: {
+      ...effectiveContext,
+      completionStatus: 'completed',
+      completedAt: nowMs,
+      scoreNormalized,
+      outcomeSummary: `Kontras konseptual: ${correctCount}/${answered.length} tepat.`,
+    },
+    events,
   };
 }
 
 /**
  * Builds a Predict & Explore payload strictly from verified existing artifacts.
- * Refuses to invent unverified numeric simulations — returns null when none exists.
+ * Prefers artifacts with deterministic selectable options (`target_question`, `common_pitfall`).
+ * When only a `worked_example` exists, sets `canEvaluateObjectively: false` instead of
+ * fabricating distractors. Refuses to invent outcomes — returns `null` when none exists.
  */
 export function buildPredictAndExplorePayload(
   studySet: StudySet,
@@ -312,7 +1098,74 @@ export function buildPredictAndExplorePayload(
 ): PredictAndExplorePayload | null {
   const section = findPrimarySection(studySet, conceptId);
 
-  // 1. Worked example from linked Study Guide section
+  // 1. Target question / answered question with real options & answer key
+  const candidateQuestion =
+    getObjectivelyEvaluableType(question) === 'single_choice'
+      ? question
+      : (studySet.questions || []).find(
+          (q) =>
+            (q.targetConceptIds || []).includes(conceptId) &&
+            getObjectivelyEvaluableType(q) === 'single_choice'
+        );
+
+  if (candidateQuestion && candidateQuestion.options[candidateQuestion.correctIndex]) {
+    const options = extractQuestionOptionMetadata(candidateQuestion);
+    return {
+      scenarioTitle: 'Prediksi dari Soal Terkait',
+      scenarioPrompt: candidateQuestion.question,
+      predictionQuestionId: 'Pilih hasil yang paling tepat menurutmu sebelum membuka verifikasi.',
+      predictionQuestionEn: 'Select the outcome you predict before revealing the verified answer.',
+      canEvaluateObjectively: true,
+      options,
+      correctIndex: candidateQuestion.correctIndex,
+      questionId: candidateQuestion.id,
+      verifiedOutcome: candidateQuestion.options[candidateQuestion.correctIndex],
+      explanation:
+        (candidateQuestion.explanationBullets || []).join(' ') ||
+        (candidateQuestion.solutionSteps || []).join(' → '),
+      sourceReferences: collectQuestionSources(candidateQuestion, section),
+      verificationSource: question && candidateQuestion.id === question.id ? 'target_question' : 'answered_question',
+    };
+  }
+
+  // 2. Common pitfall (deterministic objective check: accurate vs misconception)
+  const pitfall = section?.commonPitfalls?.find((p) => p.misconception && p.correction);
+  if (pitfall) {
+    const baseId = `pitfall_${conceptId}_${section?.sectionId || 'sec'}`;
+    const options: QuestionOptionMetadata[] = [
+      {
+        optionId: makeStableOptionId(baseId, 0, 'accurate'),
+        index: 0,
+        text: 'Tepat — pernyataan ini sesuai dengan konsep pada materi',
+        isCorrect: false,
+        misconceptionCategory: 'conceptual_confusion',
+        misconceptionHypothesis: pitfall.misconception,
+        whyIncorrect: pitfall.correction,
+      },
+      {
+        optionId: makeStableOptionId(baseId, 1, 'flawed'),
+        index: 1,
+        text: 'Keliru — pernyataan ini mengandung miskonsepsi umum',
+        isCorrect: true,
+        rationale: pitfall.correction,
+      },
+    ];
+    return {
+      scenarioTitle: `Uji Intuisi: ${section?.title || 'Konsep'}`,
+      scenarioPrompt: `Pertimbangkan pernyataan berikut: "${pitfall.misconception}"`,
+      predictionQuestionId: 'Apakah pernyataan tersebut tepat atau keliru? Pilih sebelum membuka klarifikasi.',
+      predictionQuestionEn: 'Is this statement accurate or flawed? Choose before revealing the clarification.',
+      canEvaluateObjectively: true,
+      options,
+      correctIndex: 1,
+      verifiedOutcome: 'Keliru — pernyataan tersebut mengandung miskonsepsi umum.',
+      explanation: pitfall.correction,
+      sourceReferences: collectQuestionSources(undefined, section),
+      verificationSource: 'common_pitfall',
+    };
+  }
+
+  // 3. Worked example (no fabricated distractors -> honest open prediction, unevaluated)
   const worked = section?.workedExamples?.find(
     (we) => we.problemOrCase && Array.isArray(we.stepByStepSolution) && we.stepByStepSolution.length > 0
   );
@@ -321,51 +1174,16 @@ export function buildPredictAndExplorePayload(
     return {
       scenarioTitle: worked.title || 'Contoh Kasus Terverifikasi',
       scenarioPrompt: worked.problemOrCase,
-      predictionQuestionId: 'Sebelum membuka penyelesaian, prediksikan hasil akhir atau arah perubahan yang terjadi.',
-      predictionQuestionEn: 'Before revealing the solution, predict the final outcome or direction of change.',
+      predictionQuestionId:
+        'Prediksikan hasil akhirnya (opsional) sebelum membuka penyelesaian. Karena tidak ada opsi objektif, ini dicatat sebagai latihan terbuka tanpa mengubah skor mastery.',
+      predictionQuestionEn:
+        'Optionally predict the outcome before revealing the solution. Without objective options, this is logged as open exploration and does not affect mastery.',
+      canEvaluateObjectively: false,
+      options: [],
       verifiedOutcome: worked.takeaway ? `${finalStep} (${worked.takeaway})` : finalStep,
       explanation: worked.stepByStepSolution.join(' → '),
+      sourceReferences: collectQuestionSources(undefined, section),
       verificationSource: 'worked_example',
-    };
-  }
-
-  // 2. Common pitfall (misconception -> verified correction)
-  const pitfall = section?.commonPitfalls?.find((p) => p.misconception && p.correction);
-  if (pitfall) {
-    return {
-      scenarioTitle: `Uji Intuisi: ${section?.title || 'Konsep'}`,
-      scenarioPrompt: `Pertimbangkan pernyataan berikut: "${pitfall.misconception}"`,
-      predictionQuestionId: 'Apakah pernyataan tersebut tepat atau keliru? Tuliskan alasanmu sebelum membuka klarifikasi.',
-      predictionQuestionEn: 'Is this statement accurate or flawed? Write your reasoning before revealing the clarification.',
-      verifiedOutcome: 'Pernyataan tersebut mengandung miskonsepsi umum.',
-      explanation: pitfall.correction,
-      verificationSource: 'common_pitfall',
-    };
-  }
-
-  // 3. Target question (must have valid options + correctIndex or explanation)
-  const candidateQuestion =
-    question && question.options?.length > 0 && question.options[question.correctIndex]
-      ? question
-      : (studySet.questions || []).find(
-          (q) =>
-            (q.targetConceptIds || []).includes(conceptId) &&
-            q.userAnswerIndex !== null &&
-            q.userAnswerIndex !== undefined &&
-            q.options?.[q.correctIndex]
-        );
-
-  if (candidateQuestion && candidateQuestion.options[candidateQuestion.correctIndex]) {
-    return {
-      scenarioTitle: 'Prediksi dari Soal Terkait',
-      scenarioPrompt: candidateQuestion.question,
-      predictionQuestionId: 'Tuliskan prediksimu dan langkah singkatnya tanpa menebak opsi.',
-      predictionQuestionEn: 'Write your prediction and brief reasoning before revealing the verified answer.',
-      verifiedOutcome: candidateQuestion.options[candidateQuestion.correctIndex],
-      explanation:
-        (candidateQuestion.explanationBullets || []).join(' ') ||
-        (candidateQuestion.solutionSteps || []).join(' → '),
-      verificationSource: question ? 'target_question' : 'answered_question',
     };
   }
 
@@ -373,102 +1191,131 @@ export function buildPredictAndExplorePayload(
 }
 
 /**
- * Builds 5 scaffolded steps with progressive hints revealed one by one.
- * Step 1 NEVER reveals the final answer directly.
+ * Evaluates a Predict & Explore submission.
+ * - Objective choice selection -> `evaluated_performance` (`prediction_evaluated`, `isRetrieval: !exposed`).
+ * - Open prediction / self-rating -> strictly `telemetry` + `self_report` (NEVER mastery or SM-2).
  */
-export function buildGuidedApplicationSteps(
-  question?: QuestionItem,
-  section?: StudyGuideSection | null,
-  concept?: KnowledgeNode | null
-): GuidedApplicationPayload {
-  const worked = section?.workedExamples?.[0];
-  const problemStatement =
-    question?.question ||
-    worked?.problemOrCase ||
-    (concept ? `Terapkan konsep "${concept.label}" pada kasus: ${concept.summary}` : '');
-  const sourceSteps =
-    question?.solutionSteps && question.solutionSteps.length > 0
-      ? question.solutionSteps
-      : worked?.stepByStepSolution || [];
-  const finalAnswer =
-    question && question.options?.[question.correctIndex]
-      ? question.options[question.correctIndex]
-      : worked?.takeaway || section?.synthesisNote || concept?.summary || '';
+export function submitPredictAndExplore(
+  context: ActiveLearningContext,
+  payload: PredictAndExplorePayload,
+  input: PredictAndExploreSubmission
+): PredictAndExploreResult {
+  const nowMs = input.nowMs ?? Date.now();
+  const events: LearningEvidenceEvent[] = [];
+  const exposed = input.outcomeRevealedBeforeChoice === true;
 
-  const steps: GuidedApplicationStep[] = [
-    {
-      stepNumber: 1,
-      stageTitleId: '1. Identifikasi Informasi & Tujuan',
-      stageTitleEn: '1. Identify Knowns & Goal',
-      promptId: 'Tuliskan apa yang diketahui dan apa yang diminta dari soal/kasus di atas.',
-      promptEn: 'List what is given and what is being asked.',
-      hint: concept
-        ? `Fokus pada besaran atau kata kunci terkait "${concept.label}": ${(concept.keywords || []).slice(0, 3).join(', ') || 'definisi inti'}.`
-        : 'Garis bawahi kata kunci utama dan syarat batas pada pertanyaan.',
-    },
-    {
-      stepNumber: 2,
-      stageTitleId: '2. Pilih Prinsip atau Rumus',
-      stageTitleEn: '2. Select Principle or Rule',
-      promptId: 'Aturan, definisi, atau prinsip mana yang paling tepat untuk menghubungkan data ke tujuan?',
-      promptEn: 'Which rule, definition, or principle connects the given data to the goal?',
-      hint:
-        section?.keyPoints?.[0] ||
-        concept?.definition ||
-        'Tinjau kembali poin kunci utama dari konsep terkait.',
-    },
-    {
-      stepNumber: 3,
-      stageTitleId: '3. Susun Langkah Awal',
-      stageTitleEn: '3. Set Up the First Step',
-      promptId: 'Tuliskan substitusi atau langkah pengerjaan pertamamu.',
-      promptEn: 'Write down your initial substitution or setup.',
-      hint:
-        sourceSteps[0] ||
-        'Mulailah dengan menuliskan struktur umum sebelum memasukkan angka atau rincian.',
-    },
-    {
-      stepNumber: 4,
-      stageTitleId: '4. Eksekusi & Cek Perhitungan/Logika',
-      stageTitleEn: '4. Execute & Check Steps',
-      promptId: 'Lanjutkan penyelesaian hingga memperoleh hasil sementara, lalu periksa tanda/satuan/logika.',
-      promptEn: 'Carry out the procedure to an intermediate result and verify signs/units/logic.',
-      hint:
-        sourceSteps.length > 1
-          ? sourceSteps.slice(1, -1).join(' → ') || sourceSteps[1]
-          : 'Pastikan tidak ada lompatan logika atau tanda operasi yang terbalik.',
-    },
-    {
-      stepNumber: 5,
-      stageTitleId: '5. Verifikasi Jawaban Akhir',
-      stageTitleEn: '5. Verify Final Answer',
-      promptId: 'Bandingkan hasilmu dengan kriteria pertanyaan, lalu tuliskan kesimpulan akhir.',
-      promptEn: 'Compare your result against the question constraints and write your final conclusion.',
-      hint: finalAnswer
-        ? `Cocokkan hasilmu dengan kunci/ringkasan terverifikasi: ${finalAnswer}`
-        : 'Pastikan jawaban menjawab pertanyaan secara lengkap.',
-      checkpoint: finalAnswer || undefined,
-    },
-  ];
+  const hasValidChoice =
+    payload.canEvaluateObjectively &&
+    typeof payload.correctIndex === 'number' &&
+    typeof input.selectedOptionIndex === 'number' &&
+    Number.isInteger(input.selectedOptionIndex) &&
+    input.selectedOptionIndex >= 0 &&
+    input.selectedOptionIndex < payload.options.length;
+
+  if (!hasValidChoice) {
+    events.push(
+      createTelemetryEvidence({
+        dedupeKey: `al:${context.sessionId}:activity_completed`,
+        conceptIds: context.conceptIds,
+        sourceType: 'active_learning',
+        outcomeKind: 'activity_completed',
+        dimension: 'conceptual',
+        sessionId: context.sessionId,
+        questionId: payload.questionId ?? context.questionId,
+        activityPattern: 'predict_and_explore',
+        recordedAt: nowMs,
+        metadata: {
+          verificationSource: payload.verificationSource,
+          reason: payload.canEvaluateObjectively ? 'no_choice_selected' : 'open_prediction_unevaluated',
+        },
+      })
+    );
+    appendOptionalCompanionEvents(events, context, 'conceptual', nowMs, {
+      optionalConfidence: input.optionalConfidence,
+      optionalNote: input.openPredictionText,
+      optionalSelfRating: input.optionalSelfRating,
+      questionId: payload.questionId,
+    });
+    return {
+      evaluated: false,
+      isCorrect: null,
+      context: {
+        ...context,
+        completionStatus: 'completed',
+        completedAt: nowMs,
+        outcomeSummary: 'Prediksi terbuka selesai (tidak dinilai secara objektif).',
+      },
+      events,
+    };
+  }
+
+  const chosenIdx = input.selectedOptionIndex!;
+  const isCorrect = chosenIdx === payload.correctIndex;
+  const selectedOption = payload.options[chosenIdx];
+  const correctOption = payload.options[payload.correctIndex!];
+
+  events.push(
+    createActiveLearningEvidence({
+      dedupeKey: `al:${context.sessionId}:prediction_evaluated`,
+      sessionId: context.sessionId,
+      pattern: 'predict_and_explore',
+      conceptIds: context.conceptIds,
+      outcomeKind: 'prediction_evaluated',
+      dimension: 'conceptual',
+      evidenceClass: 'evaluated_performance',
+      evaluationStatus: 'evaluated',
+      evaluationMethod: 'answer_key',
+      evaluatorVersion: EVIDENCE_EVALUATOR_VERSIONS.answerKey,
+      assessmentType: `predict:${payload.verificationSource}`,
+      optionId: selectedOption?.optionId,
+      selectedOptionIndex: chosenIdx,
+      answerExposedBeforeResponse: exposed,
+      reliability: exposed ? 0.5 : 0.9,
+      contextKey: `predict:${payload.questionId || context.sessionId}`,
+      sourceReferences: payload.sourceReferences,
+      distractorCategory: !isCorrect ? selectedOption?.misconceptionCategory : undefined,
+      misconceptionHypothesis: !isCorrect ? selectedOption?.misconceptionHypothesis : undefined,
+      scoreNormalized: isCorrect ? 1 : 0,
+      isCorrect,
+      isEvaluative: true,
+      isRetrieval: !exposed,
+      questionId: payload.questionId ?? context.questionId,
+      recordedAt: nowMs,
+      metadata: {
+        verificationSource: payload.verificationSource,
+        outcomeRevealedBeforeChoice: exposed,
+      },
+    })
+  );
+
+  appendOptionalCompanionEvents(events, context, 'conceptual', nowMs, {
+    optionalConfidence: input.optionalConfidence,
+    optionalNote: input.openPredictionText,
+    optionalSelfRating: input.optionalSelfRating,
+    questionId: payload.questionId,
+  });
 
   return {
-    title: concept?.label || section?.title || 'Latihan Terpandu',
-    problemStatement,
-    steps,
-    finalTakeaway:
-      question?.explanationBullets?.[0] ||
-      worked?.takeaway ||
-      section?.synthesisNote ||
-      concept?.summary ||
-      '',
-    sourceKind: question ? 'question' : worked ? 'worked_example' : 'concept',
+    evaluated: true,
+    isCorrect,
+    selectedOption,
+    correctOption,
+    context: {
+      ...context,
+      completionStatus: 'completed',
+      completedAt: nowMs,
+      scoreNormalized: isCorrect ? 1 : 0,
+      outcomeSummary: isCorrect ? 'Prediksi tepat.' : 'Prediksi belum tepat.',
+    },
+    events,
   };
 }
 
 export function buildTransferChallengePayload(
   studySet: StudySet,
   conceptId: string,
-  mastery?: ConceptMasteryAnalytics | null
+  mastery?: ConceptMasteryAnalytics | null,
+  excludeQuestionId?: string
 ): TransferChallengePayload {
   const concept = getConceptNode(studySet.knowledgeGraph, conceptId);
   const label = concept?.label || 'Konsep';
@@ -476,36 +1323,58 @@ export function buildTransferChallengePayload(
   const hasWeakPrereq = (mastery?.weakPrerequisiteIds?.length ?? 0) > 0;
 
   let difficultyTier: TransferChallengePayload['difficultyTier'] = 'foundational';
-  let difficultyRationaleId = 'Bukti penguasaan masih terbatas, sehingga tantangan difokuskan pada transfer kontekstual dasar.';
-  let difficultyRationaleEn = 'Mastery evidence is still limited, so this challenge focuses on foundational contextual transfer.';
+  let difficultyRationaleId =
+    'Bukti penguasaan masih terbatas, sehingga tantangan difokuskan pada transfer kontekstual dasar.';
+  let difficultyRationaleEn =
+    'Mastery evidence is still limited, so this challenge focuses on foundational contextual transfer.';
 
   if (score !== null && score >= 80 && !hasWeakPrereq && (mastery?.evidenceCount ?? 0) >= 3) {
     difficultyTier = 'novel_transfer';
-    difficultyRationaleId = `Penguasaan kuat (${score}%) tanpa celah prasyarat — siap untuk skenario lintas konteks baru.`;
-    difficultyRationaleEn = `Strong mastery (${score}%) with no weak prerequisites — ready for a novel cross-context scenario.`;
+    difficultyRationaleId = `Estimasi penguasaan kuat (${score}%) tanpa celah prasyarat — siap untuk skenario lintas konteks baru.`;
+    difficultyRationaleEn = `Strong estimated mastery (${score}%) with no weak prerequisites — ready for a novel cross-context scenario.`;
   } else if (score !== null && score >= 55 && !hasWeakPrereq) {
     difficultyTier = 'applied';
-    difficultyRationaleId = `Penguasaan berkembang (${score}%) — cocok untuk aplikasi pada variasi kasus baru.`;
-    difficultyRationaleEn = `Developing mastery (${score}%) — suited for applying the concept to a varied case.`;
+    difficultyRationaleId = `Estimasi penguasaan berkembang (${score}%) — cocok untuk aplikasi pada variasi kasus baru.`;
+    difficultyRationaleEn = `Developing estimated mastery (${score}%) — suited for applying the concept to a varied case.`;
   }
+
+  // Pick a distinct, objectively evaluable question targeting this concept (preferring higher difficulty / scenario)
+  const candidates = (studySet.questions || [])
+    .filter(
+      (q) =>
+        q.id !== excludeQuestionId &&
+        (q.targetConceptIds || []).includes(conceptId) &&
+        getObjectivelyEvaluableType(q) !== null
+    )
+    .sort((a, b) => {
+      const aScore = (a.difficultyLikert || 2) + (a.readingPassage ? 1.5 : 0) + ((a.targetConceptIds?.length || 0) > 1 ? 1 : 0);
+      const bScore = (b.difficultyLikert || 2) + (b.readingPassage ? 1.5 : 0) + ((b.targetConceptIds?.length || 0) > 1 ? 1 : 0);
+      if (difficultyTier === 'novel_transfer' || difficultyTier === 'applied') {
+        return bScore - aScore || a.id.localeCompare(b.id);
+      }
+      return aScore - bScore || a.id.localeCompare(b.id);
+    });
+
+  const picked = candidates[0];
+  const pickedType = getObjectivelyEvaluableType(picked);
 
   const prompts: Record<
     TransferChallengePayload['difficultyTier'],
     { id: string; en: string; criteria: string[] }
   > = {
     foundational: {
-      id: `Buat satu contoh sederhana dari kehidupan sehari-hari atau mata pelajaran ini yang menggambarkan "${label}", lalu jelaskan mengapa contoh tersebut cocok.`,
-      en: `Create one simple everyday or course example that illustrates "${label}" and explain why it fits.`,
+      id: `Belum ada soal transfer berbeda untuk "${label}". Mulai Drill Soal untuk evaluasi objektif, atau tulis catatan contoh sederhana di bawah (opsional, tidak mengubah skor mastery).`,
+      en: `No distinct transfer question exists yet for "${label}". Launch Concept Drill for objective evaluation, or jot an optional everyday example below (does not change mastery).`,
       criteria: ['Menyebutkan ciri inti konsep dengan tepat', 'Memberi contoh konkret yang valid'],
     },
     applied: {
-      id: `Ubah salah satu syarat atau variabel utama dalam kasus standar "${label}". Bagaimana hal tersebut mengubah hasil atau strategi penyelesaiannya?`,
-      en: `Modify one core condition or variable in a standard "${label}" problem. How does that change the outcome or strategy?`,
+      id: `Belum ada soal transfer berbeda untuk "${label}". Mulai Drill Soal untuk evaluasi objektif, atau catat bagaimana perubahan satu variabel memengaruhi kasus standar (opsional).`,
+      en: `No distinct transfer question exists yet for "${label}". Launch Concept Drill for objective evaluation, or optionally note how changing one variable alters the standard case.`,
       criteria: ['Mengidentifikasi variabel yang berubah', 'Menjelaskan dampaknya secara runtut'],
     },
     novel_transfer: {
-      id: `Rancang skenario atau masalah baru di luar contoh buku ajar yang membutuhkan "${label}" (dan idealnya satu konsep lain dari materi ini) untuk diselesaikan, lengkap dengan batas keberlakuannya.`,
-      en: `Design a novel scenario beyond textbook examples that requires "${label}" (ideally paired with another concept from this set), including its boundary conditions.`,
+      id: `Belum ada soal transfer berbeda untuk "${label}". Mulai Drill Soal untuk evaluasi objektif, atau catat rancangan skenario baru beserta batas keberlakuannya (opsional).`,
+      en: `No distinct transfer question exists yet for "${label}". Launch Concept Drill for objective evaluation, or optionally note a novel scenario with its boundary conditions.`,
       criteria: [
         'Menghubungkan konsep ke konteks baru yang realistis',
         'Menyertakan batasan/syarat kapan konsep tidak lagi berlaku',
@@ -514,14 +1383,175 @@ export function buildTransferChallengePayload(
     },
   };
 
+  if (picked && pickedType) {
+    return {
+      difficultyTier,
+      difficultyRationaleId,
+      difficultyRationaleEn,
+      conceptLabel: label,
+      canEvaluateObjectively: true,
+      question: picked,
+      questionType: pickedType,
+      options: pickedType === 'short_answer' ? [] : extractQuestionOptionMetadata(picked),
+      scenarioPromptId: picked.question,
+      scenarioPromptEn: picked.question,
+      guidingCriteria: prompts[difficultyTier].criteria,
+      sourceReferences: collectQuestionSources(picked),
+    };
+  }
+
   return {
     difficultyTier,
     difficultyRationaleId,
     difficultyRationaleEn,
     conceptLabel: label,
+    canEvaluateObjectively: false,
+    questionType: 'none',
+    options: [],
     scenarioPromptId: prompts[difficultyTier].id,
     scenarioPromptEn: prompts[difficultyTier].en,
     guidingCriteria: prompts[difficultyTier].criteria,
+    sourceReferences: [],
+  };
+}
+
+/**
+ * Evaluates a Transfer Challenge submission.
+ * - Objective question -> `evaluated_performance` (`transfer_evaluated`, `dimension: 'transfer'`, `isRetrieval: !exposed`).
+ * - Open response / self-rating (`strong`/`developing`/`needs_work`) -> strictly `telemetry` + `self_report` (NEVER mastery/SM-2).
+ */
+export function submitTransferChallenge(
+  context: ActiveLearningContext,
+  payload: TransferChallengePayload,
+  input: TransferChallengeSubmission
+): TransferChallengeResult {
+  const nowMs = input.nowMs ?? Date.now();
+  const events: LearningEvidenceEvent[] = [];
+  const exposed = input.answerExposedBeforeResponse === true;
+
+  const hasChoice =
+    payload.questionType === 'single_choice' &&
+    typeof input.selectedIndex === 'number' &&
+    Number.isInteger(input.selectedIndex) &&
+    input.selectedIndex >= 0 &&
+    input.selectedIndex < payload.options.length;
+  const hasMulti =
+    payload.questionType === 'multiple_choice' &&
+    Array.isArray(input.selectedIndices) &&
+    input.selectedIndices.length > 0;
+  const hasShort =
+    payload.questionType === 'short_answer' &&
+    typeof input.shortAnswer === 'string' &&
+    input.shortAnswer.trim().length > 0;
+
+  if (!payload.canEvaluateObjectively || !payload.question || (!hasChoice && !hasMulti && !hasShort)) {
+    events.push(
+      createTelemetryEvidence({
+        dedupeKey: `al:${context.sessionId}:activity_completed`,
+        conceptIds: context.conceptIds,
+        sourceType: 'active_learning',
+        outcomeKind: 'activity_completed',
+        dimension: 'transfer',
+        sessionId: context.sessionId,
+        activityPattern: 'transfer_challenge',
+        recordedAt: nowMs,
+        metadata: {
+          difficultyTier: payload.difficultyTier,
+          reason: payload.canEvaluateObjectively ? 'empty_submission' : 'no_distinct_transfer_question',
+        },
+      })
+    );
+    appendOptionalCompanionEvents(events, context, 'transfer', nowMs, {
+      optionalConfidence: input.optionalConfidence,
+      optionalNote: input.optionalResponseText,
+      optionalSelfRating: input.optionalSelfRating,
+    });
+    return {
+      evaluated: false,
+      isCorrect: null,
+      explanationBullets: [],
+      context: {
+        ...context,
+        completionStatus: 'completed',
+        completedAt: nowMs,
+        outcomeSummary: `Tantangan transfer (${payload.difficultyTier}) selesai tanpa evaluasi objektif.`,
+      },
+      events,
+    };
+  }
+
+  const evalRes = evaluateQuestionSubmission(payload.question, {
+    singleIndex: hasChoice ? input.selectedIndex : undefined,
+    multipleIndices: hasMulti ? input.selectedIndices : undefined,
+    shortAnswer: hasShort ? input.shortAnswer : undefined,
+  });
+  const isCorrect = evalRes.isCorrect === true;
+  const selectedOption = hasChoice ? payload.options[input.selectedIndex!] : undefined;
+  const correctOption =
+    payload.questionType === 'single_choice'
+      ? payload.options[payload.question.correctIndex]
+      : payload.options.find((o) => o.isCorrect);
+  const diagnosticHint = hasChoice
+    ? interpretDistractorSelection(payload.question, input.selectedIndex!)
+    : null;
+  const evalMethod = payload.questionType === 'short_answer' ? 'deterministic_rule' : 'answer_key';
+
+  events.push(
+    createActiveLearningEvidence({
+      dedupeKey: `al:${context.sessionId}:transfer_evaluated`,
+      sessionId: context.sessionId,
+      pattern: 'transfer_challenge',
+      conceptIds: context.conceptIds,
+      outcomeKind: 'transfer_evaluated',
+      dimension: 'transfer',
+      evidenceClass: 'evaluated_performance',
+      evaluationStatus: 'evaluated',
+      evaluationMethod: evalMethod,
+      evaluatorVersion:
+        evalMethod === 'deterministic_rule'
+          ? EVIDENCE_EVALUATOR_VERSIONS.deterministicRule
+          : EVIDENCE_EVALUATOR_VERSIONS.answerKey,
+      assessmentType: `transfer:${payload.difficultyTier}:${payload.questionType}`,
+      optionId: selectedOption?.optionId,
+      selectedOptionIndex: hasChoice ? input.selectedIndex : undefined,
+      answerExposedBeforeResponse: exposed,
+      reliability: exposed ? 0.5 : 0.95,
+      contextKey: `transfer:${payload.question.id}`,
+      sourceReferences: payload.sourceReferences,
+      distractorCategory: diagnosticHint && !diagnosticHint.isCorrect ? diagnosticHint.category : undefined,
+      misconceptionHypothesis:
+        diagnosticHint && !diagnosticHint.isCorrect ? diagnosticHint.hypothesis : undefined,
+      scoreNormalized: isCorrect ? 1 : 0,
+      isCorrect,
+      isEvaluative: true,
+      isRetrieval: !exposed,
+      questionId: payload.question.id,
+      difficultyLikert: payload.question.difficultyLikert,
+      recordedAt: nowMs,
+      metadata: { difficultyTier: payload.difficultyTier },
+    })
+  );
+
+  appendOptionalCompanionEvents(events, context, 'transfer', nowMs, {
+    optionalConfidence: input.optionalConfidence,
+    optionalNote: input.optionalResponseText,
+    optionalSelfRating: input.optionalSelfRating,
+    questionId: payload.question.id,
+  });
+
+  return {
+    evaluated: true,
+    isCorrect,
+    correctOption,
+    explanationBullets: payload.question.explanationBullets || [],
+    context: {
+      ...context,
+      completionStatus: 'completed',
+      completedAt: nowMs,
+      scoreNormalized: isCorrect ? 1 : 0,
+      outcomeSummary: `Tantangan transfer (${payload.difficultyTier}): ${isCorrect ? 'benar' : 'belum tepat'}.`,
+    },
+    events,
   };
 }
 
@@ -538,7 +1568,10 @@ export function checkActivityEligibility(
     case 'guided_application': {
       const section = findPrimarySection(studySet, primaryId);
       const concept = getConceptNode(studySet.knowledgeGraph, primaryId);
-      if (question || section?.workedExamples?.length || concept) {
+      const hasLinkedQ = (studySet.questions || []).some(
+        (q) => (q.targetConceptIds || []).includes(primaryId) && getObjectivelyEvaluableType(q) !== null
+      );
+      if (question || hasLinkedQ || section?.workedExamples?.length || concept) {
         return { eligible: true };
       }
       return { eligible: false, reason: 'Membutuhkan soal, contoh kasus, atau konsep kanonis.' };
@@ -578,7 +1611,7 @@ export function checkActivityEligibility(
 let sessionCounter = 0;
 
 /**
- * Starts an active learning session in `in_progress` status and emits a NON-evaluative `activity_started` event.
+ * Starts an active learning session in `in_progress` status and emits a NON-evaluative `activity_started` telemetry event.
  */
 export function createActiveLearningContext(params: {
   pattern: ActiveLearningPattern;
@@ -612,9 +1645,11 @@ export function createActiveLearningContext(params: {
     payload: params.payload,
   };
 
-  const startEvent = createActiveLearningEvidence({
+  const startEvent = createTelemetryEvidence({
+    dedupeKey: `al:${sessionId}:activity_started`,
     sessionId,
-    pattern: params.pattern,
+    sourceType: 'active_learning',
+    activityPattern: params.pattern,
     conceptIds,
     outcomeKind: 'activity_started',
     dimension: ACTIVITY_REGISTRY[params.pattern].defaultDimension,
@@ -626,131 +1661,8 @@ export function createActiveLearningContext(params: {
   return { context, startEvent };
 }
 
-export function completeGuidedApplication(
-  context: ActiveLearningContext,
-  result: { completedSteps: number; totalSteps: number; hintsRevealed: number; selfConfidence: number; nowMs?: number }
-): { context: ActiveLearningContext; event: LearningEvidenceEvent } {
-  const nowMs = result.nowMs ?? Date.now();
-  const completionRatio = Math.min(1, result.completedSteps / Math.max(1, result.totalSteps));
-  const hintPenalty = Math.min(0.35, result.hintsRevealed * 0.07);
-  const confFactor = Math.max(0.2, Math.min(1, result.selfConfidence / 5));
-  const score = Math.max(0.25, Math.min(0.9, completionRatio * 0.65 + confFactor * 0.35 - hintPenalty));
-  return {
-    context: {
-      ...context,
-      completionStatus: 'completed',
-      completedAt: nowMs,
-      scoreNormalized: Number(score.toFixed(2)),
-      outcomeSummary: `Menyelesaikan ${result.completedSteps}/${result.totalSteps} langkah (${result.hintsRevealed} petunjuk dibuka).`,
-    },
-    event: createActiveLearningEvidence({
-      sessionId: context.sessionId,
-      pattern: 'guided_application',
-      conceptIds: context.conceptIds,
-      outcomeKind: 'guided_application_completed',
-      dimension: 'procedural',
-      scoreNormalized: score,
-      isCorrect: score >= 0.6,
-      questionId: context.questionId,
-      recordedAt: nowMs,
-      metadata: {
-        completedSteps: result.completedSteps,
-        hintsRevealed: result.hintsRevealed,
-      },
-    }),
-  };
-}
-
-export function completeConceptualContrast(
-  context: ActiveLearningContext,
-  result: { reflectionText: string; identifiedDifference: boolean; nowMs?: number }
-): { context: ActiveLearningContext; event: LearningEvidenceEvent } {
-  const nowMs = result.nowMs ?? Date.now();
-  const trimmed = result.reflectionText.trim();
-  const score = result.identifiedDifference ? (trimmed.length >= 25 ? 0.78 : 0.6) : 0.3;
-  return {
-    context: {
-      ...context,
-      completionStatus: 'completed',
-      completedAt: nowMs,
-      scoreNormalized: score,
-      outcomeSummary: trimmed.slice(0, 200) || 'Kontras konseptual selesai.',
-    },
-    event: createActiveLearningEvidence({
-      sessionId: context.sessionId,
-      pattern: 'conceptual_contrast',
-      conceptIds: context.conceptIds,
-      outcomeKind: 'contrast_completed',
-      dimension: 'conceptual',
-      scoreNormalized: score,
-      isCorrect: result.identifiedDifference,
-      recordedAt: nowMs,
-      metadata: { reflectionLength: trimmed.length, identifiedDifference: result.identifiedDifference },
-    }),
-  };
-}
-
-export function completePredictAndExplore(
-  context: ActiveLearningContext,
-  result: { predictionText: string; matchAssessment: 'accurate' | 'partial' | 'incorrect'; nowMs?: number }
-): { context: ActiveLearningContext; event: LearningEvidenceEvent } {
-  const nowMs = result.nowMs ?? Date.now();
-  const score =
-    result.matchAssessment === 'accurate' ? 0.9 : result.matchAssessment === 'partial' ? 0.55 : 0.2;
-  return {
-    context: {
-      ...context,
-      completionStatus: 'completed',
-      completedAt: nowMs,
-      scoreNormalized: score,
-      outcomeSummary: `Prediksi dinilai ${result.matchAssessment}: ${result.predictionText.trim().slice(0, 160)}`,
-    },
-    event: createActiveLearningEvidence({
-      sessionId: context.sessionId,
-      pattern: 'predict_and_explore',
-      conceptIds: context.conceptIds,
-      outcomeKind: 'prediction_evaluated',
-      dimension: 'conceptual',
-      scoreNormalized: score,
-      isCorrect: result.matchAssessment === 'accurate',
-      questionId: context.questionId,
-      recordedAt: nowMs,
-      metadata: { matchAssessment: result.matchAssessment },
-    }),
-  };
-}
-
-export function completeTransferChallenge(
-  context: ActiveLearningContext,
-  result: { responseText: string; selfRating: 'strong' | 'developing' | 'needs_work'; difficultyTier: string; nowMs?: number }
-): { context: ActiveLearningContext; event: LearningEvidenceEvent } {
-  const nowMs = result.nowMs ?? Date.now();
-  const score =
-    result.selfRating === 'strong' ? 0.9 : result.selfRating === 'developing' ? 0.6 : 0.25;
-  return {
-    context: {
-      ...context,
-      completionStatus: 'completed',
-      completedAt: nowMs,
-      scoreNormalized: score,
-      outcomeSummary: `Tantangan transfer (${result.difficultyTier}): ${result.selfRating}.`,
-    },
-    event: createActiveLearningEvidence({
-      sessionId: context.sessionId,
-      pattern: 'transfer_challenge',
-      conceptIds: context.conceptIds,
-      outcomeKind: 'transfer_evaluated',
-      dimension: 'transfer',
-      scoreNormalized: score,
-      isCorrect: result.selfRating === 'strong',
-      recordedAt: nowMs,
-      metadata: { selfRating: result.selfRating, difficultyTier: result.difficultyTier },
-    }),
-  };
-}
-
 /**
- * Marks an active learning session abandoned (never completed) and emits a non-evaluative event.
+ * Marks an active learning session abandoned (never completed) and emits a non-evaluative telemetry event.
  */
 export function abandonActiveLearning(
   context: ActiveLearningContext,
@@ -762,9 +1674,11 @@ export function abandonActiveLearning(
       completionStatus: 'abandoned',
       completedAt: nowMs,
     },
-    event: createActiveLearningEvidence({
+    event: createTelemetryEvidence({
+      dedupeKey: `al:${context.sessionId}:activity_abandoned`,
       sessionId: context.sessionId,
-      pattern: context.pattern,
+      sourceType: 'active_learning',
+      activityPattern: context.pattern,
       conceptIds: context.conceptIds,
       outcomeKind: 'activity_abandoned',
       dimension: ACTIVITY_REGISTRY[context.pattern].defaultDimension,

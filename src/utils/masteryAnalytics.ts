@@ -13,8 +13,25 @@ import type {
 } from '../types';
 import { isLearningDependencyEdge } from './knowledgeArchitecture';
 import { getEffectiveDiagnosisCategory } from './learningDiagnosis';
-import { isEvaluativeOutcome } from './learningEvidence';
+import { isEvaluatedPerformanceEvent } from './learningEvidence';
 
+/**
+ * Transparent model metadata: all weights, decay half-lives, and state thresholds in this
+ * module are explicit system heuristics — NOT empirically calibrated psychometric standards.
+ */
+export const MASTERY_MODEL_METADATA = {
+  version: 'heuristic-v2',
+  isEmpiricallyCalibrated: false,
+  recencyHalfLifeDays: 21,
+  noteId:
+    'Skor ini adalah Estimasi Penguasaan (Estimated Mastery). Bobot dimensi, peluruhan waktu, dan ambang status merupakan heuristik sistem yang transparan, bukan standar psikometri terkalibrasi empiris.',
+  noteEn:
+    'This score is an Estimated Mastery. Dimension weights, recency decay, and state thresholds are transparent system heuristics, not empirically calibrated psychometric standards.',
+} as const;
+
+/**
+ * Heuristic dimension weights (not empirically calibrated psychometric coefficients).
+ */
 export const DIMENSION_WEIGHTS: Record<CapabilityDimension, number> = {
   recall: 0.85,
   recognition: 0.9,
@@ -34,9 +51,18 @@ export const ALL_DIMENSIONS: CapabilityDimension[] = [
 ];
 
 const ADVANCED_DIMENSIONS = new Set<CapabilityDimension>(['conceptual', 'procedural', 'transfer']);
-const RECENCY_HALF_LIFE_MS = 21 * 24 * 60 * 60 * 1000; // 21 days
+const RECENCY_HALF_LIFE_MS = 21 * 24 * 60 * 60 * 1000; // 21 days (heuristic)
 const MAX_SNAPSHOTS = 90;
 const SNAPSHOT_MIN_GAP_MS = 5 * 60 * 1000; // throttle snapshots to at most once every 5 min unless forced
+
+const DIMENSION_NAMES_ID: Record<CapabilityDimension, string> = {
+  recall: 'recall',
+  recognition: 'rekognisi',
+  retrieval: 'retrieval',
+  conceptual: 'konseptual',
+  procedural: 'prosedural',
+  transfer: 'transfer',
+};
 
 export const MASTERY_STATE_META: Record<
   MasteryState,
@@ -149,15 +175,23 @@ export function analyzePrerequisiteBottlenecks(
   return { status: 'observed_weak_prerequisite', weakPrerequisiteIds: weakPrereqs };
 }
 
+function resolveUniqueItemKey(ev: LearningEvidenceEvent): string {
+  if (ev.questionId) return `q:${ev.questionId}`;
+  if (ev.contextKey) return `ctx:${ev.contextKey}`;
+  return `ev:${ev.evidenceId}`;
+}
+
 function computeFromEventList(
   conceptId: string,
   events: LearningEvidenceEvent[],
+  legacyExcludedCount: number,
   nowMs: number
 ): ConceptMasteryAnalytics {
-  // Strict invariant: filter ONLY evaluative events; ignore activity_started/completed/abandoned, XP, streak, stars
+  // Strict invariant: filter ONLY verified `evaluated_performance` + `evaluated` events.
+  // Telemetry, self_report, legacy_unverified, uncertain, needs_review, XP, stars, streak are ignored.
   const evaluative = events
-    .filter((ev) => ev.isEvaluative && isEvaluativeOutcome(ev.outcomeKind))
-    .sort((a, b) => a.recordedAt - b.recordedAt);
+    .filter((ev) => isEvaluatedPerformanceEvent(ev))
+    .sort((a, b) => a.recordedAt - b.recordedAt || a.evidenceId.localeCompare(b.evidenceId));
 
   const dimensions = makeEmptyDimensions();
 
@@ -170,6 +204,12 @@ function computeFromEventList(
       consistency: 0,
       trend: 'insufficient_data',
       evidenceCount: 0,
+      uniqueQuestionCount: 0,
+      distinctContextCount: 0,
+      distinctDimensionCount: 0,
+      averageReliability: 0,
+      legacyExcludedCount,
+      modelVersion: MASTERY_MODEL_METADATA.version,
       distinctSessionCount: 0,
       distinctSourceTypeCount: 0,
       dimensions,
@@ -184,7 +224,11 @@ function computeFromEventList(
   const dimWeightTotal = new Map<CapabilityDimension, number>();
   const sessions = new Set<string>();
   const sourceTypes = new Set<string>();
+  const uniqueItems = new Set<string>();
+  const distinctContexts = new Set<string>();
+  const seenItemCount = new Map<string, number>();
   const scores: number[] = [];
+  let reliabilitySum = 0;
 
   for (const ev of evaluative) {
     const rawScore =
@@ -195,9 +239,29 @@ function computeFromEventList(
         : 0;
     scores.push(rawScore);
 
+    const itemKey = resolveUniqueItemKey(ev);
+    uniqueItems.add(itemKey);
+    const priorSameItem = seenItemCount.get(itemKey) || 0;
+    seenItemCount.set(itemKey, priorSameItem + 1);
+
+    // Diminishing heuristic weight for repeated identical question/item (1st=1.0, 2nd~0.54, 3rd~0.37...)
+    const repeatFactor = 1 / (1 + 0.85 * priorSameItem);
+
     const ageMs = Math.max(0, nowMs - ev.recordedAt);
     const decay = Math.max(0.2, Math.pow(0.5, ageMs / RECENCY_HALF_LIFE_MS));
-    const evWeight = (ev.weight ?? 1) * decay;
+
+    const reliability =
+      typeof ev.reliability === 'number' && Number.isFinite(ev.reliability)
+        ? Math.max(0.2, Math.min(1, ev.reliability))
+        : 1.0;
+    reliabilitySum += reliability;
+
+    const difficulty = ev.difficultyLikert ?? 3;
+    const difficultyFactor = 0.85 + 0.06 * (difficulty - 1); // 0.85..1.09 mild scaling
+    const exposureFactor = ev.answerExposedBeforeResponse === true ? 0.35 : 1.0;
+
+    const evWeight =
+      (ev.weight ?? 1) * decay * repeatFactor * reliability * difficultyFactor * exposureFactor;
     const dim = ALL_DIMENSIONS.includes(ev.dimension) ? ev.dimension : 'recognition';
 
     dimWeightedSum.set(dim, (dimWeightedSum.get(dim) || 0) + rawScore * evWeight);
@@ -209,11 +273,13 @@ function computeFromEventList(
     if (ev.sessionId) sessions.add(ev.sessionId);
     else sessions.add(`${ev.sourceType}_${Math.floor(ev.recordedAt / (30 * 60 * 1000))}`);
     sourceTypes.add(ev.sourceType);
+    distinctContexts.add(ev.contextKey || `${ev.sourceType}:${ev.assessmentType || ev.outcomeKind}`);
   }
 
   let overallNum = 0;
   let overallDen = 0;
   let hasAdvancedDimension = false;
+  let distinctDimensionCount = 0;
 
   for (const dim of ALL_DIMENSIONS) {
     const wSum = dimWeightedSum.get(dim) || 0;
@@ -223,6 +289,7 @@ function computeFromEventList(
       dimensions[dim].score = Math.round(dimAvg * 100);
       overallNum += dimAvg * DIMENSION_WEIGHTS[dim];
       overallDen += DIMENSION_WEIGHTS[dim];
+      distinctDimensionCount += 1;
       if (ADVANCED_DIMENSIONS.has(dim)) hasAdvancedDimension = true;
     }
   }
@@ -234,14 +301,24 @@ function computeFromEventList(
   const variance = scores.reduce((acc, s) => acc + Math.pow(s - mean, 2), 0) / scores.length;
   const stdDev = Math.sqrt(variance); // max 0.5 for [0,1]
   const consistency = Number(Math.max(0, Math.min(1, 1 - stdDev * 1.6)).toFixed(3));
+  const averageReliability = Number((reliabilitySum / evaluative.length).toFixed(3));
+  const uniqueQuestionCount = uniqueItems.size;
 
-  // Confidence rises with evidence count, source diversity, session diversity, and recency
+  // Confidence relies on UNIQUE item diversity (not raw repeat count), sessions, sources,
+  // consistency, average evaluator reliability, and freshness (transparent heuristic).
   const latestAt = evaluative[evaluative.length - 1].recordedAt;
   const freshness = Math.max(0.4, Math.pow(0.5, Math.max(0, nowMs - latestAt) / (45 * 24 * 60 * 60 * 1000)));
-  const countFactor = Math.min(1, evaluative.length / 6);
-  const diversityFactor = Math.min(1, (sourceTypes.size + Math.min(3, sessions.size)) / 5);
+  const uniqueCountFactor = Math.min(1, uniqueQuestionCount / 5);
+  const diversityFactor = Math.min(1, (Math.min(3, sourceTypes.size) + Math.min(3, sessions.size)) / 5);
   const confidence = Number(
-    Math.max(0.15, Math.min(0.95, (countFactor * 0.55 + diversityFactor * 0.3 + consistency * 0.15) * freshness)).toFixed(3)
+    Math.max(
+      0.15,
+      Math.min(
+        0.95,
+        (uniqueCountFactor * 0.45 + diversityFactor * 0.3 + consistency * 0.15 + averageReliability * 0.1) *
+          freshness
+      )
+    ).toFixed(3)
   );
 
   // Trend: compare earliest half vs recent half when >= 4 events
@@ -256,7 +333,7 @@ function computeFromEventList(
     else trend = 'stable';
   }
 
-  // 6-state honest classification
+  // 6-state honest heuristic classification (requires unique item diversity for upper tiers)
   let state: MasteryState;
   if (evaluative.length < 3 || confidence < 0.35) {
     state = 'insufficient_evidence';
@@ -264,12 +341,15 @@ function computeFromEventList(
     estimatedMastery >= 88 &&
     confidence >= 0.7 &&
     consistency >= 0.75 &&
+    uniqueQuestionCount >= 3 &&
+    sessions.size >= 2 &&
     hasAdvancedDimension
   ) {
     state = 'strongly_demonstrated';
   } else if (
     estimatedMastery >= 75 &&
     consistency >= 0.6 &&
+    uniqueQuestionCount >= 2 &&
     (sessions.size >= 2 || sourceTypes.size >= 2)
   ) {
     state = 'proficient';
@@ -287,6 +367,12 @@ function computeFromEventList(
     consistency,
     trend,
     evidenceCount: evaluative.length,
+    uniqueQuestionCount,
+    distinctContextCount: distinctContexts.size,
+    distinctDimensionCount,
+    averageReliability,
+    legacyExcludedCount,
+    modelVersion: MASTERY_MODEL_METADATA.version,
     distinctSessionCount: sessions.size,
     distinctSourceTypeCount: sourceTypes.size,
     lastEvaluatedAt: latestAt,
@@ -300,18 +386,30 @@ function computeFromEventList(
 
 /**
  * Computes mastery analytics for all canonical concepts in O(N + E) time using Map/Set indexing.
+ * When `studySet.knowledgeGraph` has nodes, strictly ignores invalid/unknown concept IDs.
  */
 export function computeAllConceptMastery(
   studySet: StudySet,
   nowMs = Date.now()
 ): Record<string, ConceptMasteryAnalytics> {
   const kg = studySet.knowledgeGraph ?? null;
+  const hasCanonicalKg = Boolean(kg && kg.nodes.length > 0);
+  const validKgIds = hasCanonicalKg ? new Set(kg!.nodes.map((n) => n.id)) : null;
+
   const eventsByConcept = new Map<string, LearningEvidenceEvent[]>();
+  const legacyCountByConcept = new Map<string, number>();
 
   for (const ev of studySet.learningEvidence || []) {
-    if (!ev.isEvaluative || !isEvaluativeOutcome(ev.outcomeKind)) continue;
+    if (ev.evidenceClass === 'legacy_unverified') {
+      for (const cid of ev.conceptIds) {
+        if (!cid || (validKgIds && !validKgIds.has(cid))) continue;
+        legacyCountByConcept.set(cid, (legacyCountByConcept.get(cid) || 0) + 1);
+      }
+      continue;
+    }
+    if (!isEvaluatedPerformanceEvent(ev)) continue;
     for (const cid of ev.conceptIds) {
-      if (!cid) continue;
+      if (!cid || (validKgIds && !validKgIds.has(cid))) continue;
       let bucket = eventsByConcept.get(cid);
       if (!bucket) {
         bucket = [];
@@ -321,18 +419,22 @@ export function computeAllConceptMastery(
     }
   }
 
-  const conceptIds = new Set<string>([
-    ...(kg?.nodes || []).map((n) => n.id),
-    ...eventsByConcept.keys(),
-  ]);
+  const conceptIds = hasCanonicalKg
+    ? new Set<string>(kg!.nodes.map((n) => n.id))
+    : new Set<string>(eventsByConcept.keys());
 
   const records: Record<string, ConceptMasteryAnalytics> = {};
   for (const cid of conceptIds) {
-    records[cid] = computeFromEventList(cid, eventsByConcept.get(cid) || [], nowMs);
+    records[cid] = computeFromEventList(
+      cid,
+      eventsByConcept.get(cid) || [],
+      legacyCountByConcept.get(cid) || 0,
+      nowMs
+    );
   }
 
   // Second pass: attach prerequisite bottleneck analysis (O(V + E))
-  if (kg && kg.nodes.length > 0) {
+  if (hasCanonicalKg && kg) {
     const prereqsByConcept = new Map<string, string[]>();
     for (const edge of kg.edges) {
       if (!isLearningDependencyEdge(edge)) continue;
@@ -401,21 +503,30 @@ export function computeConceptMastery(
     diagnoses ? { ...studySet, diagnoses } : studySet,
     nowMs
   );
-  return all[conceptId] ?? computeFromEventList(conceptId, [], nowMs);
+  return all[conceptId] ?? computeFromEventList(conceptId, [], 0, nowMs);
 }
 
 /**
- * Generates an evidence-grounded, deterministic explanation of a concept's mastery state.
+ * Generates an evidence-grounded, deterministic explanation of a concept's Estimated Mastery.
  */
 export function generateMasteryExplanation(
   record: ConceptMasteryAnalytics,
   conceptLabel: string,
   isId = true
 ): string {
+  const legacyNoteId =
+    (record.legacyExcludedCount || 0) > 0
+      ? ` ${record.legacyExcludedCount} catatan lama (legacy_unverified) tetap disimpan tetapi dikecualikan dari estimasi objektif.`
+      : '';
+  const legacyNoteEn =
+    (record.legacyExcludedCount || 0) > 0
+      ? ` ${record.legacyExcludedCount} legacy record(s) (legacy_unverified) remain preserved but excluded from the objective estimate.`
+      : '';
+
   if (record.state === 'not_evaluated') {
     return isId
-      ? `Konsep "${conceptLabel}" belum memiliki bukti evaluatif. Selesaikan kuis, flashcard, atau Explain Back untuk mulai mengukurnya.`
-      : `"${conceptLabel}" has no evaluative evidence yet. Complete a quiz, flashcard, or Explain Back to measure it.`;
+      ? `Konsep "${conceptLabel}" belum memiliki bukti performa terevaluasi. Selesaikan kuis, latihan objektif, flashcard recall, atau Explain Back opsional untuk mulai mengestimasi penguasaan.${legacyNoteId}`
+      : `"${conceptLabel}" has no evaluated performance evidence yet. Complete a quiz, objective problem, flashcard recall, or optional Explain Back to estimate mastery.${legacyNoteEn}`;
   }
 
   const stateLabel = isId
@@ -423,31 +534,56 @@ export function generateMasteryExplanation(
     : MASTERY_STATE_META[record.state].labelEn;
   const confPct = Math.round(record.confidence * 100);
   const consPct = Math.round(record.consistency * 100);
+  const uniqueCount = record.uniqueQuestionCount ?? record.evidenceCount;
+
+  // Identify strongest and weakest evaluated dimensions if >= 2 dimensions have data
+  const scoredDims = ALL_DIMENSIONS.map((d) => record.dimensions?.[d])
+    .filter((s): s is MasteryDimensionSummary => Boolean(s && s.score !== null && s.evidenceCount > 0))
+    .sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+  const strongest = scoredDims[0];
+  const weakest = scoredDims.length >= 2 ? scoredDims[scoredDims.length - 1] : undefined;
+  const hasGap = Boolean(strongest && weakest && (strongest.score ?? 0) - (weakest.score ?? 0) >= 20);
 
   if (isId) {
     const parts = [
-      `Konsep "${conceptLabel}": status ${stateLabel} (${record.estimatedMastery}%) dihitung dari ${record.evidenceCount} bukti evaluatif lintas ${record.distinctSessionCount} sesi (keyakinan ${confPct}%, konsistensi ${consPct}%).`,
+      `Estimasi Penguasaan "${conceptLabel}": ${stateLabel} (${record.estimatedMastery}%) dari ${record.evidenceCount} bukti terevaluasi (${uniqueCount} soal/item unik, ${record.distinctSessionCount} sesi; keyakinan ${confPct}%, konsistensi ${consPct}%).`,
     ];
     if (record.state === 'insufficient_evidence') {
-      parts.push('Dibutuhkan minimal 3 bukti evaluatif untuk status penguasaan yang lebih stabil.');
+      parts.push('Dibutuhkan minimal 3 bukti terevaluasi pada soal/sesi beragam untuk estimasi yang lebih stabil.');
+    } else if (uniqueCount < 2 && record.evidenceCount >= 3) {
+      parts.push('Variasi soal masih terbatas (pengulangan soal sama); kerjakan soal berbeda untuk meningkatkan keyakinan estimasi.');
+    }
+    if (hasGap && strongest && weakest) {
+      parts.push(
+        `Terkuat di dimensi ${DIMENSION_NAMES_ID[strongest.dimension]} (${strongest.score}%), lebih rendah di ${DIMENSION_NAMES_ID[weakest.dimension]} (${weakest.score}%).`
+      );
     }
     if (record.weakPrerequisiteIds.length > 0) {
       parts.push(
         `Terdapat ${record.weakPrerequisiteIds.length} prasyarat lemah yang berpotensi memengaruhi konsep ini.`
       );
     }
+    if (legacyNoteId) parts.push(legacyNoteId.trim());
     return parts.join(' ');
   }
 
   const parts = [
-    `Concept "${conceptLabel}": ${stateLabel} (${record.estimatedMastery}%) computed from ${record.evidenceCount} evaluative events across ${record.distinctSessionCount} sessions (${confPct}% confidence, ${consPct}% consistency).`,
+    `Estimated Mastery for "${conceptLabel}": ${stateLabel} (${record.estimatedMastery}%) from ${record.evidenceCount} evaluated events (${uniqueCount} unique item(s), ${record.distinctSessionCount} session(s); ${confPct}% confidence, ${consPct}% consistency).`,
   ];
   if (record.state === 'insufficient_evidence') {
-    parts.push('At least 3 evaluative events are needed for a more stable mastery status.');
+    parts.push('At least 3 evaluated events across varied items/sessions are needed for a more stable estimate.');
+  } else if (uniqueCount < 2 && record.evidenceCount >= 3) {
+    parts.push('Question variety is still low (repeated identical item); try distinct questions to raise estimate confidence.');
+  }
+  if (hasGap && strongest && weakest) {
+    parts.push(
+      `Strongest in ${strongest.dimension} (${strongest.score}%), lower in ${weakest.dimension} (${weakest.score}%).`
+    );
   }
   if (record.weakPrerequisiteIds.length > 0) {
     parts.push(`${record.weakPrerequisiteIds.length} weak prerequisite(s) may affect this concept.`);
   }
+  if (legacyNoteEn) parts.push(legacyNoteEn.trim());
   return parts.join(' ');
 }
 

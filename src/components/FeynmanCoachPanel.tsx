@@ -295,8 +295,8 @@ export const FeynmanCoachPanel: React.FC<FeynmanCoachPanelProps> = ({
             </h4>
             <p className="text-[11px] text-[#94969C]">
               {isId
-                ? 'Jelaskan konsep ini dengan kata-katamu sendiri & analogi — AI memeriksa apakah ada hafalan mekanis atau lompatan logika.'
-                : 'Explain in plain words & analogies — AI checks for rote memorization or logic leaps.'}
+                ? 'Opsional · Jelaskan dengan kata-katamu sendiri & analogi — dinilai via rubrik AI tervalidasi (jawaban kosong/sangat singkat tidak dihitung ke mastery).'
+                : 'Optional · Explain in plain words & analogies — scored via a validated AI rubric (blank/trivial replies are excluded from mastery).'}
             </p>
           </div>
         </div>
