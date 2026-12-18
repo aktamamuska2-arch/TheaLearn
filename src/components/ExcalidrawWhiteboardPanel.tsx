@@ -13,6 +13,7 @@ import {
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
 import { Calculus3DVisualPanel } from './Calculus3DVisualPanel';
 import { ResearchProseRenderer } from './ResearchProseRenderer';
+import { toSafeHttpUrl } from '../utils/safeUrl';
 import {
   BookOpen,
   ExternalLink,
@@ -577,17 +578,20 @@ export const ExcalidrawWhiteboardPanel: React.FC<ExcalidrawWhiteboardPanelProps>
                                   {src.title}
                                 </span>
                               </div>
-                              {src.url && (
-                                <a
-                                  href={src.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 text-[11px] text-[#E8A838] hover:text-[#F0B954] shrink-0"
-                                  title={src.url}
-                                >
-                                  <ExternalLink className="w-3 h-3" />
-                                </a>
-                              )}
+                              {(() => {
+                                const safeUrl = toSafeHttpUrl(src.url);
+                                return safeUrl ? (
+                                  <a
+                                    href={safeUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-[11px] text-[#E8A838] hover:text-[#F0B954] shrink-0"
+                                    title={safeUrl}
+                                  >
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                ) : null;
+                              })()}
                             </div>
                             <p className="text-[11px] text-[#94969C] mt-1">
                               {src.authorOrChannel || src.sourceType}
@@ -596,16 +600,19 @@ export const ExcalidrawWhiteboardPanel: React.FC<ExcalidrawWhiteboardPanelProps>
                             <p className="text-xs text-[#D4D3CE] mt-1.5 line-clamp-4 leading-relaxed">
                               {src.excerpt}
                             </p>
-                            {src.url && (
-                              <a
-                                href={src.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="mt-2 inline-flex items-center gap-1 text-[11px] font-mono text-[#E8A838] hover:underline truncate max-w-full"
-                              >
-                                {src.url}
-                              </a>
-                            )}
+                            {(() => {
+                              const safeUrl = toSafeHttpUrl(src.url);
+                              return safeUrl ? (
+                                <a
+                                  href={safeUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="mt-2 inline-flex items-center gap-1 text-[11px] font-mono text-[#E8A838] hover:underline truncate max-w-full"
+                                >
+                                  {safeUrl}
+                                </a>
+                              ) : null;
+                            })()}
                           </div>
                         );
                       })}

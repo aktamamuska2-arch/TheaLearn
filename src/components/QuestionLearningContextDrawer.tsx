@@ -19,14 +19,20 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AdaptiveInterventionRecommendation,
   ConceptMappingConfidence,
   EvidenceVerificationStatus,
   GroundingRequest,
+  LearningDiagnosisRecord,
   QuestionLearningContextRequest,
   StudyGuideSectionMatchReason,
   StudySet,
   UiLanguage,
 } from '../types';
+import {
+  ERROR_TAXONOMY_REGISTRY,
+  getEffectiveDiagnosisCategory,
+} from '../utils/learningDiagnosis';
 import {
   ContextualDrillTarget,
   isDrawerCloseKey,
@@ -60,6 +66,13 @@ interface QuestionLearningContextDrawerProps {
   onGenerateStudyGuide?: () => Promise<void> | void;
   onDrillConcept: (target: ContextualDrillTarget) => void;
   onOpenSourceGrounding: (req: GroundingRequest) => void;
+  diagnosis?: LearningDiagnosisRecord | null;
+  recommendation?: AdaptiveInterventionRecommendation | null;
+  onAcceptIntervention?: (rec: AdaptiveInterventionRecommendation) => void;
+  onInterventionFeedback?: (
+    rec: AdaptiveInterventionRecommendation,
+    action: 'skipped' | 'dismissed' | 'alternative_requested'
+  ) => void;
 }
 
 function getMappingStatusMeta(
@@ -153,6 +166,10 @@ export const QuestionLearningContextDrawer: React.FC<QuestionLearningContextDraw
   onGenerateStudyGuide,
   onDrillConcept,
   onOpenSourceGrounding,
+  diagnosis,
+  recommendation,
+  onAcceptIntervention,
+  onInterventionFeedback,
 }) => {
   const isId = uiLang === 'id';
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -372,6 +389,77 @@ export const QuestionLearningContextDrawer: React.FC<QuestionLearningContextDraw
 
       {/* Scrollable 5-Section Body */}
       <div className="flex-1 overflow-y-auto divide-y divide-[#272A30]">
+        {(diagnosis || recommendation) && (
+          <section className="px-4 py-3.5 bg-[#15171A] space-y-2.5 text-xs">
+            {diagnosis && (
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono text-[10px] uppercase tracking-wider text-[#FBBF24]">
+                    {isId ? 'Diagnosis Kesulitan' : 'Difficulty Diagnosis'}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-[#0E0F11] border border-[#E8A838]/40 text-[#F4F3EF] text-[11px] font-medium">
+                    {isId
+                      ? ERROR_TAXONOMY_REGISTRY[getEffectiveDiagnosisCategory(diagnosis)].labelId
+                      : ERROR_TAXONOMY_REGISTRY[getEffectiveDiagnosisCategory(diagnosis)].labelEn}
+                  </span>
+                  <span className="font-mono text-[10px] text-[#94969C]">
+                    {diagnosis.status} · {Math.round(diagnosis.confidence * 100)}%
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#94969C] leading-relaxed">{diagnosis.reasoning}</p>
+              </div>
+            )}
+            {recommendation && (
+              <div className="rounded-lg bg-[#0E0F11] border border-[#E8A838]/40 p-3 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-mono text-[10px] uppercase tracking-wider text-[#E8A838]">
+                      {isId ? 'Langkah Berikutnya (Disarankan)' : 'Recommended Next Step'}
+                    </div>
+                    <div className="font-semibold text-[#F4F3EF] text-xs mt-0.5">
+                      {isId ? recommendation.titleId : recommendation.titleEn}
+                    </div>
+                  </div>
+                </div>
+                <p className="text-[11px] text-[#94969C]">
+                  {isId ? recommendation.reasonId : recommendation.reasonEn}
+                </p>
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  {onAcceptIntervention && (
+                    <button
+                      type="button"
+                      onClick={() => onAcceptIntervention(recommendation)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-[11px] font-semibold"
+                    >
+                      {isId ? recommendation.action.labelId : recommendation.action.labelEn}
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
+                  )}
+                  {onInterventionFeedback && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onInterventionFeedback(recommendation, 'alternative_requested')
+                        }
+                        className="px-2.5 py-1.5 rounded-lg bg-[#17191C] border border-[#272A30] text-[11px] text-[#D4D3CE] hover:text-[#F4F3EF]"
+                      >
+                        {isId ? 'Alternatif lain' : 'Alternative'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onInterventionFeedback(recommendation, 'dismissed')}
+                        className="px-2 py-1.5 rounded-lg text-[11px] text-[#94969C] hover:text-[#F4F3EF]"
+                      >
+                        {isId ? 'Tutup' : 'Dismiss'}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
         {/* Section A: Konsep yang Diuji */}
         <section className="px-4 py-4 space-y-3" aria-labelledby="ctx-sec-a-heading">
           <div className="flex items-center justify-between gap-2">

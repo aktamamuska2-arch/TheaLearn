@@ -19,6 +19,7 @@ import {
   normalizeCustomApiFormat,
   validateCustomBaseUrlSyntax,
 } from './src/utils/customProvider.ts';
+import { isPrivateIpAddress, toSafeHttpUrl } from './src/utils/safeUrl.ts';
 import type { CustomApiFormat } from './src/types.ts';
 
 dotenv.config();
@@ -149,20 +150,21 @@ function resolveUpstreamConfig(req: express.Request): ResolvedUpstreamConfig {
   // Explicit Custom mode always takes precedence so users can route any key prefix through their own gateway.
   // Never attach server-side GROQ_API_KEY or GEMINI_API_KEY to a custom endpoint.
   if (headerProviderRaw === 'custom' || lowerKey.startsWith('sk-')) {
-    const rawBaseUrl =
-      typeof req.headers['x-ai-base-url'] === 'string' && req.headers['x-ai-base-url'].trim()
-        ? req.headers['x-ai-base-url'].trim()
-        : 'https://api.deepseek.com/v1';
+    const explicitBaseUrl =
+      typeof req.headers['x-ai-base-url'] === 'string' ? req.headers['x-ai-base-url'].trim() : '';
+    const hasExplicitBaseUrl = explicitBaseUrl.length > 0;
+    const rawBaseUrl = hasExplicitBaseUrl ? explicitBaseUrl : 'https://api.deepseek.com/v1';
     const explicitFormat = normalizeCustomApiFormat(req.headers['x-ai-format']);
     const apiFormat = explicitFormat ?? detectCustomApiFormat(rawBaseUrl, undefined, rawKey);
     const syntax = validateCustomBaseUrlSyntax(rawBaseUrl, apiFormat);
+    const shouldReportUrlError = !syntax.ok && (hasExplicitBaseUrl || headerProviderRaw === 'custom');
     return {
       provider: 'custom',
       apiKey: rawKey,
-      baseUrl: syntax.ok ? syntax.normalized : 'https://api.deepseek.com/v1',
+      baseUrl: syntax.ok ? syntax.normalized : '',
       displayName: apiFormat === 'anthropic' ? 'Custom AI (Anthropic)' : 'DeepSeek / Custom AI (OpenAI)',
       apiFormat,
-      ...(syntax.ok || lowerKey.startsWith('sk-') ? {} : { customUrlError: syntax.error }),
+      ...(shouldReportUrlError ? { customUrlError: syntax.error } : {}),
     };
   }
 
@@ -273,7 +275,7 @@ function toGeminiContentParts(content: unknown): GeminiInputPart[] {
           mime_type: dataUriMatch[1],
           data: dataUriMatch[2],
         });
-      } else if (url.startsWith('http://') || url.startsWith('https://')) {
+      } else if (url.startsWith('https://')) {
         parts.push({ type: 'image', uri: url });
       }
     }
@@ -699,42 +701,7 @@ const upload = multer({
   },
 });
 
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CG-NAT
-  if (a === 169 && b === 254) return true; // Link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // Private
-  if (a === 192 && b === 0) return true; // IETF protocol / TEST-NET-1
-  if (a === 192 && b === 168) return true; // Private
-  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking
-  if (a >= 224) return true; // Multicast / reserved
-  return false;
-}
-
-function isPrivateIpAddress(ip: string): boolean {
-  const normalized = ip.trim().toLowerCase();
-  const ver = net.isIP(normalized);
-  if (ver === 4) {
-    return isPrivateIpv4(normalized);
-  }
-  if (ver === 6) {
-    if (normalized === '::' || normalized === '::1') return true;
-    if (normalized.startsWith('::ffff:')) {
-      const mapped = normalized.slice(7);
-      if (net.isIP(mapped) === 4) return isPrivateIpv4(mapped);
-    }
-    if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // ULA fc00::/7
-    if (/^fe[89ab]/.test(normalized)) return true; // Link-local fe80::/10
-    if (normalized.startsWith('ff')) return true; // Multicast
-    return false;
-  }
-  return true;
-}
+// Private/reserved IP validation is imported from ./src/utils/safeUrl.ts (shared & unit-tested).
 
 async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
   if (typeof rawUrl !== 'string' || !rawUrl.trim() || rawUrl.length > 2000) {
@@ -1241,7 +1208,8 @@ async function searchWebChannel(query: string, limit = 5): Promise<SearchChannel
           const linkM = item.match(/<link>([\s\S]*?)<\/link>/);
           const descM = item.match(/<description>([\s\S]*?)<\/description>/);
           const pubM = item.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
-          const url = decodeBasicHtmlEntities((linkM?.[1] || '').trim());
+          const rawLink = decodeBasicHtmlEntities((linkM?.[1] || '').trim());
+          const url = toSafeHttpUrl(rawLink);
           const title = decodeBasicHtmlEntities(
             (titleM?.[1] || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
           ).trim();
@@ -1291,7 +1259,8 @@ async function searchWebChannel(query: string, limit = 5): Promise<SearchChannel
           const linkM = item.match(/<link>([\s\S]*?)<\/link>/);
           const pubM = item.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
           const srcM = item.match(/<source[^>]*>([\s\S]*?)<\/source>/);
-          const url = decodeBasicHtmlEntities((linkM?.[1] || '').trim());
+          const rawLink = decodeBasicHtmlEntities((linkM?.[1] || '').trim());
+          const url = toSafeHttpUrl(rawLink);
           const title = decodeBasicHtmlEntities(
             (titleM?.[1] || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
           ).trim();
@@ -1473,6 +1442,12 @@ function resolveServerPort(): number {
 async function startServer() {
   const app = express();
   const PORT = resolveServerPort();
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
 
   app.use(express.json({ limit: '20mb' }));
 
@@ -2441,6 +2416,7 @@ async function startServer() {
 
       const upstream = await fetch(`${COARENA_OPENAI_BASE}/feedback`, {
         method: 'POST',
+        signal: AbortSignal.timeout(10000),
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${cfg.apiKey}`,
@@ -2514,8 +2490,9 @@ async function startServer() {
         truncated: normalized.length > 60000,
       });
     } catch (error) {
+      console.error('[extract/file] Extraction failed:', error);
       res.status(500).json({
-        error: error instanceof Error ? error.message : 'Gagal mengekstrak isi berkas',
+        error: 'Gagal mengekstrak isi berkas. Pastikan file tidak rusak atau terenkripsi.',
       });
     }
   });
@@ -2538,7 +2515,8 @@ async function startServer() {
 
     try {
       const oembedRes = await fetch(
-        `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`,
+        { signal: AbortSignal.timeout(5000) }
       );
       if (oembedRes.ok) {
         const meta = (await oembedRes.json()) as { title?: string; author_name?: string };
@@ -2716,12 +2694,23 @@ async function startServer() {
   // Multi-source Deep Research channel orchestrator endpoint
   app.post('/api/research/search', async (req, res) => {
     const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+    const ALLOWED_SEARCH_CHANNELS = new Set(['web', 'wikipedia', 'arxiv', 'youtube']);
     const rawChannels = Array.isArray(req.body?.channels) ? req.body.channels : ['web', 'wikipedia'];
-    const channels = rawChannels.filter((c: unknown): c is string => typeof c === 'string');
+    const channels = Array.from(
+      new Set(
+        rawChannels.filter(
+          (c: unknown): c is string => typeof c === 'string' && ALLOWED_SEARCH_CHANNELS.has(c)
+        )
+      )
+    );
     const fetchTopPages = req.body?.fetchTopPages !== false;
 
     if (!query || query.length < 2) {
       res.status(400).json({ error: 'Query pencarian minimal 2 karakter.' });
+      return;
+    }
+    if (query.length > 400) {
+      res.status(400).json({ error: 'Query pencarian maksimal 400 karakter.' });
       return;
     }
 
@@ -2831,11 +2820,16 @@ async function startServer() {
         : anyErr?.code === 'LIMIT_FILE_SIZE'
         ? 413
         : 500;
+    if (status >= 500) {
+      console.error('[api] Unhandled server error:', err);
+    }
     const message =
       anyErr?.code === 'LIMIT_FILE_SIZE'
         ? 'Ukuran berkas melebihi batas unggahan server (15 MB).'
-        : anyErr?.message || 'Internal API error';
-    res.status(status).json({ error: message, code: anyErr?.code });
+        : status >= 500
+        ? 'Terjadi kesalahan internal pada server.'
+        : anyErr?.message || 'Permintaan API tidak valid.';
+    res.status(status).json({ error: message, code: status >= 500 ? undefined : anyErr?.code });
   });
 
   const isExplicitDev = process.env.NODE_ENV === 'development';

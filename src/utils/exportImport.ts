@@ -8,7 +8,8 @@ import {
   saveMaterialBinary,
 } from './nativeBinaryStore';
 import { buildDocumentHierarchy, saveDocumentHierarchy } from './documentHierarchy';
-import { migrateKnowledgeGraphSchema } from './knowledgeGraph';
+import { isSafeZipEntryPath } from './safeUrl';
+import { migrateStudySetSchema } from './schemaMigration';
 
 interface ZipBinaryManifestEntry {
   materialId: string;
@@ -236,13 +237,36 @@ export async function exportStudySetZip(
   }
 }
 
+const MAX_ZIP_FILE_BYTES = 200 * 1024 * 1024;
+const MAX_ZIP_UNCOMPRESSED_BYTES = 250 * 1024 * 1024;
+const MAX_STUDYSET_MANIFEST_BYTES = 25 * 1024 * 1024;
+
 export async function importStudySetZip(
   file: File,
   onProgress?: (msg: string) => void
 ): Promise<StudySet> {
+  if (file.size > MAX_ZIP_FILE_BYTES) {
+    throw new Error('Ukuran arsip ZIP melebihi batas maksimum 200 MB.');
+  }
   onProgress?.('Membuka arsip ZIP...');
   const buffer = await file.arrayBuffer();
-  const unzipped = fflate.unzipSync(new Uint8Array(buffer));
+  let totalOriginalSize = 0;
+  const unzipped = fflate.unzipSync(new Uint8Array(buffer), {
+    filter: (info) => {
+      if (!isSafeZipEntryPath(info.name)) {
+        throw new Error(`Jalur berkas di dalam arsip ZIP tidak aman: ${info.name}`);
+      }
+      const entrySize = typeof info.originalSize === 'number' && info.originalSize > 0 ? info.originalSize : 0;
+      if (info.name === 'studyset.json' && entrySize > MAX_STUDYSET_MANIFEST_BYTES) {
+        throw new Error('Ukuran studyset.json di dalam arsip ZIP melebihi batas 25 MB.');
+      }
+      totalOriginalSize += entrySize;
+      if (totalOriginalSize > MAX_ZIP_UNCOMPRESSED_BYTES) {
+        throw new Error('Total ukuran ekstrak arsip ZIP melebihi batas maksimum 250 MB.');
+      }
+      return true;
+    },
+  });
 
   const manifestBytes = unzipped['studyset.json'];
   if (!manifestBytes) {
@@ -325,7 +349,7 @@ export function parseImportedStudySetJson(rawJson: string): StudySet {
   const likert: LikertLevel =
     candidate.likertLevel >= 1 && candidate.likertLevel <= 6 ? candidate.likertLevel : 3;
 
-  return {
+  const draft: StudySet = {
     id: `set-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     title: candidate.title,
     promptTopic: typeof candidate.promptTopic === 'string' ? candidate.promptTopic : '',
@@ -360,19 +384,7 @@ export function parseImportedStudySetJson(rawJson: string): StudySet {
     flashcards: Array.isArray(candidate.flashcards) ? candidate.flashcards : [],
     studyGuide: candidate.studyGuide ?? null,
     mindMap: candidate.mindMap ?? null,
-    knowledgeGraph: candidate.knowledgeGraph
-      ? migrateKnowledgeGraphSchema(candidate.knowledgeGraph, {
-          title: candidate.title,
-          promptTopic: typeof candidate.promptTopic === 'string' ? candidate.promptTopic : '',
-          materials: Array.isArray(candidate.materials) ? candidate.materials : [],
-          subjectFocus: (candidate.subjectFocus as SubjectFocus) || 'general',
-          language: candidate.language === 'en' || candidate.language === 'auto' ? candidate.language : 'id',
-          explanationLanguage:
-            candidate.explanationLanguage === 'id' || candidate.explanationLanguage === 'en'
-              ? candidate.explanationLanguage
-              : 'auto',
-        })
-      : null,
+    knowledgeGraph: candidate.knowledgeGraph ?? null,
     mistakes: Array.isArray(candidate.mistakes)
       ? (candidate.mistakes as MistakeRecord[]).map((m) =>
           m?.question?.auditSummary
@@ -401,7 +413,38 @@ export function parseImportedStudySetJson(rawJson: string): StudySet {
       ? candidate.enabledIndicators
       : getDefaultIndicatorsForLikert(likert),
     updatedAt: Date.now(),
+    ...(candidate.studySetSchemaVersion !== undefined
+      ? { studySetSchemaVersion: candidate.studySetSchemaVersion }
+      : {}),
+    ...(candidate.learningEvidence !== undefined
+      ? { learningEvidence: candidate.learningEvidence }
+      : {}),
+    ...(candidate.diagnoses !== undefined ? { diagnoses: candidate.diagnoses } : {}),
+    ...(candidate.activeLearningSessions !== undefined
+      ? { activeLearningSessions: candidate.activeLearningSessions }
+      : {}),
+    ...(candidate.retentionStates !== undefined
+      ? { retentionStates: candidate.retentionStates }
+      : {}),
+    ...(candidate.masteryRecords !== undefined
+      ? { masteryRecords: candidate.masteryRecords }
+      : {}),
+    ...(candidate.masteryHistory !== undefined
+      ? { masteryHistory: candidate.masteryHistory }
+      : {}),
+    ...(candidate.learnerGoals !== undefined ? { learnerGoals: candidate.learnerGoals } : {}),
+    ...(candidate.interventionHistory !== undefined
+      ? { interventionHistory: candidate.interventionHistory }
+      : {}),
   };
+
+  const migrated = migrateStudySetSchema(draft);
+  if (!migrated.studySet || migrated.status === 'failed') {
+    throw new Error(
+      migrated.errors[0] || 'Gagal memigrasikan data Study Set hasil impor.'
+    );
+  }
+  return migrated.studySet;
 }
 
 export function exportFlashcardsAnkiTxt(studySet: StudySet): void {

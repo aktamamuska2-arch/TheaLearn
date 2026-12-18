@@ -9,6 +9,11 @@ import {
 } from '../types';
 import { RELATIONSHIP_LABELS } from '../utils/knowledgeGraph';
 import {
+  classifyRelationshipSemantics,
+  isLearningDependencyEdge,
+  RELATIONSHIP_CATEGORY_LABELS,
+} from '../utils/knowledgeArchitecture';
+import {
   ArrowRight,
   BookOpen,
   CheckCircle2,
@@ -35,10 +40,11 @@ interface MindMapViewProps {
   onGenerateMindMap: () => Promise<void>;
   onDrillConcept: (node: MindMapNode) => void;
   onNavigateToStudyGuideSection?: (sectionIndex: number) => void;
+  onNavigateToStudyGuideSectionId?: (sectionId: string, fallbackIndex?: number) => void;
   onOpenGrounding?: (req: GroundingRequest) => void;
 }
 
-type LayerFilter = 'all' | 'prerequisites' | 'hierarchy' | 'causal';
+type LayerFilter = 'all' | 'prerequisites' | 'hierarchy' | 'causal' | 'association';
 
 export const MindMapView: React.FC<MindMapViewProps> = ({
   mindMap,
@@ -48,6 +54,7 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
   onGenerateMindMap,
   onDrillConcept,
   onNavigateToStudyGuideSection,
+  onNavigateToStudyGuideSectionId,
   onOpenGrounding,
 }) => {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -64,19 +71,16 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
     return mindMap.edges.filter((e) => {
       const rel = e.relationType;
       if (layerFilter === 'prerequisites') {
-        return rel === 'PREREQUISITE_OF' || rel === 'DEPENDS_ON';
+        return isLearningDependencyEdge(e);
       }
       if (layerFilter === 'hierarchy') {
-        return rel === 'PART_OF' || rel === 'IS_A' || e.layer === 'hierarchy';
+        return rel ? classifyRelationshipSemantics(rel) === 'hierarchical' : e.layer === 'hierarchy';
       }
       if (layerFilter === 'causal') {
-        return (
-          rel === 'CAUSES' ||
-          rel === 'APPLIED_IN' ||
-          rel === 'DERIVED_FROM' ||
-          rel === 'EXPLAINS' ||
-          rel === 'CONTRASTS_WITH'
-        );
+        return rel ? classifyRelationshipSemantics(rel) === 'causal' : false;
+      }
+      if (layerFilter === 'association') {
+        return rel ? classifyRelationshipSemantics(rel) === 'semantic_association' : false;
       }
       return true;
     });
@@ -162,21 +166,29 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
     );
   }, [knowledgeGraph, selectedNode]);
 
-  // Find prerequisites (incoming PREREQUISITE_OF / outgoing DEPENDS_ON)
+  // Find prerequisites (incoming PREREQUISITE_OF / outgoing DEPENDS_ON or DERIVED_FROM).
+  // Untyped edges are only treated as legacy prerequisites when no canonical KnowledgeGraph exists.
   const directPrerequisites = useMemo(() => {
     if (!mindMap || !selectedNode) return [];
     const prereqIds = new Set<string>();
+    const hasCanonicalKg = Boolean(knowledgeGraph && knowledgeGraph.nodes.length > 0);
 
     mindMap.edges.forEach((e) => {
-      if (e.to === selectedNode.id && (e.relationType === 'PREREQUISITE_OF' || !e.relationType)) {
+      if (
+        e.to === selectedNode.id &&
+        (e.relationType === 'PREREQUISITE_OF' || (!hasCanonicalKg && !e.relationType))
+      ) {
         prereqIds.add(e.from);
-      } else if (e.from === selectedNode.id && e.relationType === 'DEPENDS_ON') {
+      } else if (
+        e.from === selectedNode.id &&
+        (e.relationType === 'DEPENDS_ON' || e.relationType === 'DERIVED_FROM')
+      ) {
         prereqIds.add(e.to);
       }
     });
 
     return mindMap.nodes.filter((n) => prereqIds.has(n.id));
-  }, [mindMap, selectedNode]);
+  }, [mindMap, selectedNode, knowledgeGraph]);
 
   // Find dependent concepts unlocked by this node
   const dependentDescendants = useMemo(() => {
@@ -186,7 +198,10 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
     mindMap.edges.forEach((e) => {
       if (e.from === selectedNode.id && e.relationType === 'PREREQUISITE_OF') {
         depIds.add(e.to);
-      } else if (e.to === selectedNode.id && e.relationType === 'DEPENDS_ON') {
+      } else if (
+        e.to === selectedNode.id &&
+        (e.relationType === 'DEPENDS_ON' || e.relationType === 'DERIVED_FROM')
+      ) {
         depIds.add(e.from);
       }
     });
@@ -386,7 +401,19 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
               }`}
             >
               <span className="w-1.5 h-1.5 rounded-full bg-[#60A5FA]" />
-              {isId ? 'Kausalitas & Terapan' : 'Causal & Applied'}
+              {isId ? 'Kausalitas' : 'Causal'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLayerFilter('association')}
+              className={`px-2.5 py-1 rounded-lg transition-colors whitespace-nowrap flex items-center gap-1 ${
+                layerFilter === 'association'
+                  ? 'bg-[#A78BFA] text-[#111214] font-semibold'
+                  : 'text-[#94969C] hover:text-[#F4F3EF] hover:bg-[#1E2025]'
+              }`}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-[#A78BFA]" />
+              {isId ? 'Asosiasi Semantik' : 'Associations'}
             </button>
           </div>
 
@@ -604,9 +631,29 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
                     )}
                   </div>
 
-                  <h3 className="text-lg font-display font-semibold text-[#F4F3EF]">
-                    {selectedNode.label}
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-lg font-display font-semibold text-[#F4F3EF]">
+                      {selectedNode.label}
+                    </h3>
+                    {kgNode?.stale && (
+                      <span className="px-2 py-0.5 rounded bg-[#241D0F] border border-[#E8A838]/50 text-[10px] font-mono text-[#FDE68A]">
+                        {isId ? 'Perlu disegarkan' : 'Needs refresh'}
+                      </span>
+                    )}
+                    {knowledgeGraph && selectedNode.layer && (
+                      <span className="px-2 py-0.5 rounded bg-[#0E0F11] border border-[#272A30] text-[10px] font-mono text-[#94969C]">
+                        {
+                          RELATIONSHIP_CATEGORY_LABELS[
+                            selectedNode.layer === 'hierarchy'
+                              ? 'hierarchical'
+                              : selectedNode.layer === 'learning_dependency'
+                              ? 'learning_dependency'
+                              : 'semantic_association'
+                          ][isId ? 'id' : 'en']
+                        }
+                      </span>
+                    )}
+                  </div>
                   <p className="text-sm text-[#D4D3CE] leading-relaxed">
                     {kgNode?.detailedDescription || selectedNode.summary}
                   </p>
@@ -622,16 +669,29 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
 
-                  {selectedNode.studyGuideSectionIndex !== undefined && onNavigateToStudyGuideSection && (
-                    <button
-                      type="button"
-                      onClick={() => onNavigateToStudyGuideSection(selectedNode.studyGuideSectionIndex!)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0E0F11] border border-[#272A30] hover:border-[#E8A838] text-[#F4F3EF] text-xs font-medium transition-colors whitespace-nowrap"
-                    >
-                      <BookOpen className="w-3.5 h-3.5 text-[#E8A838]" />
-                      <span>{isId ? 'Buka di Study Guide' : 'Open in Study Guide'}</span>
-                    </button>
-                  )}
+                  {(selectedNode.studyGuideSectionId || selectedNode.studyGuideSectionIndex !== undefined) &&
+                    (onNavigateToStudyGuideSectionId || onNavigateToStudyGuideSection) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (selectedNode.studyGuideSectionId && onNavigateToStudyGuideSectionId) {
+                            onNavigateToStudyGuideSectionId(
+                              selectedNode.studyGuideSectionId,
+                              selectedNode.studyGuideSectionIndex
+                            );
+                          } else if (
+                            selectedNode.studyGuideSectionIndex !== undefined &&
+                            onNavigateToStudyGuideSection
+                          ) {
+                            onNavigateToStudyGuideSection(selectedNode.studyGuideSectionIndex);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0E0F11] border border-[#272A30] hover:border-[#E8A838] text-[#F4F3EF] text-xs font-medium transition-colors whitespace-nowrap"
+                      >
+                        <BookOpen className="w-3.5 h-3.5 text-[#E8A838]" />
+                        <span>{isId ? 'Buka di Study Guide' : 'Open in Study Guide'}</span>
+                      </button>
+                    )}
 
                   {onOpenGrounding && (
                     <button

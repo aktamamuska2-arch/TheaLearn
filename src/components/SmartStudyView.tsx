@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ActiveConceptDrillContext,
+  AdaptiveInterventionRecommendation,
   ApiKeySlot,
   ChecklistItemStatus,
   FeynmanSession,
@@ -128,6 +129,12 @@ interface SmartStudyViewProps {
   onReturnFromDrill?: () => void;
   onDismissDrillBanner?: () => void;
   onSaveFeynmanSession?: (sessionKey: string, session: FeynmanSession) => void;
+  adaptiveRecommendation?: AdaptiveInterventionRecommendation | null;
+  onAcceptIntervention?: (rec: AdaptiveInterventionRecommendation) => void;
+  onInterventionFeedback?: (
+    rec: AdaptiveInterventionRecommendation,
+    action: 'skipped' | 'dismissed' | 'alternative_requested'
+  ) => void;
 }
 
 export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
@@ -168,6 +175,9 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   onDismissDrillBanner,
   onSaveFeynmanSession,
   onFlagQuestion,
+  adaptiveRecommendation,
+  onAcceptIntervention,
+  onInterventionFeedback,
 }) => {
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [showFlagModal, setShowFlagModal] = useState(false);
@@ -1656,6 +1666,60 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                       ))}
                     </ul>
                   </div>
+
+                  {/* P4: Compact Next Best Step recommendation bar */}
+                  {adaptiveRecommendation && onAcceptIntervention && (
+                    <div className="rounded-lg bg-[#0E0F11] border border-[#E8A838]/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                      <div className="space-y-0.5 min-w-0 flex-1">
+                        <div className="font-mono text-[10px] uppercase tracking-wider text-[#E8A838]">
+                          {isId ? 'Langkah Berikutnya' : 'Next Step'}
+                        </div>
+                        <div className="font-semibold text-[#F4F3EF]">
+                          {isId ? adaptiveRecommendation.titleId : adaptiveRecommendation.titleEn}
+                        </div>
+                        <p className="text-[11px] text-[#94969C] line-clamp-2">
+                          {isId ? adaptiveRecommendation.reasonId : adaptiveRecommendation.reasonEn}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onAcceptIntervention(adaptiveRecommendation)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold whitespace-nowrap"
+                        >
+                          {isId
+                            ? adaptiveRecommendation.action.labelId
+                            : adaptiveRecommendation.action.labelEn}
+                        </button>
+                        {onInterventionFeedback && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onInterventionFeedback(
+                                  adaptiveRecommendation,
+                                  'alternative_requested'
+                                )
+                              }
+                              className="px-2.5 py-1.5 rounded-lg bg-[#17191C] border border-[#272A30] text-[11px] text-[#D4D3CE] hover:text-[#F4F3EF] whitespace-nowrap"
+                            >
+                              {isId ? 'Alternatif' : 'Alternative'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onInterventionFeedback(adaptiveRecommendation, 'dismissed')
+                              }
+                              className="px-2 py-1.5 rounded-lg text-[11px] text-[#94969C] hover:text-[#F4F3EF]"
+                              aria-label={isId ? 'Abaikan rekomendasi' : 'Dismiss recommendation'}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {(() => {
                     const sourceQ = rawActiveQuestion || activeQuestion;

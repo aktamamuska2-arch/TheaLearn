@@ -42,6 +42,8 @@ interface FeynmanCoachPanelProps {
   onRotationNotice?: (msg: string) => void;
   onSaveSession: (key: string, session: FeynmanSession) => void;
   onOpenGrounding?: () => void;
+  targetConceptIds?: string[];
+  onEvaluationRecorded?: (session: FeynmanSession) => void;
 }
 
 export const FeynmanCoachPanel: React.FC<FeynmanCoachPanelProps> = ({
@@ -62,6 +64,8 @@ export const FeynmanCoachPanel: React.FC<FeynmanCoachPanelProps> = ({
   onRotationNotice,
   onSaveSession,
   onOpenGrounding,
+  targetConceptIds,
+  onEvaluationRecorded,
 }) => {
   const isId = uiLang === 'id';
   const savedSession = studySet.feynmanSessions?.[sessionKey];
@@ -126,6 +130,7 @@ export const FeynmanCoachPanel: React.FC<FeynmanCoachPanelProps> = ({
           },
         ],
         coarenaRequestId: res.requestId,
+        conceptIds: targetConceptIds && targetConceptIds.length > 0 ? targetConceptIds : undefined,
         updatedAt: Date.now(),
       };
       setSession(created);
@@ -220,10 +225,17 @@ export const FeynmanCoachPanel: React.FC<FeynmanCoachPanelProps> = ({
         turns: [...updatedTurns, aiTurn],
         latestEvaluation: res.evaluation,
         coarenaRequestId: res.requestId || optimistic.coarenaRequestId,
+        conceptIds:
+          optimistic.conceptIds && optimistic.conceptIds.length > 0
+            ? optimistic.conceptIds
+            : targetConceptIds && targetConceptIds.length > 0
+            ? targetConceptIds
+            : undefined,
         updatedAt: Date.now(),
       };
       setSession(completed);
       onSaveSession(sessionKey, completed);
+      onEvaluationRecorded?.(completed);
     } catch (err) {
       if (isAbortError(err, controller.signal)) return;
       setErrorMsg(

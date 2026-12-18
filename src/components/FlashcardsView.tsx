@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { FlashcardItem, StudySet, UiLanguage } from '../types';
 import { RichStudyText } from './RichStudyText';
 import {
@@ -6,9 +6,14 @@ import {
   exportFlashcardsCsv,
   parseAnkiOrCsvFlashcards,
 } from '../utils/exportImport';
+import { buildReviewQueue, selectInterleavedConcepts } from '../utils/knowledgeRetention';
 import {
   ArrowLeft,
   ArrowRight,
+  Brain,
+  CalendarClock,
+  ChevronDown,
+  ChevronUp,
   Download,
   Layers,
   Lightbulb,
@@ -16,6 +21,7 @@ import {
   Plus,
   RotateCw,
   Shuffle,
+  Target,
   Upload,
 } from 'lucide-react';
 
@@ -25,6 +31,10 @@ interface FlashcardsViewProps {
   isGenerating: boolean;
   onGenerateFlashcards: () => Promise<void>;
   onUpdateFlashcards: (cards: FlashcardItem[]) => void;
+  onFlashcardReviewed?: (card: FlashcardItem, outcome: 'learning' | 'known') => void;
+  onLaunchConceptReviewDrill?: (conceptIds: string[], label: string) => void;
+  onLaunchConceptExplainBack?: (conceptId: string) => void;
+  onLaunchInterleavedReview?: (conceptIds: string[]) => void;
 }
 
 export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
@@ -33,6 +43,10 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
   isGenerating,
   onGenerateFlashcards,
   onUpdateFlashcards,
+  onFlashcardReviewed,
+  onLaunchConceptReviewDrill,
+  onLaunchConceptExplainBack,
+  onLaunchInterleavedReview,
 }) => {
   const [index, setIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
@@ -41,6 +55,8 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
   const [newFront, setNewFront] = useState('');
   const [newBack, setNewBack] = useState('');
   const [newHint, setNewHint] = useState('');
+  const [newConceptId, setNewConceptId] = useState('');
+  const [showReviewQueue, setShowReviewQueue] = useState(true);
   const [importFeedback, setImportFeedback] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -73,6 +89,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
         : c
     );
     onUpdateFlashcards(updated);
+    onFlashcardReviewed?.(currentCard, mastery);
     if (safeIndex < cards.length - 1) {
       handleGo(safeIndex + 1);
     } else {
@@ -91,11 +108,13 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
       difficultyLikert: studySet.likertLevel,
       mastery: 'new',
       reviewCount: 0,
+      conceptIds: newConceptId ? [newConceptId] : undefined,
     };
     onUpdateFlashcards([...cards, item]);
     setNewFront('');
     setNewBack('');
     setNewHint('');
+    setNewConceptId('');
     setShowAddForm(false);
     handleGo(cards.length);
   };
@@ -119,6 +138,9 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
   };
 
   const knownCount = cards.filter((c) => c.mastery === 'known').length;
+  const reviewQueue = useMemo(() => buildReviewQueue(studySet), [studySet]);
+  const dueCount = useMemo(() => reviewQueue.filter((r) => r.isDue).length, [reviewQueue]);
+  const kgNodes = studySet.knowledgeGraph?.nodes || [];
 
   return (
     <div className="max-w-4xl mx-auto px-6 py-10 space-y-8">
@@ -224,14 +246,28 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
               className="rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3.5 py-2.5 text-sm text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
             />
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <input
               type="text"
               value={newHint}
               onChange={(e) => setNewHint(e.target.value)}
               placeholder={isId ? 'Petunjuk singkat (opsional)...' : 'Optional hint...'}
-              className="flex-1 rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3.5 py-2 text-xs text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
+              className="flex-1 min-w-[180px] rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3.5 py-2 text-xs text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
             />
+            {kgNodes.length > 0 && (
+              <select
+                value={newConceptId}
+                onChange={(e) => setNewConceptId(e.target.value)}
+                className="rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] px-3 py-2 text-xs text-[#F4F3EF] focus:outline-none max-w-[220px]"
+              >
+                <option value="">{isId ? 'Tautkan konsep (opsional)' : 'Link concept (optional)'}</option>
+                {kgNodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.label}
+                  </option>
+                ))}
+              </select>
+            )}
             <button
               type="submit"
               className="px-4 py-2 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
@@ -240,6 +276,118 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
             </button>
           </div>
         </form>
+      )}
+
+      {/* P6: Compact SM-2 Concept Review Schedule */}
+      {reviewQueue.length > 0 && (
+        <section className="rounded-xl bg-[#17191C] border border-[#272A30] overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowReviewQueue((v) => !v)}
+            className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[#1E2025]/60 transition-colors"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <CalendarClock className="w-4 h-4 text-[#E8A838] shrink-0" />
+              <div>
+                <h2 className="text-sm font-display font-semibold text-[#F4F3EF]">
+                  {isId ? 'Jadwal Review Konsep (SM-2)' : 'Concept Review Schedule (SM-2)'}
+                </h2>
+                <p className="text-[11px] text-[#94969C]">
+                  {isId
+                    ? `${dueCount} jatuh tempo dari ${reviewQueue.length} konsep terjadwal · Jadwal review ≠ skor penguasaan (mastery).`
+                    : `${dueCount} due out of ${reviewQueue.length} scheduled · Review schedule ≠ mastery score.`}
+                </p>
+              </div>
+            </div>
+            {showReviewQueue ? (
+              <ChevronUp className="w-4 h-4 text-[#94969C] shrink-0" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-[#94969C] shrink-0" />
+            )}
+          </button>
+
+          {showReviewQueue && (
+            <div className="border-t border-[#272A30] divide-y divide-[#272A30]">
+              {reviewQueue.slice(0, 6).map((item) => (
+                <div
+                  key={item.conceptId}
+                  className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                >
+                  <div className="space-y-0.5 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-[#F4F3EF] truncate">
+                        {item.conceptLabel}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${
+                          item.isDue
+                            ? 'bg-[#2A1F10] border border-[#E8A838]/50 text-[#FDE68A]'
+                            : 'bg-[#0E0F11] border border-[#272A30] text-[#94969C]'
+                        }`}
+                      >
+                        {item.isDue
+                          ? isId
+                            ? 'Jatuh Tempo'
+                            : 'Due'
+                          : isId
+                          ? `${Math.ceil(item.daysUntilDue)}h lagi`
+                          : `in ${Math.ceil(item.daysUntilDue)}d`}
+                      </span>
+                      <span className="font-mono text-[10px] text-[#94969C] tabular-nums">
+                        {isId ? 'Risiko lupa' : 'Risk'} ~{Math.round(item.forgettingRisk * 100)}%
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#94969C]">{item.reasons.slice(0, 2).join(' ')}</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {onLaunchConceptReviewDrill && (
+                      <button
+                        type="button"
+                        onClick={() => onLaunchConceptReviewDrill([item.conceptId], item.conceptLabel)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0E0F11] border border-[#272A30] hover:border-[#E8A838] text-[#F4F3EF] text-[11px] font-medium transition-colors"
+                      >
+                        <Target className="w-3 h-3 text-[#E8A838]" />
+                        {isId ? 'Latih Soal' : 'Drill'}
+                      </button>
+                    )}
+                    {onLaunchConceptExplainBack && (
+                      <button
+                        type="button"
+                        onClick={() => onLaunchConceptExplainBack(item.conceptId)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0E0F11] border border-[#272A30] hover:border-[#34D399] text-[#F4F3EF] text-[11px] font-medium transition-colors"
+                      >
+                        <Brain className="w-3 h-3 text-[#34D399]" />
+                        Explain Back
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+
+              {onLaunchInterleavedReview && dueCount >= 1 && (
+                <div className="px-5 py-2.5 bg-[#0E0F11]/60 flex items-center justify-between gap-3">
+                  <span className="text-[11px] text-[#94969C]">
+                    {isId
+                      ? 'Campur konsep yang saling terhubung pada Knowledge Graph.'
+                      : 'Mix concepts connected in the Knowledge Graph.'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const seeds = reviewQueue.slice(0, 2).map((r) => r.conceptId);
+                      const mixed = selectInterleavedConcepts(studySet, seeds, 4);
+                      onLaunchInterleavedReview(mixed);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-[11px] font-semibold transition-colors whitespace-nowrap"
+                  >
+                    <Shuffle className="w-3 h-3" />
+                    {isId ? 'Latihan Interleaved' : 'Interleaved Review'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
       )}
 
       {/* Card Stage */}

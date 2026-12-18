@@ -1,11 +1,25 @@
 import React, { useState } from 'react';
-import { GroundingRequest, MistakeRecord, StudySet, UiLanguage } from '../types';
+import {
+  ActiveLearningPattern,
+  GroundingRequest,
+  LearnerGoalPreferences,
+  LearningErrorCategory,
+  MistakeRecord,
+  StudySet,
+  UiLanguage,
+} from '../types';
 import {
   formatCorrectAnswerSummary,
   formatUserAnswerSummary,
   getQuestionTypeLabel,
 } from '../utils/questionHelpers';
 import { resolveQuestionKnowledgeContext } from '../utils/knowledgeGraph';
+import {
+  ALL_ERROR_CATEGORIES,
+  ERROR_TAXONOMY_REGISTRY,
+  getEffectiveDiagnosisCategory,
+} from '../utils/learningDiagnosis';
+import { MasteryAnalyticsPanel } from './MasteryAnalyticsPanel';
 import { RichStudyText } from './RichStudyText';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
 import { Calculus3DVisualPanel } from './Calculus3DVisualPanel';
@@ -19,6 +33,7 @@ import {
 } from '../constants/misconceptions';
 import {
   AlertCircle,
+  BarChart3,
   BrainCircuit,
   CheckCircle2,
   FileSearch,
@@ -38,6 +53,11 @@ interface MistakeNotebookViewProps {
   onToggleResolved: (mistakeId: string) => void;
   onRemoveMistake: (mistakeId: string) => void;
   onOpenGrounding?: (req: GroundingRequest) => void;
+  onOverrideDiagnosis?: (diagnosisId: string, category: LearningErrorCategory, note?: string) => void;
+  onUpdateLearnerGoals?: (goals: LearnerGoalPreferences) => void;
+  onRequestConceptReassessment?: (conceptId: string, conceptLabel: string) => void;
+  onOpenStudyGuideSection?: (sectionId: string, fallbackIndex?: number) => void;
+  onLaunchActiveLearning?: (pattern: ActiveLearningPattern, conceptId: string, conceptLabel: string) => void;
 }
 
 export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
@@ -50,7 +70,13 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
   onToggleResolved,
   onRemoveMistake,
   onOpenGrounding,
+  onOverrideDiagnosis,
+  onUpdateLearnerGoals,
+  onRequestConceptReassessment,
+  onOpenStudyGuideSection,
+  onLaunchActiveLearning,
 }) => {
+  const [subTab, setSubTab] = useState<'mistakes' | 'mastery'>('mistakes');
   const [filter, setFilter] = useState<'all' | 'unresolved' | 'resolved' | 'smart_study' | 'test'>(
     'unresolved'
   );
@@ -143,6 +169,46 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
         </div>
       </div>
 
+      {/* Segmented sub-tab: Mistakes & Diagnosis vs Mastery Analytics (P7) */}
+      <div className="inline-flex items-center rounded-xl bg-[#17191C] border border-[#272A30] p-1 gap-1">
+        <button
+          type="button"
+          onClick={() => setSubTab('mistakes')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+            subTab === 'mistakes'
+              ? 'bg-[#E8A838] text-[#111214] font-semibold'
+              : 'text-[#94969C] hover:text-[#F4F3EF]'
+          }`}
+        >
+          <AlertCircle className="w-3.5 h-3.5" />
+          {isId ? 'Bank Soal Salah & Diagnosis' : 'Mistakes & Diagnosis'}
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab('mastery')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+            subTab === 'mastery'
+              ? 'bg-[#E8A838] text-[#111214] font-semibold'
+              : 'text-[#94969C] hover:text-[#F4F3EF]'
+          }`}
+        >
+          <BarChart3 className="w-3.5 h-3.5" />
+          {isId ? 'Penguasaan & Analitik' : 'Mastery & Analytics'}
+        </button>
+      </div>
+
+      {subTab === 'mastery' ? (
+        <MasteryAnalyticsPanel
+          studySet={studySet}
+          uiLang={uiLang}
+          onUpdateLearnerGoals={onUpdateLearnerGoals}
+          onRequestConceptReassessment={onRequestConceptReassessment}
+          onOpenStudyGuideSection={onOpenStudyGuideSection}
+          onLaunchActiveLearning={onLaunchActiveLearning}
+          onOverrideDiagnosis={onOverrideDiagnosis}
+        />
+      ) : (
+        <>
       {/* Taxonomy Misconception Frequency Strip */}
       {taxonomySummary.length > 0 && (
         <div className="rounded-xl bg-[#17191C] border border-[#272A30] px-5 py-4 space-y-2.5">
@@ -400,6 +466,62 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
                   );
                 })()}
 
+                {/* P3: Structured Learning Diagnosis & inline learner override */}
+                {(() => {
+                  const diag = [...(studySet.diagnoses || [])]
+                    .reverse()
+                    .find((d) => d.questionId === item.question.id);
+                  if (!diag) return null;
+                  const eff = getEffectiveDiagnosisCategory(diag);
+                  const meta = ERROR_TAXONOMY_REGISTRY[eff];
+                  return (
+                    <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] px-3.5 py-2.5 space-y-1.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-[10px] uppercase tracking-wider text-[#E8A838]">
+                            {isId ? 'Diagnosis:' : 'Diagnosis:'}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-[#17191C] border border-[#E8A838]/40 text-[#F4F3EF] text-[11px] font-medium">
+                            {isId ? meta.labelId : meta.labelEn}
+                          </span>
+                          <span className="font-mono text-[10px] text-[#94969C]">
+                            {diag.status} · {Math.round(diag.confidence * 100)}%
+                            {diag.userOverride ? ` · ${isId ? 'dikoreksi' : 'overridden'}` : ''}
+                          </span>
+                        </div>
+                        {onOverrideDiagnosis && (
+                          <select
+                            aria-label={isId ? 'Ubah kategori diagnosis' : 'Override diagnosis category'}
+                            value={eff}
+                            onChange={(e) =>
+                              onOverrideDiagnosis(
+                                diag.diagnosisId,
+                                e.target.value as LearningErrorCategory
+                              )
+                            }
+                            className="rounded bg-[#17191C] border border-[#272A30] px-2 py-1 text-[11px] text-[#D4D3CE] focus:outline-none"
+                          >
+                            {ALL_ERROR_CATEGORIES.map((cat) => (
+                              <option key={cat} value={cat}>
+                                {isId
+                                  ? ERROR_TAXONOMY_REGISTRY[cat].labelId
+                                  : ERROR_TAXONOMY_REGISTRY[cat].labelEn}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[#94969C]">{diag.reasoning}</p>
+                      {diag.missingSignals.length > 0 && (
+                        <p className="text-[10px] text-[#686B73]">
+                          {isId ? 'Sinyal belum tersedia: ' : 'Missing signals: '}
+                          {diag.missingSignals.slice(0, 2).join(' ')}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 <div className="text-xs space-y-1.5 text-[#D4D3CE] prose-measure py-1">
                   <div className="flex items-start gap-1.5">
                     <strong className="text-[#F87171] shrink-0">
@@ -452,6 +574,8 @@ export const MistakeNotebookView: React.FC<MistakeNotebookViewProps> = ({
             );
           })}
         </div>
+      )}
+        </>
       )}
     </div>
   );

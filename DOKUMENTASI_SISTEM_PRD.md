@@ -1,6 +1,7 @@
 # TheaLearn — Blueprint Sistem, PRD & Evaluasi Menyeluruh
 
 > **Dokumen Hidup (Living Document)**  
+> **Versi sistem:** v2.0 (P0–P8)  
 > **Terakhir diperbarui:** 18 Desember 2026  
 > **Lokasi file:** `/DOKUMENTASI_SISTEM_PRD.md`  
 > **Tujuan:** Menjadi panduan lengkap dalam bahasa manusia agar pemilik/pengembang aplikasi dapat memahami seluruh konteks, fitur, mekanisme internal, arsitektur AI, penyimpanan data, hingga hasil evaluasi jujur sistem saat ini beserta roadmap perbaikannya. Setiap perubahan besar pada sistem wajib dicatat di bagian **Log Pembaruan** pada akhir dokumen ini.
@@ -332,6 +333,44 @@ Soal Aktif (Smart Study / Test Berjalan / Review Ujian)
 - State pemulihan (`learningContextRequest`, `recoveryReturn`, `studyGuideFocus`, `activeDrillContext`) dan sesi ujian berjalan pada `TestView` bersifat in-memory sehingga tidak bertahan setelah *hard reload* browser penuh.
 - Pengujian UI P1 dijalankan secara deterministik melalui `react-dom/server` (`renderToStaticMarkup`) pada lingkungan Node tanpa *headless browser* (sehingga perilaku *smooth scroll* DOM aktual, klik interaktif penuh, dan *timer tick* nyata di browser diverifikasi melalui inspeksi kode dan *smoke check* HTTP server).
 - Verifikasi bukti tetap berbasis pencocokan teks deterministik; isi visual di dalam gambar tanpa transkrip/`pageNotes` belum dapat diverifikasi otomatis di klien.
+
+---
+
+## 12. Pembaruan Sistem P2–P8 (v2.0)
+
+Pembaruan **v2.0** memperluas TheaLearn dari pemulihan belajar kontekstual (P1) menjadi siklus belajar adaptif utuh (**Materi → Knowledge Graph → Study Guide → Asesmen → Diagnosis → Orkestrasi → Active Learning → Retensi → Analitik Penguasaan**) tanpa mengubah fokus utama berbasis asesmen dan **tanpa menambah tab navigasi tingkat atas baru**.
+
+### 12.1 Ringkasan Modul Baru & Perubahan Utama
+- **P2 — Arsitektur Pengetahuan (`src/utils/knowledgeArchitecture.ts`, `MindMapView.tsx`, `StudyGuideView.tsx`):**
+  - Klasifikasi semantik relasi eksplisit (memisahkan dependensi belajar dari asosiasi/hierarki) dengan filter `association` pada Mind Map.
+  - Identitas konsep & bagian Study Guide yang stabil (`stableId`, `sec_<slug>_<hash>`), rekonsiliasi sadar-keyakinan, serta pemetaan many-to-many `conceptSectionBindings`.
+  - Laporan cakupan pengetahuan jujur (`computeKnowledgeCoverageReport`) dan invalidasi inkremental sadar-dependensi (`Perlu disegarkan` pada bagian terdampak).
+- **P3 — Bukti Belajar & Diagnosis (`src/utils/learningEvidence.ts`, `src/utils/learningDiagnosis.ts`):**
+  - Log bukti kanonik bersama `LearningEvidenceEvent` (maks. 2.500 entri, idempoten, memisahkan event evaluatif dari penyelesaian aktivitas mentah).
+  - Taksonomi 8 kategori kesalahan (`ERROR_TAXONOMY_REGISTRY`), mesin diagnosis deterministik berbasis sinyal teramati (dengan `missingSignals` eksplisit dan guardrail agar satu kesalahan tunggal tidak pernah dilabeli `CONFIRMED`), pengayaan AI opsional terbatas, peluruhan riwayat 14 hari, serta override pengguna yang menjaga `observedEvidence` tetap utuh.
+- **P4 — Orkestrator Adaptif (`src/utils/adaptiveOrchestrator.ts`):**
+  - Pipeline 3 lapis: generator kandidat deterministik → pemeringkatan AI opsional terbatas hanya pada ID kandidat valid → validator rekomendasi + fallback aman.
+  - Pelacakan umpan balik pengguna (`accepted`, `skipped`, `dismissed`, `alternative_requested`) yang terhubung ke `SmartStudyView.tsx` dan `QuestionLearningContextDrawer.tsx`.
+- **P5 — Active Learning Terintegrasi (`src/utils/activeLearning.ts`, `ActiveLearningDrawer.tsx`):**
+  - Panel geser (*slide-over*) untuk 5 pola aktivitas: *Explain Back* (memakai ulang `FeynmanCoachPanel`), *Guided Application* (5 tahap), *Conceptual Contrast* (hanya pasangan terhubung di KG), *Predict & Explore* (mengunci jawaban hingga prediksi ditulis, hanya dari artefak terverifikasi), dan *Transfer Challenge* (3 tingkat).
+  - Pemasangan overlay menjaga state `SmartStudyView` dan `TestView` tetap utuh tanpa *remount*.
+- **P6 — Retensi Pengetahuan SM-2 (`src/utils/knowledgeRetention.ts`, `FlashcardsView.tsx`):**
+  - Penjadwalan SM-2 klasik terverifikasi (`sm2-v1`, `stateVersion: 1`, tanpa paket npm baru) dengan pemetaan kualitas multi-format (pilihan ganda dibatasi 4, respons konstruktif/Feynman/transfer hingga 5, non-retrieval diabaikan).
+  - Antrean review yang dapat dijelaskan dan pemilih latihan selang-seling berbasis KG di dalam panel `Jadwal Review Konsep (SM-2)` pada `FlashcardsView` (dengan keterangan eksplisit bahwa jadwal review bukan skor penguasaan).
+- **P7 — Analitik Penguasaan & Kontrol Pembelajar (`src/utils/masteryAnalytics.ts`, `learningSync.ts`, `MasteryAnalyticsPanel.tsx`, `MistakeNotebookView.tsx`):**
+  - Estimasi penguasaan multi-dimensi (6 dimensi, 6 status, `O(N+E)`) yang mengabaikan event non-evaluatif serta XP/bintang/level.
+  - Deteksi bottleneck prasyarat, snapshot progres historis (throttle 5 menit, maks. 90 snapshot), penjelasan naratif ID/EN, dan kontrol prioritas/override/re-assessment di sub-tab `Penguasaan & Analitik` pada `MistakeNotebookView`.
+- **P8 — Keandalan Platform, Migrasi & Pengamanan (`src/utils/schemaMigration.ts`, `aiResponseValidator.ts`, `safeUrl.ts`, `storage.ts`, `exportImport.ts`, `StorageManagerModal.tsx`, `server.ts`):**
+  - Migrasi skema `StudySet` v2 yang idempoten, kompatibel mundur dengan seluruh field baru bersifat opsional, dan mampu menyelamatkan koleksi yang rusak sebagian (`partial`).
+  - Validator output AI terstruktur (batas 120.000 karakter, pemeriksaan kategori/rentang/ID/duplikat) dan *versioned request guard* untuk menolak respons asinkron yang kedaluwarsa.
+  - Pelaporan error kuota/tulis penyimpanan lokal, TTL 6 jam untuk cache daftar model, tombol pembersihan cache sementara (tanpa menghapus Study Set atau riwayat belajar), validasi jalur & ukuran arsip ZIP, sanitasi tautan eksternal, header keamanan HTTP, batas timeout & kueri server, serta pencegahan pengalihan diam-diam untuk base URL kustom yang tidak valid.
+
+### 12.2 Verifikasi v2.0
+- `npm test`: **204/204 lulus** (48 suite, 0 gagal), terdiri dari 154 pengujian baseline P0/P1 dan 50 pengujian baru (`tests/p2*.test.ts`–`tests/p8*.test.ts`).
+- `tsc --noEmit`: lulus tanpa error.
+- `vite build`: lulus tanpa error.
+- Pemeriksaan server langsung di port `3000`: seluruh endpoint utama mengembalikan `200`, header keamanan aktif, dan seluruh permintaan uji tidak valid ditolak dengan `400`.
+
 
 
 

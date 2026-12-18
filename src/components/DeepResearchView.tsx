@@ -20,6 +20,7 @@ import { ExcalidrawWhiteboardPanel } from './ExcalidrawWhiteboardPanel';
 import { ScientificGraphRenderer } from './ScientificGraphRenderer';
 import { Calculus3DVisualPanel } from './Calculus3DVisualPanel';
 import { extractDocumentText } from '../utils/clientFileExtractor';
+import { toSafeHttpUrl } from '../utils/safeUrl';
 import {
   InlineTextWithGroupedCitations,
   MatrixTableCard,
@@ -1107,17 +1108,20 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                                 </h4>
                               </div>
                             </div>
-                            {src.url && (
-                              <a
-                                href={src.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="p-1 rounded-md bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[#E8A838] shrink-0"
-                                title={src.url}
-                              >
-                                <ExternalLink className="w-3.5 h-3.5" />
-                              </a>
-                            )}
+                            {(() => {
+                              const safeUrl = toSafeHttpUrl(src.url);
+                              return safeUrl ? (
+                                <a
+                                  href={safeUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="p-1 rounded-md bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[#E8A838] shrink-0"
+                                  title={safeUrl}
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                </a>
+                              ) : null;
+                            })()}
                           </div>
 
                           <p className="text-[11px] text-[#94969C]">
@@ -1148,16 +1152,19 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                                 ? 'Baca penuh'
                                 : 'Read full'}
                             </button>
-                            {src.url && (
-                              <a
-                                href={src.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="text-[11px] font-mono text-[#94969C] hover:text-[#E8A838] truncate max-w-[180px]"
-                              >
-                                {src.url}
-                              </a>
-                            )}
+                            {(() => {
+                              const safeUrl = toSafeHttpUrl(src.url);
+                              return safeUrl ? (
+                                <a
+                                  href={safeUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-[11px] font-mono text-[#94969C] hover:text-[#E8A838] truncate max-w-[180px]"
+                                >
+                                  {safeUrl}
+                                </a>
+                              ) : null;
+                            })()}
                           </div>
                         </div>
                       );
@@ -1233,17 +1240,20 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                               </h4>
                             </div>
                           </div>
-                          {src.url && (
-                            <a
-                              href={src.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="p-1.5 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[#E8A838] shrink-0"
-                              title={src.url}
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
-                          )}
+                          {(() => {
+                            const safeUrl = toSafeHttpUrl(src.url);
+                            return safeUrl ? (
+                              <a
+                                href={safeUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="p-1.5 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[#E8A838] shrink-0"
+                                title={safeUrl}
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </a>
+                            ) : null;
+                          })()}
                         </div>
 
                         <p className="text-[11px] text-[#94969C]">
@@ -1274,16 +1284,19 @@ export const DeepResearchView: React.FC<DeepResearchViewProps> = ({
                               ? 'Baca teks penuh'
                               : 'Read full extract'}
                           </button>
-                          {src.url && (
-                            <a
-                              href={src.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-[11px] font-mono text-[#94969C] hover:text-[#E8A838] truncate max-w-[220px]"
-                            >
-                              {src.url}
-                            </a>
-                          )}
+                          {(() => {
+                            const safeUrl = toSafeHttpUrl(src.url);
+                            return safeUrl ? (
+                              <a
+                                href={safeUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-[11px] font-mono text-[#94969C] hover:text-[#E8A838] truncate max-w-[220px]"
+                              >
+                                {safeUrl}
+                              </a>
+                            ) : null;
+                          })()}
                         </div>
                       </div>
                     );

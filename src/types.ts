@@ -826,6 +826,7 @@ export interface FlashcardItem {
   mastery: 'new' | 'learning' | 'known';
   reviewCount: number;
   isLocalFallback?: boolean;
+  conceptIds?: string[];
 }
 
 export interface StudyGuideWorkedExample {
@@ -884,6 +885,10 @@ export interface StudyGuideSection {
   sourceMaterialIds?: string[];
   sourcePageNumber?: number;
   sourceExcerpt?: string;
+  stale?: boolean;
+  staleReason?: string;
+  updatedAt?: number;
+  adaptiveElements?: string[];
 }
 
 export interface StudyGuideChecklistItem {
@@ -925,6 +930,8 @@ export interface StudyGuideData {
   processingManifest?: ProcessingManifest;
   isPartialCoverage?: boolean;
   missingCoverageNotes?: string[];
+  conceptSectionBindings?: ConceptSectionBinding[];
+  staleSectionIds?: string[];
 }
 
 export type KnowledgeEntityType =
@@ -1096,6 +1103,12 @@ export interface KnowledgeNode {
   masteryScore?: number; // 0..100
   misconceptionNotes?: string[];
   relatedStudyGuideSectionIndex?: number;
+  stableId?: string;
+  learningObjectives?: string[];
+  coverageStatus?: 'complete' | 'partial' | 'unmapped';
+  renamedFromLabels?: string[];
+  stale?: boolean;
+  staleReason?: string;
 }
 
 export interface KnowledgeEdge {
@@ -1233,6 +1246,8 @@ export interface MindMapNode {
   evidenceCount?: number;
   prerequisiteIds?: string[];
   studyGuideSectionIndex?: number;
+  studyGuideSectionId?: string;
+  studyGuideSectionIds?: string[];
 }
 
 export interface MindMapEdge {
@@ -1252,6 +1267,11 @@ export interface MindMapData {
   modelId?: string;
   kgGraphId?: string;
   graphVersion?: number;
+  visualMeta?: {
+    collapsedNodeIds?: string[];
+    positions?: Record<string, { x: number; y: number }>;
+    layoutMode?: string;
+  };
 }
 
 export interface MistakeRecord {
@@ -1325,6 +1345,16 @@ export interface StudySet {
   completedStarChecklists?: BarChecklistRecord[];
   feynmanSessions?: Record<string, FeynmanSession>;
   updatedAt: number;
+  // P2–P8 optional additive fields (safely migrated for legacy StudySets)
+  studySetSchemaVersion?: number;
+  learningEvidence?: LearningEvidenceEvent[];
+  diagnoses?: LearningDiagnosisRecord[];
+  activeLearningSessions?: ActiveLearningContext[];
+  retentionStates?: Record<string, ConceptRetentionState>;
+  masteryRecords?: Record<string, ConceptMasteryAnalytics>;
+  masteryHistory?: MasterySnapshot[];
+  learnerGoals?: LearnerGoalPreferences;
+  interventionHistory?: AdaptiveInterventionFeedback[];
 }
 
 export interface FeedbackLogEntry {
@@ -1574,6 +1604,7 @@ export interface FeynmanSession {
   latestEvaluation?: FeynmanEvaluation;
   coarenaRequestId?: string;
   updatedAt: number;
+  conceptIds?: string[];
 }
 
 export interface GroundingRequest {
@@ -1691,5 +1722,429 @@ export interface LearnerAdaptiveProfile {
   conceptMastery?: Record<string, ConceptMasteryRecord>;
   rootPrerequisiteGaps?: RootPrerequisiteGap[];
 }
+
+// ============================================================================
+// P2: Knowledge Architecture & Grounded Content
+// ============================================================================
+
+export type RelationshipSemanticCategory =
+  | 'hierarchical'
+  | 'learning_dependency'
+  | 'causal'
+  | 'semantic_association';
+
+export interface ConceptSectionBinding {
+  conceptId: string;
+  sectionId: string;
+  role: 'primary' | 'supporting';
+  source: 'explicit' | 'derived' | 'reconciled';
+}
+
+export interface UnresolvedConceptMapping {
+  nextConceptId: string;
+  nextLabel: string;
+  candidates: Array<{
+    previousConceptId: string;
+    previousLabel: string;
+    confidence: number;
+    reason: string;
+  }>;
+  reason: string;
+}
+
+export interface ConceptIdentityReconciliationResult {
+  idMap: Record<string, string>; // previousId -> canonical nextId (or preserved previousId)
+  matched: Array<{
+    previousConceptId: string;
+    nextConceptId: string;
+    preservedId: string;
+    confidence: number;
+    method: 'exact_id' | 'canonical_or_alias' | 'token_evidence_overlap';
+  }>;
+  addedConceptIds: string[];
+  retiredConceptIds: string[];
+  unresolvedMappings: UnresolvedConceptMapping[];
+}
+
+export interface KnowledgeCoverageUnit {
+  total: number;
+  covered: number;
+  percent: number;
+  missingIds: string[];
+}
+
+export interface KnowledgeCoverageReport {
+  status: 'empty' | 'partial' | 'ready';
+  computedAt: number;
+  source: KnowledgeCoverageUnit;
+  concept: KnowledgeCoverageUnit;
+  relationship: KnowledgeCoverageUnit;
+  studyGuide: KnowledgeCoverageUnit;
+  evidence: KnowledgeCoverageUnit;
+  unresolvedConceptIds: string[];
+  unmappedSegmentIds: string[];
+  lowConfidenceIds: string[];
+  staleConceptIds: string[];
+  staleSectionIds: string[];
+  reasons: string[];
+}
+
+export interface IncrementalInvalidationPlan {
+  changedConceptIds: string[];
+  affectedConceptIds: string[]; // includes downstream prerequisites when prerequisiteChanged
+  downstreamConceptIds: string[];
+  affectedSectionIds: string[];
+  affectedQuestionIds: string[];
+  affectedMindMapNodeIds: string[];
+  unaffectedSectionIds: string[];
+  requiresMindMapReprojection: boolean;
+  prerequisiteChanged: boolean;
+  cycleDetected: boolean;
+  summary: string;
+}
+
+// ============================================================================
+// P3: Shared Learning Evidence & Diagnosis Engine
+// ============================================================================
+
+export type LearningEvidenceSourceType =
+  | 'smart_study'
+  | 'test'
+  | 'feynman'
+  | 'flashcard'
+  | 'active_learning'
+  | 'study_guide'
+  | 'concept_drill';
+
+export type LearningEvidenceOutcomeKind =
+  | 'correct_response'
+  | 'partial_response'
+  | 'incorrect_response'
+  | 'feynman_evaluation'
+  | 'retrieval_known'
+  | 'retrieval_learning'
+  | 'guided_application_completed'
+  | 'contrast_completed'
+  | 'prediction_evaluated'
+  | 'transfer_evaluated'
+  | 'activity_started'
+  | 'activity_completed'
+  | 'activity_abandoned';
+
+export type CapabilityDimension =
+  | 'recall'
+  | 'recognition'
+  | 'retrieval'
+  | 'conceptual'
+  | 'procedural'
+  | 'transfer';
+
+export interface LearningEvidenceEvent {
+  evidenceId: string;
+  dedupeKey?: string;
+  conceptIds: string[];
+  sourceType: LearningEvidenceSourceType;
+  outcomeKind: LearningEvidenceOutcomeKind;
+  dimension: CapabilityDimension;
+  scoreNormalized?: number; // 0..1 when evaluative
+  isCorrect?: boolean;
+  isEvaluative: boolean;
+  isRetrieval: boolean;
+  questionId?: string;
+  sectionId?: string;
+  sessionId?: string;
+  activityPattern?: ActiveLearningPattern;
+  questionType?: string;
+  difficultyLikert?: LikertLevel;
+  weight?: number;
+  recordedAt: number;
+  metadata?: Record<string, string | number | boolean>;
+}
+
+export type LearningErrorCategory =
+  | 'prerequisite_gap'
+  | 'conceptual_misconception'
+  | 'procedural_error'
+  | 'computational_error'
+  | 'interpretation_error'
+  | 'recall_failure'
+  | 'reasoning_gap'
+  | 'uncertain_cause';
+
+export type DiagnosisStatus = 'CONFIRMED' | 'INFERRED' | 'UNCERTAIN';
+
+export interface DiagnosisObservedEvidence {
+  questionId?: string;
+  conceptIds: string[];
+  userAnswerSummary?: string;
+  expectedAnswerSummary?: string;
+  hasWorkingSteps: boolean;
+  workingStepCount: number;
+  misconceptionTags: string[];
+  priorWrongCountForConcept: number;
+  priorWrongCountForQuestion: number;
+  weakPrerequisiteIds: string[];
+  feynmanIssues: string[];
+  supportingEvidenceIds: string[];
+}
+
+export interface DiagnosisAiInterpretation {
+  suggestedCategory: LearningErrorCategory;
+  confidence: number;
+  rationale: string;
+  modelId?: string;
+  enrichedAt: number;
+}
+
+export interface DiagnosisUserOverride {
+  category: LearningErrorCategory;
+  note?: string;
+  overriddenAt: number;
+}
+
+export interface LearningDiagnosisRecord {
+  diagnosisId: string;
+  questionId?: string;
+  conceptIds: string[];
+  primaryCategory: LearningErrorCategory;
+  secondaryCategories: LearningErrorCategory[];
+  status: DiagnosisStatus;
+  confidence: number; // 0..1
+  reasoning: string;
+  missingSignals: string[];
+  observedEvidence: DiagnosisObservedEvidence;
+  aiInterpretation?: DiagnosisAiInterpretation;
+  userOverride?: DiagnosisUserOverride;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DiagnosisHistorySummary {
+  totalDiagnoses: number;
+  effectiveCategoryCounts: Record<LearningErrorCategory, number>;
+  weightedCategoryScores: Record<LearningErrorCategory, number>;
+  dominantCategory: LearningErrorCategory | null;
+  consistency: number; // 0..1
+  repeatedPatterns: Array<{
+    category: LearningErrorCategory;
+    count: number;
+    conceptIds: string[];
+    weightedScore: number;
+  }>;
+  bottleneckPrerequisiteIds: string[];
+}
+
+// ============================================================================
+// P5: Active Learning Integration
+// ============================================================================
+
+export type ActiveLearningPattern =
+  | 'explain_back'
+  | 'guided_application'
+  | 'conceptual_contrast'
+  | 'predict_and_explore'
+  | 'transfer_challenge'
+  | 'retrieval_flashcard'
+  | 'study_guide_review';
+
+export interface ActiveLearningContext {
+  sessionId: string;
+  pattern: ActiveLearningPattern;
+  conceptIds: string[];
+  primaryConceptId: string;
+  conceptLabel: string;
+  questionId?: string;
+  sectionId?: string;
+  diagnosisId?: string;
+  interventionId?: string;
+  completionStatus: 'in_progress' | 'completed' | 'abandoned';
+  startedAt: number;
+  completedAt?: number;
+  outcomeSummary?: string;
+  scoreNormalized?: number;
+  payload?: Record<string, unknown>;
+}
+
+// ============================================================================
+// P4: Adaptive Learning Orchestrator
+// ============================================================================
+
+export type AdaptiveInterventionType =
+  | 'prerequisite_review'
+  | 'study_guide_section'
+  | 'explain_back'
+  | 'guided_application'
+  | 'conceptual_contrast'
+  | 'predict_and_explore'
+  | 'transfer_challenge'
+  | 'retrieval_flashcard'
+  | 'concept_drill'
+  | 'scheduled_review'
+  | 'source_grounding_check';
+
+export interface AdaptiveInterventionAction {
+  type: AdaptiveInterventionType;
+  labelId: string;
+  labelEn: string;
+  activityPattern?: ActiveLearningPattern;
+  targetConceptIds: string[];
+  targetSectionIds: string[];
+  questionId?: string;
+}
+
+export interface AdaptiveInterventionRecommendation {
+  interventionId: string;
+  type: AdaptiveInterventionType;
+  priority: number; // higher = more urgent (0..100)
+  confidence: number; // 0..1
+  titleId: string;
+  titleEn: string;
+  reasonId: string;
+  reasonEn: string;
+  sourceLayer: 'deterministic' | 'ai_refined' | 'fallback';
+  triggerCategory?: LearningErrorCategory | 'strong_mastery' | 'high_forgetting_risk' | 'general';
+  diagnosisId?: string;
+  action: AdaptiveInterventionAction;
+  alternativesCount?: number;
+  createdAt: number;
+}
+
+export interface AdaptiveInterventionFeedback {
+  feedbackId: string;
+  interventionId: string;
+  interventionType: AdaptiveInterventionType;
+  conceptIds: string[];
+  action: 'accepted' | 'skipped' | 'dismissed' | 'alternative_requested';
+  recordedAt: number;
+}
+
+// ============================================================================
+// P6: Knowledge Retention & Spaced Repetition (SM-2)
+// ============================================================================
+
+export type RetrievalFormat =
+  | 'flashcard'
+  | 'mcq'
+  | 'constructed_response'
+  | 'feynman'
+  | 'transfer'
+  | 'active_learning';
+
+export interface RetentionReviewEntry {
+  reviewedAt: number;
+  quality: number; // 0..5 SM-2 grade
+  format: RetrievalFormat;
+  intervalDaysAfter: number;
+  easeFactorAfter: number;
+  evidenceId?: string;
+}
+
+export interface ConceptRetentionState {
+  conceptId: string;
+  algorithm: 'sm2-v1';
+  stateVersion: 1;
+  repetitions: number;
+  intervalDays: number;
+  easeFactor: number;
+  lapses: number;
+  totalReviews: number;
+  lastReviewedAt: number;
+  nextReviewAt: number;
+  lastQuality: number;
+  lastFormat: RetrievalFormat;
+  reviewHistory: RetentionReviewEntry[];
+}
+
+export interface ReviewQueueItem {
+  conceptId: string;
+  conceptLabel: string;
+  state: ConceptRetentionState;
+  isDue: boolean;
+  overdueDays: number;
+  daysUntilDue: number;
+  forgettingRisk: number; // 0..1 transparent interval-based estimate
+  priorityScore: number; // 0..100+
+  isPrerequisiteForOthers: boolean;
+  isLearnerPriority: boolean;
+  reasons: string[];
+}
+
+// ============================================================================
+// P7: Mastery Analytics & Learner Control
+// ============================================================================
+
+export type MasteryState =
+  | 'not_evaluated'
+  | 'insufficient_evidence'
+  | 'developing'
+  | 'in_progress'
+  | 'proficient'
+  | 'strongly_demonstrated';
+
+export type PrerequisiteBottleneckStatus =
+  | 'no_prerequisites'
+  | 'clear'
+  | 'observed_weak_prerequisite'
+  | 'possible_learning_bottleneck'
+  | 'confirmed_dependency_failure';
+
+export interface MasteryDimensionSummary {
+  dimension: CapabilityDimension;
+  score: number | null; // 0..100 when evaluated
+  evidenceCount: number;
+  weight: number;
+  lastRecordedAt?: number;
+}
+
+export interface ConceptMasteryAnalytics {
+  conceptId: string;
+  state: MasteryState;
+  estimatedMastery: number | null; // 0..100 or null when not_evaluated
+  confidence: number; // 0..1
+  consistency: number; // 0..1
+  trend: 'improving' | 'stable' | 'declining' | 'insufficient_data';
+  evidenceCount: number; // evaluative events only
+  distinctSessionCount: number;
+  distinctSourceTypeCount: number;
+  lastEvaluatedAt?: number;
+  dimensions: Record<CapabilityDimension, MasteryDimensionSummary>;
+  bottleneckStatus: PrerequisiteBottleneckStatus;
+  weakPrerequisiteIds: string[];
+  supportingEvidenceIds: string[];
+  computedAt: number;
+}
+
+export interface MasterySnapshot {
+  snapshotId: string;
+  recordedAt: number;
+  evaluatedConceptCount: number;
+  totalConceptCount: number;
+  averageMastery: number | null;
+  stateCounts: Record<MasteryState, number>;
+  conceptScores: Record<string, number>; // conceptId -> estimatedMastery (evaluated only)
+}
+
+export interface LearnerGoalPreferences {
+  priorityConceptIds: string[];
+  targetConceptIds: string[];
+  targetDate?: string;
+  dailyReviewTarget?: number;
+  updatedAt: number;
+}
+
+// ============================================================================
+// P8: Schema Migration & Platform Reliability
+// ============================================================================
+
+export interface StudySetMigrationReport {
+  studySetId: string;
+  fromVersion: number;
+  toVersion: number;
+  status: 'up_to_date' | 'migrated' | 'partial' | 'failed';
+  warnings: string[];
+  errors: string[];
+  migratedAt: number;
+}
+
 
 

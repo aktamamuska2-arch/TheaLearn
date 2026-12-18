@@ -1,0 +1,2189 @@
+# THEALEARN — MASTER DEVELOPMENT DIRECTIVE
+## P2–P8: Knowledge Architecture, Learning Intelligence, Adaptive Learning, Retention, Mastery Analytics, and Engineering Reliability
+
+---
+
+# 0. PERAN DAN MISI UTAMA
+
+Kamu bertindak sebagai **Senior Software Architect, Learning Systems Engineer, AI Product Engineer, dan Quality Assurance Engineer** yang bertanggung jawab mengembangkan repository TheaLearn yang sudah ada.
+
+Tugasmu adalah melanjutkan pengembangan TheaLearn melalui roadmap P2 sampai P8 secara terstruktur, komprehensif, dan berorientasi pada kualitas produk.
+
+Ini bukan permintaan untuk membuat aplikasi baru.
+
+Ini adalah pengembangan lanjutan dari repository yang sudah memiliki arsitektur, komponen, layanan, sistem AI, dan fitur-fitur yang telah dibangun sebelumnya. Karena itu, kamu wajib memahami kondisi aktual repository sebelum mengambil keputusan teknis.
+
+## 0.1. Visi Produk yang Tidak Boleh Berubah
+
+TheaLearn merupakan personal adaptive learning environment.
+
+Arah produk utamanya adalah:
+
+**Assessment-centered learning, supported by structured knowledge and adaptive learning assistance.**
+
+Artinya:
+
+- Quiz dan assessment tetap menjadi aktivitas inti.
+- Study Guide membantu pengguna memahami materi secara terstruktur.
+- Mind Map membantu pengguna melihat hubungan antarkonsep.
+- Knowledge Graph menjadi fondasi representasi pengetahuan yang digunakan sistem.
+- Learning Diagnosis memahami alasan di balik kesalahan pengguna.
+- Adaptive Learning menentukan intervensi pembelajaran berikutnya.
+- Active Learning menyediakan aktivitas untuk memperkuat pemahaman.
+- Retention System membantu mempertahankan pengetahuan dalam jangka panjang.
+- Mastery Analytics menunjukkan perkembangan penguasaan konsep berdasarkan bukti.
+
+TheaLearn **bukan platform pembelajaran pasif yang berorientasi pada video course**.
+
+Jangan mengubah identitas produk menjadi aplikasi yang memiliki semakin banyak menu pembelajaran tanpa integrasi pedagogis yang jelas.
+
+Fitur-fitur yang sudah tersedia harus diintegrasikan menjadi sebuah sistem yang saling memahami konteks pengguna.
+
+## 0.2. Prinsip Pengembangan
+
+Seluruh pekerjaan harus mengikuti prinsip berikut.
+
+1. **Inspect before implementing.** Jangan mengasumsikan implementasi saat ini sama dengan dokumentasi atau percakapan sebelumnya.
+2. **Reuse before creating.** Gunakan sistem, service, component, utility, dan data model yang sudah tersedia.
+3. **Single source of truth.** Hindari beberapa sistem yang menyimpan atau menghitung informasi pengetahuan yang sama secara terpisah.
+4. **Evidence-based learning.** Diagnosis, mastery, dan rekomendasi harus memiliki dasar bukti yang dapat ditelusuri.
+5. **Deterministic where possible.** Gunakan kode deterministik untuk perhitungan, validasi, status, dan aturan yang tidak membutuhkan interpretasi AI.
+6. **AI where valuable.** Gunakan AI untuk interpretasi semantik, penjelasan, diagnosis kontekstual, serta rekomendasi yang memang membutuhkan pemahaman bahasa.
+7. **Explainability.** Sistem harus dapat menjelaskan mengapa sebuah rekomendasi, diagnosis, atau status penguasaan muncul.
+8. **Incremental development.** Implementasi harus dibagi menjadi unit kecil yang bisa diuji dan diverifikasi.
+9. **Backward compatibility.** Perubahan data model tidak boleh sembarangan merusak data pengguna yang sudah tersimpan.
+10. **User agency.** Pengguna tetap dapat menerima, menolak, melewati, atau mengoreksi rekomendasi sistem.
+
+Jangan mengejar banyaknya fitur. Prioritaskan konsistensi sistem, ketepatan informasi, dan kualitas pengalaman belajar.
+
+---
+
+# 1. PRIORITAS MUTLAK: CATAT SELURUH RENCANA SEBELUM IMPLEMENTASI
+
+## 1.1. Instruksi pertama
+
+**Sebelum melakukan perubahan kode apa pun, buat dan simpan dokumentasi lengkap rencana pengembangan P2–P8 ke dalam repository.**
+
+Ini merupakan langkah pertama yang wajib dilakukan.
+
+Jangan memulai implementasi, refactoring, instalasi dependency, ataupun perubahan data model sebelum dokumentasi rencana awal tersimpan.
+
+Tujuan langkah ini adalah memastikan seluruh pekerjaan tetap terdokumentasi dan dapat dilanjutkan apabila sesi AI mengalami timeout, terputus, atau harus dimulai ulang.
+
+Buat direktori dokumentasi apabila belum tersedia:
+
+`docs/roadmap/`
+
+Kemudian buat dua file utama berikut.
+
+### File A: `docs/roadmap/P2-P8_EXECUTION_PLAN.md`
+
+File ini merupakan dokumen induk yang menjelaskan seluruh pekerjaan P2 sampai P8.
+
+Dokumentasikan:
+
+- Visi dan tujuan setiap fase.
+- Masalah yang ingin diselesaikan.
+- Mengapa fase tersebut diperlukan.
+- Penjelasan teknis setiap fitur dan subsistem.
+- Komponen yang perlu dikembangkan.
+- Hubungan antarfase.
+- Dependensi teknis.
+- Urutan implementasi.
+- Risiko dan potensi konflik arsitektur.
+- Data model atau kontrak sistem yang mungkin diperlukan.
+- Kriteria penerimaan atau acceptance criteria.
+- Pengujian yang harus dilakukan.
+- Definisi kondisi selesai untuk setiap fase.
+
+Dokumen harus cukup komprehensif sehingga developer atau AI lain dapat memahami maksud pengembangan tanpa perlu membuka percakapan ini.
+
+### File B: `docs/roadmap/P2-P8_PROGRESS.md`
+
+File ini merupakan execution journal dan recovery checkpoint.
+
+Buat struktur berikut:
+
+- Overall status.
+- Current phase.
+- Current task.
+- Completed tasks.
+- Tasks in progress.
+- Pending tasks.
+- Files created or modified.
+- Architecture decisions.
+- Tests executed.
+- Test results.
+- Known bugs.
+- Blockers.
+- Unresolved decisions.
+- Last verified repository state.
+- Exact next action.
+
+Gunakan status yang konsisten:
+
+- `NOT STARTED`
+- `IN PROGRESS`
+- `BLOCKED`
+- `IMPLEMENTED`
+- `TESTED`
+- `VERIFIED`
+
+Jangan menggunakan status `COMPLETED` hanya karena kode sudah ditulis.
+
+Sebuah pekerjaan baru boleh dinyatakan `VERIFIED` apabila implementasinya sudah diperiksa dan pengujian relevan telah dijalankan dengan hasil yang valid.
+
+## 1.2. Task Breakdown Wajib
+
+Dokumentasi rencana harus memecah pekerjaan menjadi task ID yang mudah dilacak.
+
+Contoh:
+
+- `P2-01`: Audit Knowledge Graph architecture.
+- `P2-02`: Stable concept identity.
+- `P2-03`: Concept-to-Study-Guide mapping.
+- `P2-04`: Incremental regeneration.
+- `P3-01`: Error taxonomy.
+- `P3-02`: Evidence-based diagnosis.
+- `P4-01`: Intervention decision engine.
+
+Lanjutkan pola tersebut hingga semua pekerjaan P2–P8 memiliki task ID.
+
+Setiap task harus memiliki:
+
+1. Objective.
+2. Technical explanation.
+3. Expected implementation.
+4. Dependencies.
+5. Acceptance criteria.
+6. Testing requirements.
+
+Jangan membuat daftar tugas yang hanya berisi nama fitur. Jelaskan apa yang sebenarnya harus dibangun dan mengapa.
+
+## 1.3. Dua Tahap Dokumentasi
+
+Lakukan dokumentasi dalam dua tahap.
+
+**Tahap pertama: Initial roadmap.**
+
+Berdasarkan seluruh instruksi P2–P8 dalam prompt ini, segera buat dokumen rencana lengkap yang mencakup semua fase, task ID, dependensi, tujuan, dan acceptance criteria.
+
+Tahap ini harus dilakukan sebelum audit repository secara mendalam dan sebelum perubahan kode.
+
+**Tahap kedua: Repository-specific execution plan.**
+
+Setelah initial roadmap tersimpan, audit repository untuk mengetahui implementasi aktual.
+
+Perbarui dokumen rencana dengan:
+
+- File dan komponen aktual yang relevan.
+- Fitur yang sudah tersedia.
+- Fitur yang masih parsial.
+- Fitur yang belum tersedia.
+- Potensi reuse.
+- Potensi duplikasi.
+- Perubahan teknis yang benar-benar diperlukan.
+- Urutan implementasi berdasarkan kondisi repository.
+
+Jangan mengasumsikan bahwa semua pekerjaan roadmap masih belum dikerjakan. Periksa kondisi aktualnya.
+
+## 1.4. Timeout Recovery Protocol
+
+Setiap kali melaksanakan satu logical task atau satu subfase penting:
+
+1. Perbarui `P2-P8_PROGRESS.md`.
+2. Catat perubahan yang benar-benar sudah terjadi.
+3. Catat hasil pengujian.
+4. Tandai task berdasarkan status aktual.
+5. Tulis langkah berikutnya secara spesifik.
+
+Contoh checkpoint:
+
+`Current phase: P2`
+
+`Current task: P2-03`
+
+`Status: IN PROGRESS`
+
+`Completed: Stable concept IDs implemented and unit tests passing.`
+
+`Remaining: Integrate stable IDs into existing Study Guide section mapping.`
+
+`Last verified files: ...`
+
+`Next action: ...`
+
+Apabila terjadi timeout atau sesi baru dimulai:
+
+**Jangan langsung melakukan coding.**
+
+Pertama-tama:
+
+1. Baca `P2-P8_EXECUTION_PLAN.md`.
+2. Baca `P2-P8_PROGRESS.md`.
+3. Periksa kondisi Git dan perubahan aktual repository.
+4. Cocokkan catatan dengan kode yang benar-benar ada.
+5. Verifikasi pekerjaan yang ditandai selesai.
+6. Lanjutkan dari task pertama yang belum selesai.
+
+Jangan mengulangi pekerjaan yang sudah benar-benar selesai.
+
+Jangan mempercayai progress journal secara membabi buta. Cocokkan dengan kondisi aktual kode dan hasil pengujian.
+
+Jika dokumentasi belum tersimpan atau tidak dapat diakses, jangan mengklaim bahwa dokumentasi sudah persisten. Laporkan keterbatasan tersebut secara eksplisit.
+
+---
+
+# 2. REPOSITORY AUDIT DAN BASELINE ESTABLISHMENT
+
+Setelah dokumentasi rencana awal tersimpan, lakukan audit menyeluruh terhadap repository.
+
+## 2.1. Periksa kondisi proyek
+
+Identifikasi:
+
+- Current branch.
+- Latest commit.
+- Working tree status.
+- Struktur direktori.
+- Framework dan dependency.
+- Arsitektur frontend dan backend.
+- State management.
+- Data persistence.
+- AI provider orchestration.
+- Existing AI agents.
+- Knowledge Graph.
+- Mind Map.
+- Study Guide.
+- Assessment dan question generation.
+- Question metadata dan concept mapping.
+- Learning history.
+- User profile atau learner state.
+- Existing analytics.
+- Existing storage management.
+- Existing testing infrastructure.
+
+Periksa kode aktual, bukan hanya README.
+
+## 2.2. Audit pekerjaan terdahulu
+
+Periksa apakah P0 dan P1 sudah diterapkan.
+
+Khususnya, evaluasi:
+
+- Source ingestion dan segmentation.
+- Knowledge Graph freshness.
+- Concept mapping.
+- Source grounding.
+- Evidence provenance.
+- Cross-artifact consistency.
+- Post-generation reconciliation.
+- Question-to-concept mapping.
+- Sistem `Lihat Asal Soal` atau fitur kontekstual sejenis.
+- Navigasi dari soal menuju penjelasan Study Guide.
+
+Jangan mengimplementasikan ulang pekerjaan yang sudah benar.
+
+Jika sebagian implementasi sudah ada, integrasikan dan perbaiki hanya bagian yang masih bermasalah.
+
+Jika P0 atau P1 ternyata belum lengkap, dokumentasikan temuan tersebut. Jangan diam-diam mengubah scope P2–P8 untuk mengulang seluruh P0/P1.
+
+## 2.3. Buat baseline report
+
+Catat hasil audit ke:
+
+`docs/roadmap/THEALEARN_ARCHITECTURE_BASELINE.md`
+
+Isi minimal:
+
+- Existing architecture overview.
+- Existing feature inventory.
+- Existing data flow.
+- Relevant service and component map.
+- Existing data models.
+- Identified architectural risks.
+- Existing test coverage.
+- Required changes for P2–P8.
+- Features that must be reused.
+- Features that must not be duplicated.
+
+Setiap rekomendasi implementasi harus memiliki dasar pada kode aktual.
+
+---
+
+# 3. P2 — KNOWLEDGE ARCHITECTURE & STUDY GUIDE EVOLUTION
+
+## 3.1. Objective
+
+Mengembangkan Knowledge Graph, Mind Map, dan Study Guide menjadi tiga representasi yang konsisten dari satu knowledge architecture.
+
+Ketiganya bukan sistem yang berdiri sendiri.
+
+Mereka harus saling terhubung melalui identitas konsep, relasi pengetahuan, struktur materi, serta evidence yang dapat ditelusuri.
+
+Tujuannya adalah membuat TheaLearn memahami materi sebagai jaringan konsep yang terstruktur, bukan sekadar kumpulan teks dan daftar topik.
+
+## 3.2. Arsitektur konseptual
+
+Gunakan pembagian tanggung jawab berikut.
+
+### A. Knowledge Graph — Canonical Knowledge Layer
+
+Knowledge Graph merupakan representasi utama struktur pengetahuan.
+
+Graph harus menyimpan:
+
+- Concept identity.
+- Concept name.
+- Concept description.
+- Concept definition.
+- Parent atau hierarchical relationship jika relevan.
+- Prerequisite relationships.
+- Semantic relationships.
+- Learning objectives.
+- Source references.
+- Evidence references.
+- Concept metadata.
+- Coverage status.
+- Confidence atau verification status bila relevan.
+
+Contoh hubungan:
+
+- `PREREQUISITE_OF`
+- `PART_OF`
+- `CAUSES`
+- `CONTRASTS_WITH`
+- `APPLIES_TO`
+- `RELATED_TO`
+- `DERIVED_FROM`
+
+Jangan memaksakan seluruh relasi kepada setiap konsep. Relasi harus memiliki dasar semantik.
+
+Bedakan antara:
+
+- Hierarchical relationship.
+- Learning dependency.
+- Causal relationship.
+- Semantic association.
+
+Jangan menyamakan konsep yang berkaitan dengan konsep yang menjadi prasyarat.
+
+### B. Mind Map — Visual Projection Layer
+
+Mind Map merupakan visualisasi dari canonical knowledge structure.
+
+Mind Map harus:
+
+- Menggunakan canonical concept IDs.
+- Menampilkan relasi yang relevan.
+- Mempertahankan navigasi antarkonsep.
+- Memungkinkan pengguna melihat struktur materi secara visual.
+- Mendukung eksplorasi dan concept-focused drilling.
+- Tidak menciptakan identitas konsep kedua.
+
+Mind Map boleh memiliki metadata presentasi sendiri, seperti:
+
+- Visual position.
+- Layout.
+- Expansion state.
+- Collapsed state.
+- Display grouping.
+
+Namun, data visual tersebut tidak boleh menggantikan atau menduplikasi identitas dan relasi konsep canonical.
+
+Jangan sampai perubahan layout Mind Map mengubah struktur Knowledge Graph.
+
+### C. Study Guide — Explanatory Learning Layer
+
+Study Guide merupakan penjelasan tekstual dan pedagogis dari konsep-konsep yang direpresentasikan oleh Knowledge Graph.
+
+Study Guide tidak boleh hanya berupa ringkasan dokumen mentah.
+
+Ia harus membantu pengguna memahami konsep secara bertahap.
+
+Buat struktur section yang fleksibel dan sesuai kebutuhan konsep.
+
+Elemen yang dapat digunakan:
+
+1. Learning objectives.
+2. Intuitive explanation.
+3. Formal definition.
+4. Core mechanism.
+5. Conceptual breakdown.
+6. Mathematical derivation apabila relevan.
+7. Worked examples.
+8. Common misconceptions.
+9. Common mistakes.
+10. Practical applications.
+11. Conceptual connections.
+12. Source evidence.
+13. Self-check questions.
+
+Jangan memaksakan semua elemen pada setiap konsep.
+
+Contohnya, pembahasan matematika mungkin memerlukan derivation dan worked examples, sedangkan materi sejarah mungkin lebih membutuhkan chronology, causal explanation, dan contextual analysis.
+
+Gunakan struktur adaptif berdasarkan karakter materi.
+
+## 3.3. Stable Concept Identity
+
+Ini merupakan salah satu pekerjaan terpenting P2.
+
+Audit apakah identitas konsep saat ini sudah stabil.
+
+Setiap konsep harus memiliki ID yang tidak bergantung pada:
+
+- Array index.
+- Posisi node di Mind Map.
+- Urutan hasil generasi AI.
+- Posisi section di Study Guide.
+- Judul yang dapat berubah.
+
+Jika memungkinkan, pertahankan ID yang sudah ada.
+
+Jika belum tersedia, bangun mekanisme stable concept identity.
+
+Perubahan judul konsep tidak boleh otomatis memutus seluruh hubungan dengan:
+
+- Question bank.
+- Study Guide.
+- Mind Map.
+- Learning history.
+- Diagnosis.
+- Mastery record.
+- Evidence.
+- Retention schedule.
+
+Hindari pembuatan ID baru setiap kali seluruh materi diregenerasi.
+
+Bangun mekanisme reconciliation untuk memetakan konsep lama dengan hasil generasi baru.
+
+Apabila sistem tidak yakin bahwa dua konsep merupakan entitas yang sama, jangan menggabungkannya secara otomatis. Gunakan confidence-aware matching atau tandai sebagai unresolved mapping.
+
+## 3.4. Stable Study Guide Section Mapping
+
+Setiap Study Guide section yang memiliki hubungan dengan konsep harus memiliki identitas section yang stabil.
+
+Hubungan minimal:
+
+`Canonical Concept ID ↔ Study Guide Section ID`
+
+Jangan menggunakan indeks array sebagai satu-satunya mekanisme penghubung.
+
+Tujuan:
+
+- Concept dapat membuka penjelasan yang benar.
+- Perubahan urutan section tidak merusak relasi.
+- Question recovery dapat mengarah ke penjelasan spesifik.
+- Regenerasi satu konsep tidak mengganggu seluruh Study Guide.
+- Learning history tetap bisa ditautkan ke konsep yang sama.
+
+Satu konsep boleh memiliki beberapa section jika memang diperlukan.
+
+Satu section juga dapat membahas beberapa konsep apabila hubungan tersebut dijelaskan secara eksplisit.
+
+Model relasinya harus mendukung kondisi tersebut tanpa ambigu.
+
+## 3.5. Knowledge Coverage and Completeness
+
+Sistem harus mengetahui apakah materi sudah direpresentasikan secara memadai.
+
+Audit dan tingkatkan coverage tracking.
+
+Evaluasi:
+
+- Source coverage.
+- Concept coverage.
+- Relationship coverage.
+- Study Guide coverage.
+- Evidence coverage.
+- Unresolved concepts.
+- Unmapped source segments.
+- Low-confidence structures.
+
+Jangan menggunakan persentase yang terlihat bagus tetapi tidak memiliki validasi nyata.
+
+Coverage harus dihitung berdasarkan unit yang dapat diidentifikasi dan diverifikasi.
+
+Jika sebagian materi belum berhasil diproses, tampilkan status parsial. Jangan menyatakan graph atau Study Guide lengkap.
+
+## 3.6. Incremental Generation and Regeneration
+
+Tingkatkan kemampuan memperbarui struktur pengetahuan secara incremental.
+
+Jangan selalu meregenerasi seluruh Knowledge Graph atau Study Guide ketika satu konsep berubah.
+
+Implementasikan mekanisme untuk:
+
+1. Mengidentifikasi konsep yang berubah.
+2. Mengidentifikasi section terkait.
+3. Mengidentifikasi relasi yang perlu divalidasi ulang.
+4. Mempertahankan bagian yang tidak terdampak.
+5. Memperbarui evidence yang relevan.
+6. Menandai artefak yang menjadi stale.
+7. Menjalankan reconciliation setelah perubahan.
+
+Gunakan dependency-aware invalidation.
+
+Contohnya, perubahan definisi satu konsep tidak harus selalu membangun ulang seluruh graph.
+
+Namun, perubahan pada prerequisite relationship mungkin memengaruhi beberapa konsep turunannya.
+
+Sistem harus memahami cakupan dampak perubahan.
+
+## 3.7. P2 Acceptance Criteria
+
+P2 hanya dapat dinyatakan `VERIFIED` apabila:
+
+- Knowledge Graph menjadi canonical knowledge source.
+- Mind Map menggunakan identitas konsep yang sama.
+- Study Guide section terhubung dengan stable concept IDs.
+- Pergantian urutan section tidak merusak mapping.
+- Perubahan judul tidak otomatis memutus identitas konsep.
+- Incremental regeneration berfungsi pada kasus yang sesuai.
+- Relasi graph memiliki tipe dan semantik yang jelas.
+- Coverage dan freshness tidak memberikan false-positive readiness.
+- Source dan evidence references tetap dapat ditelusuri.
+- P1 integration point tetap berfungsi.
+- Regression tests menunjukkan tidak ada kerusakan pada question mapping dan learning recovery.
+
+---
+
+# 4. P3 — LEARNING DIAGNOSIS ENGINE
+
+## 4.1. Objective
+
+Membangun sistem yang mampu menganalisis **mengapa pengguna mengalami kesalahan**, bukan sekadar mengetahui apakah jawaban benar atau salah.
+
+TheaLearn harus bergerak dari answer evaluation menuju learning diagnosis.
+
+Sistem tidak boleh langsung menganggap satu jawaban salah sebagai bukti bahwa pengguna tidak memahami konsep.
+
+Kesalahan dapat berasal dari berbagai penyebab.
+
+## 4.2. Error Taxonomy
+
+Bangun klasifikasi kesalahan yang terstruktur.
+
+Gunakan taxonomy awal berikut.
+
+### 1. Prerequisite Gap
+
+Pengguna belum menguasai konsep dasar yang dibutuhkan untuk memahami konsep saat ini.
+
+Contoh:
+
+Pengguna gagal memahami turunan fungsi karena belum memahami manipulasi aljabar dasar.
+
+### 2. Conceptual Misconception
+
+Pengguna memiliki pemahaman konseptual yang keliru.
+
+Contoh:
+
+Pengguna menganggap korelasi selalu berarti hubungan sebab-akibat.
+
+### 3. Procedural Error
+
+Pengguna mengetahui konsep yang benar, tetapi salah menerapkan prosedur penyelesaian.
+
+### 4. Computational Error
+
+Pengguna memahami langkah penyelesaian, tetapi melakukan kesalahan perhitungan.
+
+### 5. Interpretation Error
+
+Pengguna salah membaca instruksi, konteks, representasi, atau informasi di dalam soal.
+
+### 6. Recall Failure
+
+Pengguna kemungkinan memahami konsep, tetapi gagal mengingat informasi yang dibutuhkan.
+
+### 7. Reasoning Gap
+
+Pengguna memiliki informasi yang relevan, tetapi hubungan logis antarlangkah penalarannya tidak lengkap atau tidak valid.
+
+### 8. Uncertain Cause
+
+Bukti yang tersedia belum cukup untuk menentukan penyebab secara bertanggung jawab.
+
+Taxonomy harus bersifat extensible. Jangan membuat kategori yang saling tumpang tindih tanpa aturan klasifikasi.
+
+## 4.3. Diagnostic Input Signals
+
+Diagnosis harus menggunakan kombinasi sinyal yang tersedia.
+
+Audit dan manfaatkan:
+
+- Question content.
+- Expected answer.
+- Actual user answer.
+- Answer correctness.
+- Answer explanation.
+- Working steps apabila tersedia.
+- Response history.
+- Repeated mistakes.
+- Related concept IDs.
+- Prerequisite relationships.
+- Previous learning records.
+- Confidence atau certainty dari pengguna apabila fitur tersebut tersedia.
+- Feynman explanation apabila tersedia.
+- Contextual information dari Study Guide.
+
+Jangan mengarang sinyal yang sebenarnya tidak dikumpulkan aplikasi.
+
+Jika reasoning steps tidak tersedia, diagnosis harus mengakui keterbatasan tersebut.
+
+## 4.4. Diagnosis Output Contract
+
+Bangun struktur hasil diagnosis yang konsisten.
+
+Secara konseptual, setiap diagnosis harus memiliki:
+
+- `diagnosisId`
+- `questionId`
+- `targetConceptIds`
+- `errorCategory`
+- `diagnosis`
+- `evidence`
+- `reasoning`
+- `confidence`
+- `status`
+- `suggestedIntervention`
+- `createdAt`
+- `updatedAt`
+
+Nama field akhir harus mengikuti konvensi data model repository.
+
+Status diagnosis minimal:
+
+- `CONFIRMED`
+- `INFERRED`
+- `UNCERTAIN`
+
+Diagnosis harus menyertakan alasan yang menjelaskan mengapa sistem mengambil kesimpulan tersebut.
+
+Pisahkan:
+
+**Observed evidence:** sesuatu yang benar-benar terjadi atau diberikan pengguna.
+
+**AI interpretation:** interpretasi sistem terhadap bukti.
+
+**Diagnosis:** kesimpulan mengenai kemungkinan penyebab kesalahan.
+
+Jangan mencampurkan ketiganya.
+
+## 4.5. Confidence-Aware Diagnosis
+
+Confidence harus digunakan secara bertanggung jawab.
+
+Contoh:
+
+Pengguna salah satu soal matematika.
+
+Sistem belum dapat memastikan apakah penyebabnya:
+
+- Tidak memahami rumus.
+- Salah membaca soal.
+- Salah menghitung.
+- Lupa prosedur.
+
+Dalam kasus tersebut, sistem harus menggunakan `UNCERTAIN` atau diagnosis berconfidence rendah.
+
+Jangan memaksakan satu kategori.
+
+Satu kesalahan tidak cukup untuk menetapkan misconception secara permanen.
+
+Untuk memperkuat diagnosis, sistem dapat meminta bukti tambahan melalui:
+
+- Pertanyaan klarifikasi.
+- Mini diagnostic question.
+- Permintaan menjelaskan alasan jawaban.
+- Soal pembanding.
+- Reassessment pada konsep yang sama.
+
+Namun, interaksi tambahan harus proporsional dan tidak mengganggu pengalaman pengguna.
+
+## 4.6. Diagnosis History
+
+Bangun riwayat diagnosis yang memungkinkan sistem melihat pola.
+
+Contoh:
+
+- Kesalahan yang berulang.
+- Konsep yang sering salah.
+- Prasyarat yang terus menjadi bottleneck.
+- Kesalahan prosedural yang muncul dalam berbagai konteks.
+- Perubahan diagnosis setelah latihan tambahan.
+
+Jangan membuat satu kesalahan lama selalu mendominasi seluruh keputusan selanjutnya.
+
+Gunakan recency, consistency, dan evidence quality secara rasional.
+
+## 4.7. Mastery Separation
+
+Penting:
+
+P3 tidak boleh sekaligus menjadi sistem final yang mengelola mastery analytics.
+
+P3 bertanggung jawab menghasilkan diagnosis yang terstruktur.
+
+P7 bertanggung jawab mengagregasi bukti dan menampilkan estimasi penguasaan konsep.
+
+Diagnosis dapat menjadi salah satu input P7, tetapi diagnosis bukan mastery score.
+
+Jangan menaikkan atau menurunkan mastery permanen hanya karena satu prediksi AI.
+
+## 4.8. P3 Acceptance Criteria
+
+- Error taxonomy dapat membedakan jenis kesalahan utama.
+- Diagnosis menyimpan evidence dan reasoning.
+- Confidence dan status diagnosis tersedia.
+- Sistem dapat menyatakan bahwa penyebab kesalahan belum diketahui.
+- Satu jawaban salah tidak otomatis menetapkan misconception.
+- Riwayat kesalahan dapat dianalisis lintas percobaan.
+- Diagnosis dapat dikaitkan dengan canonical concept IDs.
+- Output dapat digunakan oleh P4.
+- Unit tests mencakup kasus ambigu dan kasus dengan bukti yang tidak lengkap.
+
+---
+
+# 5. P4 — ADAPTIVE LEARNING ORCHESTRATOR
+
+## 5.1. Objective
+
+Membangun sistem pengambil keputusan yang menentukan **intervensi pembelajaran berikutnya** berdasarkan kondisi belajar pengguna.
+
+P4 bukan sistem diagnosis.
+
+P3 menentukan kemungkinan penyebab kesulitan.
+
+P4 menggunakan diagnosis tersebut, bersama konteks lain, untuk memilih tindakan pembelajaran yang sesuai.
+
+Jaga pemisahan tanggung jawab keduanya.
+
+## 5.2. Input Signals
+
+Adaptive Orchestrator harus dapat menggunakan:
+
+- Learning diagnosis dari P3.
+- Canonical concept IDs.
+- Knowledge Graph.
+- Prerequisite structure.
+- Study Guide sections.
+- Recent assessment performance.
+- Learning history.
+- Retention state apabila P6 sudah tersedia.
+- Learner preferences apabila memang dikumpulkan.
+- Learning objectives.
+- User's current context.
+
+Jangan mengasumsikan seluruh data selalu tersedia.
+
+Sistem harus memiliki fallback ketika sebagian data kosong.
+
+## 5.3. Intervention Mapping
+
+Bangun intervention policy yang menghubungkan kondisi belajar dengan tindakan.
+
+Contoh:
+
+| Diagnosis / Condition | Candidate Intervention |
+|---|---|
+| Prerequisite gap | Review prerequisite concept |
+| Conceptual misconception | Alternative explanation or conceptual contrast |
+| Procedural error | Guided worked example |
+| Computational error | Targeted computational practice |
+| Interpretation error | Question decomposition |
+| Recall failure | Retrieval practice |
+| Reasoning gap | Step-by-step reasoning practice |
+| Uncertain cause | Short diagnostic interaction |
+| Strong and consistent mastery | Transfer challenge |
+| High forgetting risk | Scheduled review |
+
+Tabel ini merupakan kebijakan awal, bukan aturan yang harus dipaksakan pada seluruh situasi.
+
+Sistem harus mampu mempertimbangkan konteks dan bukti tambahan.
+
+## 5.4. Hybrid Decision Architecture
+
+Gunakan pendekatan hybrid.
+
+### Layer A: Deterministic Decision Rules
+
+Gunakan kode deterministik untuk:
+
+- Validasi ketersediaan data.
+- Prasyarat yang harus dipenuhi.
+- Batas confidence.
+- Status readiness.
+- Eligibility suatu aktivitas.
+- Aturan fallback.
+- Penentuan prioritas dasar.
+- Pencegahan intervensi yang tidak valid.
+
+Jangan menyerahkan seluruh keputusan penting kepada free-form AI output.
+
+### Layer B: AI Context Interpretation
+
+AI dapat digunakan untuk:
+
+- Memahami konteks kesulitan.
+- Memilih di antara beberapa intervensi yang valid.
+- Menjelaskan alasan pemilihan.
+- Menyesuaikan rekomendasi dengan karakter materi.
+- Menyusun instruksi pembelajaran yang relevan.
+
+AI tidak boleh menyarankan intervensi yang tidak didukung kemampuan aplikasi.
+
+### Layer C: Recommendation Validation
+
+Validasi setiap rekomendasi sebelum ditampilkan.
+
+Periksa:
+
+- Apakah target concept tersedia?
+- Apakah prerequisite sudah diperhitungkan?
+- Apakah aktivitas yang disarankan benar-benar tersedia?
+- Apakah diagnosis memiliki bukti yang cukup?
+- Apakah rekomendasi terlalu jauh dari kebutuhan pengguna?
+- Apakah rekomendasi bertentangan dengan kondisi belajar terkini?
+- Apakah navigasi dan target section valid?
+
+Jika rekomendasi tidak lolos validasi, gunakan deterministic fallback.
+
+## 5.5. Intervention Contract
+
+Setiap rekomendasi sebaiknya memiliki:
+
+- `interventionId`
+- `type`
+- `targetConceptIds`
+- `targetSectionIds`
+- `reason`
+- `supportingEvidence`
+- `priority`
+- `confidence`
+- `estimatedEffort` apabila dapat diperkirakan secara wajar
+- `availableActions`
+- `createdAt`
+
+Jangan membuat field yang tidak memiliki penggunaan nyata.
+
+Contoh tindakan:
+
+- Open Study Guide section.
+- Review prerequisite.
+- Start targeted drill.
+- Try alternative explanation.
+- Launch worked example.
+- Explain concept using Feynman.
+- Start conceptual contrast.
+- Schedule review.
+- Continue assessment.
+
+## 5.6. User Agency
+
+Pengguna harus memiliki kontrol.
+
+Minimal, pertimbangkan:
+
+- Accept recommendation.
+- Skip.
+- Dismiss.
+- Try another intervention.
+- Open relevant material manually.
+
+Sistem boleh memprioritaskan rekomendasi, tetapi tidak boleh mengunci pengguna dalam satu jalur pembelajaran tanpa alasan.
+
+Simpan feedback terhadap rekomendasi jika mekanisme tersebut memang dapat memberikan manfaat.
+
+Jangan menganggap recommendation accepted berarti pengguna sudah menguasai konsep.
+
+## 5.7. Avoid Overengineering
+
+Jangan membuat sebuah autonomous agent yang bebas mengubah semua kondisi pembelajaran pengguna.
+
+P4 adalah decision orchestrator yang dibatasi oleh kontrak data, eligibility, dan validation.
+
+Jangan membangun sistem agent yang mengulang seluruh kemampuan diagnosis P3.
+
+Jangan mengimplementasikan activity engine P5 atau retention scheduler P6 di dalam P4.
+
+## 5.8. P4 Acceptance Criteria
+
+- P4 mengonsumsi diagnosis P3, bukan menduplikasi diagnosis.
+- Rekomendasi dapat mengarah ke canonical concept dan Study Guide section.
+- Deterministic rules menjadi pengaman keputusan.
+- AI hanya memilih atau menjelaskan dalam ruang keputusan yang valid.
+- Rekomendasi divalidasi sebelum ditampilkan.
+- Sistem memiliki fallback yang dapat diprediksi.
+- Pengguna dapat mengontrol rekomendasi.
+- Tidak ada rekomendasi menuju fitur yang sebenarnya tidak tersedia.
+- Regression tests mencakup berbagai diagnosis dan kondisi tanpa data.
+
+---
+
+# 6. P5 — INTEGRATED ACTIVE LEARNING EXPERIENCE
+
+## 6.1. Objective
+
+Mengintegrasikan berbagai aktivitas pembelajaran menjadi satu pengalaman belajar aktif yang koheren.
+
+P5 bukan permintaan untuk memperbanyak menu atau menciptakan puluhan mode baru.
+
+Tujuannya adalah memastikan pengguna dapat berinteraksi dengan konsep melalui cara yang berbeda, sementara sistem tetap mengetahui konsep apa yang sedang dilatih dan bukti belajar apa yang dihasilkan.
+
+## 6.2. Audit Existing Learning Features
+
+Sebelum membuat komponen baru, inventarisasi fitur yang sudah tersedia.
+
+Periksa kemungkinan reuse:
+
+- Feynman Coach.
+- AI Tutor.
+- Flashcards.
+- Interactive Questions.
+- Mind Map.
+- Mini Lab.
+- Worked Examples.
+- Weak-Spot Drill.
+- Existing quiz modes.
+- Existing learning recovery.
+- Existing feedback components.
+
+Jangan berasumsi semua fitur tersebut sudah tersedia atau sudah bekerja sempurna.
+
+Gunakan hasil audit aktual.
+
+Jika dua fitur memiliki fungsi yang sama, evaluasi apakah keduanya lebih baik diintegrasikan daripada dipertahankan sebagai fitur terpisah.
+
+## 6.3. Pedagogical Activity Patterns
+
+Gunakan pola aktivitas berikut sebagai kerangka integrasi.
+
+### A. Explain Back
+
+Berbasis prinsip Feynman.
+
+Pengguna diminta menjelaskan kembali konsep menggunakan bahasanya sendiri.
+
+Sistem mengevaluasi:
+
+- Conceptual accuracy.
+- Completeness.
+- Reasoning coherence.
+- Terminology.
+- Misconceptions.
+- Missing conceptual connections.
+
+Penilaian tidak boleh hanya berdasarkan kesamaan kata dengan jawaban referensi.
+
+Sistem harus mempertimbangkan makna dan ketepatan penjelasan.
+
+Output evaluasi harus dapat ditautkan ke konsep yang relevan.
+
+### B. Guided Application
+
+Pengguna menerapkan konsep dalam penyelesaian masalah.
+
+Sistem memberikan bantuan bertahap.
+
+Jangan langsung mengungkap seluruh jawaban apabila pengguna sebenarnya masih dapat diarahkan melalui hint.
+
+Pola interaksi dapat berupa:
+
+1. Understand the problem.
+2. Identify relevant concept.
+3. Choose a method.
+4. Execute a step.
+5. Review the result.
+
+Jika pengguna terus mengalami kesulitan, berikan bantuan tambahan secara bertahap.
+
+### C. Conceptual Contrast
+
+Bantu pengguna membedakan konsep yang mudah tertukar.
+
+Contoh:
+
+- Correlation vs causation.
+- Speed vs velocity.
+- Accuracy vs precision.
+- Differentiation vs integration.
+
+Sistem harus memilih pasangan konsep yang benar-benar memiliki hubungan semantik.
+
+Sertakan perbedaan inti, contoh, counterexample, serta miskonsepsi umum jika relevan.
+
+### D. Predict and Explore
+
+Pengguna membuat prediksi sebelum melihat hasil atau penjelasan.
+
+Setelah itu, sistem menunjukkan konsekuensi atau simulasi sederhana apabila domain dan fitur mendukungnya.
+
+Alur:
+
+1. Present a situation.
+2. Ask the user to predict.
+3. Capture the prediction.
+4. Reveal or calculate the outcome.
+5. Explain the difference.
+6. Connect the result to the target concept.
+
+Jangan menciptakan simulasi yang menampilkan hasil numerik palsu atau tidak terverifikasi.
+
+### E. Transfer Challenge
+
+Pengguna mengaplikasikan konsep yang sudah dipelajari pada konteks baru.
+
+Tujuannya menguji apakah pengguna benar-benar memahami konsep, bukan hanya menghafal pola soal.
+
+Tingkat kesulitan harus memperhitungkan mastery evidence dan prerequisite strength.
+
+## 6.4. Common Activity Context Contract
+
+Semua aktivitas perlu menggunakan konteks yang konsisten.
+
+Minimal, aktivitas dapat mengetahui:
+
+- Activity ID.
+- Activity type.
+- Target concept IDs.
+- Related prerequisite concepts.
+- Study Guide references.
+- Assessment context jika relevan.
+- Learning objective.
+- Evidence output.
+- Completion status.
+
+Jangan setiap fitur memiliki mekanisme penentuan konsep sendiri yang tidak konsisten dengan Knowledge Graph.
+
+## 6.5. Learning Evidence Production
+
+Aktivitas harus menghasilkan learning evidence yang dapat dimanfaatkan sistem lain.
+
+Contoh:
+
+- Feynman explanation menghasilkan evidence of conceptual understanding.
+- Guided application menghasilkan evidence of procedural execution.
+- Flashcard menghasilkan evidence of recall.
+- Transfer challenge menghasilkan evidence of conceptual transfer.
+
+Bedakan antara:
+
+- Activity started.
+- Activity completed.
+- Answer correct.
+- Concept explained accurately.
+- Skill demonstrated.
+- Mastery confirmed.
+
+Jangan menyamakan penyelesaian aktivitas dengan keberhasilan belajar.
+
+## 6.6. Integration with P4
+
+Aktivitas harus dapat dipilih oleh Adaptive Learning Orchestrator.
+
+Jangan membuat activity recommendation yang hanya berupa teks tanpa hubungan dengan aktivitas yang benar-benar dapat dibuka.
+
+Setiap aktivitas yang tersedia perlu memiliki identitas, eligibility, dan target yang dapat divalidasi.
+
+## 6.7. User Experience
+
+Pertahankan quiz-centered philosophy.
+
+Aktivitas tambahan seharusnya muncul ketika membantu menyelesaikan kebutuhan belajar, misalnya:
+
+- Sebagai respons atas kesalahan.
+- Untuk memperkuat konsep yang lemah.
+- Untuk menguji pemahaman secara berbeda.
+- Untuk membantu pengguna menjelaskan konsep.
+- Untuk menyiapkan pengguna menghadapi soal transfer.
+
+Hindari memenuhi dashboard dengan fitur yang tidak memiliki konteks.
+
+## 6.8. P5 Acceptance Criteria
+
+- Existing learning features telah diaudit.
+- Aktivitas tidak menciptakan knowledge model terpisah.
+- Activity context dapat melacak target concepts.
+- Setiap aktivitas menghasilkan evidence yang sesuai.
+- Explain Back, Guided Application, Conceptual Contrast, Predict and Explore, dan Transfer Challenge tersedia sebagai pola atau workflow melalui kemampuan existing/newly integrated yang benar-benar sudah diuji.
+- P4 dapat memanggil aktivitas yang tersedia.
+- Pengguna tidak kehilangan assessment progress saat berpindah ke aktivitas belajar.
+- Tidak ada aktivitas yang dilaporkan selesai hanya karena telah dibuka.
+
+---
+
+# 7. P6 — KNOWLEDGE RETENTION SYSTEM
+
+## 7.1. Objective
+
+Membangun sistem untuk membantu pengguna mempertahankan pengetahuan dalam jangka panjang.
+
+Pengguna tidak cukup hanya berhasil menjawab soal hari ini.
+
+TheaLearn harus membantu pengguna mengingat, mengakses kembali, dan menggunakan pengetahuan setelah interval waktu tertentu.
+
+## 7.2. Core Retention Principles
+
+Gunakan prinsip:
+
+- Retrieval practice.
+- Spaced repetition.
+- Interleaved practice.
+- Progressive review.
+- Forgetting-risk awareness.
+
+Sistem harus berorientasi pada per-konsep, bukan sekadar per-mata-pelajaran.
+
+Contohnya, pengguna bisa menguasai konsep A tetapi masih lemah pada konsep B dalam materi yang sama.
+
+Jangan memberikan jadwal review yang sama untuk semua konsep.
+
+## 7.3. Scheduling Algorithm Evaluation
+
+Evaluasi algoritma yang telah dikenal, terutama:
+
+- SM-2.
+- FSRS.
+
+Jangan langsung menciptakan algoritma scheduling dari nol.
+
+Bandingkan berdasarkan:
+
+- Data yang dibutuhkan.
+- Implementasi.
+- Stabilitas.
+- Fleksibilitas.
+- Kemudahan pengujian.
+- Kesesuaian untuk single-user local-first application.
+- Kemampuan mengatur review per-concept.
+- Kompatibilitas dengan sistem assessment yang ada.
+
+Pilih satu pendekatan utama berdasarkan alasan teknis.
+
+Apabila FSRS dipilih, gunakan implementasi yang dapat diverifikasi dan pastikan versi dependency serta lisensinya sesuai.
+
+Jangan mengklaim algoritma berjalan sesuai spesifikasi apabila implementasinya hanya meniru sebagian rumus.
+
+## 7.4. Per-Concept Review State
+
+Bangun review state yang dapat menyimpan informasi relevan.
+
+Secara konseptual:
+
+- Concept ID.
+- Last reviewed.
+- Next review.
+- Review interval.
+- Difficulty atau parameter algoritma.
+- Recall performance.
+- Review history.
+- Scheduling state.
+- State version.
+
+Gunakan data model yang sesuai dengan algoritma yang dipilih.
+
+Jangan membuat field generik yang tidak digunakan.
+
+## 7.5. Review Queue
+
+Bangun sistem review queue.
+
+Prioritas dapat dipengaruhi oleh:
+
+- Due date.
+- Forgetting risk.
+- Previous performance.
+- Review interval.
+- Importance atau learning objective.
+- Prerequisite dependencies.
+- Recent assessment evidence.
+
+Jangan menggunakan prioritas yang terlalu rumit jika belum didukung data.
+
+Urutkan review dengan aturan yang dapat dijelaskan.
+
+## 7.6. Multi-Format Retrieval
+
+Gunakan beragam format latihan.
+
+Contoh:
+
+- Flashcards.
+- Multiple choice.
+- Short answer.
+- Concept explanation.
+- Feynman-style recall.
+- Application question.
+- Problem solving.
+
+Setiap format harus menguji kemampuan yang sesuai.
+
+Contohnya, flashcard cocok untuk recall, tetapi tidak selalu cukup untuk membuktikan kemampuan transfer.
+
+Jangan menganggap semua jawaban benar memiliki bobot pembelajaran yang sama.
+
+## 7.7. Interleaved Practice
+
+Sistem harus dapat mencampurkan konsep yang saling berkaitan ketika hal tersebut memiliki nilai pedagogis.
+
+Namun, hindari randomization tanpa tujuan.
+
+Gunakan Knowledge Graph untuk menentukan konsep yang:
+
+- Berhubungan.
+- Mudah tertukar.
+- Memiliki prasyarat sama.
+- Sering menyebabkan miskonsepsi.
+- Perlu dibedakan melalui latihan.
+
+Jangan mencampur topik yang tidak relevan hanya demi variasi.
+
+## 7.8. Retention and Mastery Separation
+
+P6 dan P7 harus memiliki tanggung jawab berbeda.
+
+P6 mengelola jadwal dan riwayat pengulangan.
+
+P7 mengelola interpretasi penguasaan konsep.
+
+Konsep yang dijadwalkan untuk review bukan otomatis berarti konsep tersebut tidak dikuasai.
+
+Konsep yang sudah jarang direview juga tidak otomatis berarti sudah mastered.
+
+Jangan menggunakan due date sebagai mastery score.
+
+## 7.9. Persistence
+
+Review history harus aman terhadap:
+
+- Refresh.
+- Restart aplikasi.
+- Perubahan versi data.
+- Regenerasi Study Guide.
+- Perubahan urutan Mind Map.
+- Perubahan nama konsep.
+
+Gunakan canonical concept IDs.
+
+Pastikan perubahan pada scheduling state tidak menyebabkan hilangnya riwayat review.
+
+## 7.10. P6 Acceptance Criteria
+
+- Scheduling algorithm sudah dievaluasi dan dipilih secara jelas.
+- Review state disimpan per konsep.
+- Review queue berjalan.
+- Review history persisten.
+- Berbagai format retrieval dapat diintegrasikan.
+- Interleaved practice menggunakan relasi pengetahuan yang relevan.
+- P4 dapat merekomendasikan scheduled review.
+- P6 tidak mengambil alih tanggung jawab P7.
+- Test mencakup scheduling, review outcome, date boundary, persistence, dan migration.
+
+---
+
+# 8. P7 — MASTERY ANALYTICS & LEARNER CONTROL
+
+## 8.1. Objective
+
+Membangun sistem yang dapat memperkirakan tingkat penguasaan pengguna terhadap setiap konsep berdasarkan bukti belajar.
+
+P7 bukan sekadar dashboard nilai.
+
+Tujuannya adalah membuat pengguna memahami:
+
+- Konsep yang sudah dikuasai.
+- Konsep yang masih lemah.
+- Konsep yang sering menimbulkan kesalahan.
+- Prasyarat yang menghambat kemajuan.
+- Perkembangan dari waktu ke waktu.
+- Seberapa kuat bukti yang mendukung estimasi sistem.
+
+## 8.2. Concept-Level Mastery Model
+
+Bangun mastery representation berbasis canonical concept IDs.
+
+Secara konseptual, mastery dapat mempertimbangkan:
+
+- Assessment performance.
+- Consistency.
+- Evidence count.
+- Evidence quality.
+- Recency.
+- Repeated errors.
+- Conceptual explanation.
+- Transfer performance.
+- Prerequisite strength.
+- Recall performance.
+
+Jangan membuat mastery sebagai satu angka yang dihasilkan AI tanpa perhitungan yang dapat dijelaskan.
+
+Gunakan scoring atau estimation model yang dapat diuji.
+
+Pisahkan setidaknya:
+
+**Estimated mastery:** estimasi kemampuan pengguna saat ini.
+
+**Confidence:** seberapa kuat bukti yang mendukung estimasi tersebut.
+
+**Evidence count:** jumlah bukti yang relevan.
+
+**Consistency:** kestabilan performa.
+
+**Trend:** perubahan performa dari waktu ke waktu.
+
+**Prerequisite status:** kondisi konsep prasyarat yang berkaitan.
+
+## 8.3. Mastery States
+
+Gunakan state yang dapat dipahami manusia.
+
+Contoh kategori:
+
+- Not evaluated.
+- Insufficient evidence.
+- Developing.
+- In progress.
+- Proficient.
+- Strongly demonstrated.
+
+Nama final boleh menyesuaikan desain produk.
+
+Namun, definisinya harus jelas.
+
+Jangan menetapkan state hanya berdasarkan satu kali menjawab benar.
+
+Setiap transisi mastery harus mempunyai dasar bukti.
+
+## 8.4. Evidence-Based Mastery Aggregation
+
+Bangun mekanisme agregasi bukti.
+
+Pertimbangkan bahwa berbagai aktivitas menghasilkan jenis evidence yang berbeda.
+
+Contoh:
+
+| Evidence | Capability Represented |
+|---|---|
+| Flashcard | Recall |
+| MCQ | Recognition and discrimination |
+| Short answer | Retrieval and articulation |
+| Feynman explanation | Conceptual understanding |
+| Guided application | Procedural execution |
+| Transfer challenge | Transfer capability |
+| Repeated assessment | Consistency |
+
+Jangan menganggap satu bentuk evidence membuktikan seluruh aspek pemahaman.
+
+Sistem dapat menampilkan beberapa dimensi kemampuan apabila diperlukan.
+
+## 8.5. Prerequisite Bottleneck Analysis
+
+Gunakan Knowledge Graph untuk menemukan hambatan pembelajaran.
+
+Contoh:
+
+Pengguna kesulitan memahami topik tingkat lanjut.
+
+Graph menunjukkan bahwa beberapa konsep prasyarat belum dikuasai.
+
+Sistem dapat menjelaskan bahwa kemajuan pada konsep tertentu kemungkinan terhambat oleh prasyarat yang belum kuat.
+
+Jangan menyatakan hubungan sebab-akibat secara berlebihan.
+
+Bedakan antara:
+
+- Observed weak prerequisite.
+- Possible learning bottleneck.
+- Confirmed dependency failure.
+
+## 8.6. Progress Over Time
+
+Simpan data historis yang diperlukan untuk melihat perkembangan.
+
+Analytics dapat mencakup:
+
+- Mastery progression.
+- Repeated error patterns.
+- Retention performance.
+- Strong concepts.
+- Weak concepts.
+- Prerequisite bottlenecks.
+- Assessment consistency.
+
+Jangan mengumpulkan data berlebihan yang tidak memberikan manfaat.
+
+Jangan menciptakan grafik hanya untuk dekorasi.
+
+Setiap visualisasi harus menjawab pertanyaan belajar tertentu.
+
+## 8.7. Explainable Mastery
+
+Setiap estimasi mastery harus dapat dijelaskan.
+
+Contoh:
+
+"Konsep ini berada pada tahap Developing karena kamu sudah mampu menyelesaikan beberapa soal dasar, tetapi masih mengalami kesulitan ketika konsep diterapkan pada konteks baru. Bukti transfer masih terbatas."
+
+Contoh tersebut hanya boleh ditampilkan apabila benar-benar didukung oleh learning evidence.
+
+Jangan membiarkan AI menciptakan narasi penguasaan yang tidak sesuai dengan riwayat pengguna.
+
+## 8.8. Learner Control
+
+Pengguna perlu memiliki kendali terhadap learning goals.
+
+Pertimbangkan kemampuan:
+
+- Menentukan target konsep.
+- Memprioritaskan topik.
+- Meminta reassessment.
+- Meninjau evidence.
+- Mengoreksi diagnosis yang dianggap tidak tepat.
+- Mengabaikan rekomendasi.
+- Melihat alasan suatu konsep dianggap belum dikuasai.
+
+Perubahan preferensi pengguna tidak boleh secara otomatis memalsukan mastery evidence.
+
+Pisahkan user preference dari system assessment.
+
+## 8.9. Gamification Separation
+
+XP, streak, badge, completion rate, dan jumlah aktivitas dapat digunakan sebagai engagement metrics.
+
+Namun, semuanya bukan bukti mastery.
+
+Jangan menggabungkan skor gamifikasi ke dalam mastery score tanpa justifikasi ilmiah dan teknis yang jelas.
+
+## 8.10. P7 Acceptance Criteria
+
+- Mastery direpresentasikan per konsep.
+- Mastery memiliki confidence dan supporting evidence.
+- Sistem membedakan insufficient evidence dari low mastery.
+- Estimasi berubah berdasarkan bukti yang relevan.
+- Histori perkembangan tersimpan.
+- Prerequisite analysis menggunakan Knowledge Graph.
+- Penjelasan mastery sesuai dengan data.
+- User dapat mengontrol learning goals dan melihat evidence.
+- XP dan streak tidak menjadi pengganti mastery.
+- P7 terintegrasi dengan P3, P4, P5, dan P6.
+
+---
+
+# 9. P8 — PLATFORM RELIABILITY & ENGINEERING HARDENING
+
+## 9.1. Objective
+
+P8 merupakan engineering workstream lintas fase.
+
+P8 bertujuan memastikan seluruh peningkatan P2–P7 tetap berjalan pada kondisi nyata, termasuk ketika:
+
+- Materi berukuran besar.
+- API provider mengalami error.
+- API key terbatas.
+- Storage hampir penuh.
+- Pengguna berpindah halaman.
+- Proses dibatalkan.
+- Browser direfresh.
+- Data harus dimigrasikan.
+- Beberapa proses berjalan bersamaan.
+
+P8 bukan fitur pembelajaran baru.
+
+Ini merupakan fondasi reliability agar TheaLearn dapat berkembang tanpa semakin rapuh.
+
+## 9.2. Storage Architecture Audit
+
+Audit seluruh mekanisme persistence.
+
+Periksa:
+
+- localStorage.
+- IndexedDB.
+- Cached AI responses.
+- Study Sets.
+- Learning history.
+- Assessment history.
+- Knowledge Graph data.
+- Study Guide data.
+- Mind Map state.
+- Review history.
+- Learner profile.
+- Temporary generation state.
+
+Cari:
+
+- Duplikasi data.
+- Unbounded cache.
+- Large object serialization.
+- Unnecessary writes.
+- Data inconsistency.
+- Quota errors.
+- Failed transactions.
+- Corrupted records.
+- Migration risks.
+- Unhandled persistence failures.
+
+**PENTING:**
+
+Repository ini sebelumnya telah memiliki indikasi modul seperti:
+
+- `storageQuota.ts`
+- `StorageManagerModal.tsx`
+
+Periksa kondisi aktualnya.
+
+Jangan membuat storage quota manager baru apabila mekanisme yang tersedia sudah dapat digunakan.
+
+Evaluasi, integrasikan, atau perbaiki implementasi yang ada.
+
+## 9.3. Data Lifecycle Management
+
+Pastikan sistem memiliki kebijakan data lifecycle yang masuk akal.
+
+Evaluasi:
+
+- Cache expiration.
+- Data cleanup.
+- Archive strategy.
+- Storage limits.
+- User deletion controls.
+- Backup/export.
+- Data recovery.
+- Migration.
+- Version compatibility.
+
+Jangan menghapus learning history secara otomatis tanpa kebijakan yang jelas.
+
+Jangan membuat cache menyimpan seluruh respons AI selamanya.
+
+Pastikan data penting dan data sementara dapat dibedakan.
+
+## 9.4. Migration and Backward Compatibility
+
+Setiap perubahan data schema P2–P7 harus mempertimbangkan data lama.
+
+Bangun atau perbaiki mekanisme:
+
+- Schema versioning.
+- Migration.
+- Default values.
+- Validation.
+- Recovery.
+- Rollback strategy apabila memungkinkan.
+
+Migration harus:
+
+1. Memeriksa versi data.
+2. Memvalidasi data sebelum transformasi.
+3. Menjalankan transformasi secara aman.
+4. Mempertahankan data yang dapat diselamatkan.
+5. Mencatat kegagalan.
+6. Tidak mengklaim berhasil apabila proses gagal sebagian.
+
+Uji migration terhadap contoh data dari versi sebelumnya.
+
+Jangan hanya menguji data kosong yang dibuat dari versi terbaru.
+
+## 9.5. AI Provider Orchestration
+
+Audit seluruh alur AI provider yang digunakan.
+
+Pertimbangkan implementasi existing seperti multi-provider routing, beberapa key slot, fallback, cooldown, streaming, dan cancellation.
+
+Namun, pastikan kondisi aktualnya terlebih dahulu.
+
+Periksa:
+
+- Provider selection.
+- API key availability.
+- Key rotation.
+- Cooldown.
+- Rate-limit handling.
+- Retry logic.
+- Fallback order.
+- Timeout behavior.
+- AbortController handling.
+- Concurrent requests.
+- Streaming lifecycle.
+- Partial responses.
+- Invalid JSON handling.
+- Response validation.
+- Token/cost tracking apabila tersedia.
+
+Sistem harus tetap memiliki perilaku yang dapat diprediksi ketika hanya satu atau dua API key yang tersedia.
+
+Jangan membuat seluruh aplikasi bergantung pada asumsi bahwa semua provider selalu aktif.
+
+## 9.6. AI Response Validation
+
+Semua AI response yang mengubah data terstruktur harus melewati validation layer.
+
+Periksa:
+
+- JSON schema.
+- Required fields.
+- Valid concept IDs.
+- Valid section IDs.
+- Valid evidence references.
+- Allowed enum values.
+- Confidence ranges.
+- Data size limits.
+- Duplicate identities.
+- Malformed relationships.
+
+Jangan langsung menyimpan output AI yang belum divalidasi ke canonical data store.
+
+Gunakan retry atau repair mechanism hanya jika sesuai.
+
+Jangan membuat retry tanpa batas.
+
+## 9.7. Concurrency and Cancellation
+
+Audit kemungkinan race conditions.
+
+Contoh:
+
+- Dua proses memperbarui Knowledge Graph bersamaan.
+- Study Guide diregenerasi saat pengguna sedang membaca.
+- Assessment tetap berjalan ketika pengguna membuka contextual learning.
+- Dua API response datang dalam urutan berbeda.
+- User membatalkan generation.
+- Request lama menimpa data terbaru.
+
+Gunakan mekanisme sesuai kebutuhan:
+
+- Request identity.
+- Cancellation token.
+- Version check.
+- Optimistic concurrency.
+- Transaction.
+- Stale response rejection.
+- Atomic persistence.
+
+Jangan membangun sistem concurrency yang berlebihan untuk proses yang sebenarnya berjalan serial.
+
+## 9.8. Performance
+
+Audit performa ketika ukuran data membesar.
+
+Periksa:
+
+- Large document ingestion.
+- Text segmentation.
+- Knowledge Graph rendering.
+- Large Mind Map.
+- Study Guide rendering.
+- Question bank processing.
+- State updates.
+- Storage operations.
+- Memory consumption.
+- Repeated AI requests.
+
+Prioritaskan:
+
+- Efficient data processing.
+- Incremental updates.
+- Memoization jika relevan.
+- Lazy loading jika relevan.
+- Virtualization untuk koleksi besar bila diperlukan.
+- Avoid unnecessary re-render.
+- Background processing yang tidak merusak state.
+
+Jangan melakukan optimasi berdasarkan dugaan tanpa pengukuran atau bukti yang cukup.
+
+## 9.9. Security
+
+Sebelum aplikasi digunakan secara lebih luas, audit:
+
+- API key exposure.
+- Secret management.
+- Input validation.
+- File upload validation.
+- HTML sanitization.
+- XSS risks.
+- Local data exposure.
+- Authentication apabila aplikasi menggunakan akun.
+- Authorization apabila ada data multi-user.
+- API abuse.
+- Rate limiting apabila backend mendukung deployment publik.
+- Error message leakage.
+- Untrusted AI output.
+
+Jangan mengasumsikan sistem local-first otomatis aman.
+
+Jangan memindahkan secret ke frontend.
+
+Periksa jalur deployment sebelum mengambil keputusan security architecture.
+
+Jangan menambahkan authentication yang tidak diperlukan oleh model penggunaan saat ini.
+
+## 9.10. Testing Infrastructure
+
+Tingkatkan testing secara menyeluruh.
+
+Gunakan testing stack yang sudah ada apabila memadai.
+
+Jangan mengganti seluruh testing framework hanya untuk preferensi pribadi.
+
+Minimal evaluasi:
+
+### Unit Tests
+
+- Concept identity.
+- Graph relationships.
+- Section mapping.
+- Coverage calculations.
+- Diagnosis classification.
+- Confidence validation.
+- Intervention selection.
+- Scheduling calculations.
+- Mastery aggregation.
+- Migration logic.
+
+### Integration Tests
+
+- Knowledge Graph ↔ Mind Map.
+- Knowledge Graph ↔ Study Guide.
+- Question ↔ Concept mapping.
+- Diagnosis ↔ Orchestrator.
+- Orchestrator ↔ Learning Activity.
+- Learning Activity ↔ Evidence.
+- Retention ↔ Review Queue.
+- Evidence ↔ Mastery.
+- Persistence ↔ Data Migration.
+
+### End-to-End Tests
+
+Skenario minimal:
+
+1. User memasukkan materi.
+2. Sistem membangun representasi pengetahuan.
+3. Study Guide dan Mind Map menampilkan konsep yang konsisten.
+4. User mengerjakan assessment.
+5. User menjawab salah.
+6. Sistem melakukan diagnosis.
+7. Sistem merekomendasikan intervensi.
+8. User mengakses aktivitas belajar yang relevan.
+9. Aktivitas menghasilkan learning evidence.
+10. Mastery diperbarui berdasarkan evidence.
+11. Review dijadwalkan jika diperlukan.
+12. User refresh atau restart aplikasi.
+13. Data tetap konsisten.
+
+Tambahkan skenario kegagalan:
+
+- AI provider gagal.
+- Generation timeout.
+- Invalid model output.
+- Storage quota exceeded.
+- Partial source processing.
+- Missing concept mapping.
+- Stale graph.
+- Failed migration.
+- Cancelled request.
+
+## 9.11. P8 Acceptance Criteria
+
+- Storage architecture telah diaudit.
+- Existing quota management tetap digunakan atau diperbaiki.
+- Data migration dapat diuji.
+- Provider fallback berfungsi.
+- AI output divalidasi sebelum disimpan.
+- Cancellation dan concurrency ditangani sesuai kebutuhan.
+- Aplikasi tetap stabil ketika sebagian provider gagal.
+- Performance bottlenecks utama telah dievaluasi.
+- Security issues yang relevan telah ditangani atau didokumentasikan.
+- Testing mencakup unit, integration, dan end-to-end sesuai kemampuan repository.
+
+---
+
+# 10. CROSS-PHASE ARCHITECTURE CONTRACT
+
+P2–P8 tidak boleh berkembang menjadi tujuh sistem terpisah yang masing-masing memiliki database, identitas konsep, atau mekanisme penilaiannya sendiri.
+
+Pastikan batas tanggung jawab tetap jelas.
+
+Gunakan arsitektur konseptual berikut sebagai acuan:
+
+| System | Primary Responsibility |
+|---|---|
+| P2 Knowledge Architecture | Menyimpan dan menghubungkan struktur pengetahuan |
+| P3 Learning Diagnosis | Mengidentifikasi kemungkinan penyebab kesulitan |
+| P4 Adaptive Orchestrator | Menentukan intervensi pembelajaran berikutnya |
+| P5 Active Learning | Menjalankan aktivitas belajar dan menghasilkan evidence |
+| P6 Retention System | Mengelola pengulangan dan jadwal review |
+| P7 Mastery Analytics | Mengestimasi penguasaan konsep berdasarkan evidence |
+| P8 Engineering Reliability | Menjaga keandalan seluruh sistem |
+
+## 10.1. Concept Identity Is Shared
+
+Seluruh sistem harus merujuk canonical concept IDs.
+
+Jangan membuat:
+
+- Diagnosis concept ID sendiri.
+- Retention concept ID sendiri.
+- Mastery concept ID sendiri.
+- Activity concept ID yang tidak dapat ditautkan ke canonical concept.
+
+Sistem boleh memiliki record atau entity sendiri, tetapi seluruhnya harus dapat ditelusuri menuju canonical concept.
+
+## 10.2. Evidence as a Shared Foundation
+
+Buat atau gunakan evidence infrastructure yang konsisten jika belum tersedia.
+
+Sumber evidence dapat berasal dari:
+
+- Assessment.
+- Feynman explanation.
+- Guided application.
+- Flashcards.
+- Short-answer response.
+- Transfer challenge.
+- Diagnostic interaction.
+
+Evidence harus dapat menjelaskan:
+
+- Apa yang diamati.
+- Konsep yang berkaitan.
+- Aktivitas asal.
+- Waktu kejadian.
+- Hasil evaluasi.
+- Reliability atau confidence jika relevan.
+
+Hindari menyimpan satu event yang sama secara berkali-kali dalam beberapa sistem tanpa kebutuhan.
+
+P3 dapat menggunakan evidence untuk diagnosis.
+
+P6 dapat menggunakan performa retrieval untuk scheduling.
+
+P7 dapat mengagregasikan evidence untuk mastery.
+
+P4 dapat menggunakan ringkasan kondisi yang relevan untuk membuat keputusan.
+
+## 10.3. Separation of Concerns
+
+Pastikan:
+
+- Diagnosis tidak sama dengan mastery.
+- Recommendation tidak sama dengan execution.
+- Activity completion tidak sama dengan learning success.
+- Review scheduling tidak sama dengan mastery.
+- Mind Map tidak sama dengan canonical Knowledge Graph.
+- Study Guide bukan salinan mentah seluruh source document.
+- Gamification bukan learning evidence utama.
+
+## 10.4. Data Contracts
+
+Sebelum mengimplementasikan integrasi besar, dokumentasikan kontrak data.
+
+Pastikan setiap modul memahami:
+
+- Input.
+- Output.
+- Entity ownership.
+- Validation.
+- Error handling.
+- Persistence.
+- Versioning.
+- Dependency.
+
+Hindari circular dependencies dan service yang saling memanggil secara tidak terkendali.
+
+---
+
+# 11. IMPLEMENTATION SEQUENCE
+
+Kerjakan fase secara berurutan berdasarkan dependensi.
+
+Urutan utama:
+
+1. Documentation and repository baseline.
+2. P2 — Knowledge Architecture.
+3. P3 — Learning Diagnosis.
+4. P4 — Adaptive Learning Orchestrator.
+5. P5 — Integrated Active Learning.
+6. P6 — Knowledge Retention.
+7. P7 — Mastery Analytics.
+8. P8 — Engineering Reliability hardening.
+
+P8 merupakan workstream lintas fase dan boleh dimulai lebih awal apabila audit menemukan risiko kritis.
+
+Contoh:
+
+Jika terdapat data corruption risk, API key exposure, atau migration issue yang dapat merusak data pengguna, tangani sebelum melanjutkan fitur baru.
+
+Jangan menunda perbaikan kritis hanya karena urutan roadmap.
+
+## 11.1. Phase Gate
+
+Setiap fase wajib melewati empat tahap:
+
+**A. Planning**
+
+Tentukan tugas dan perubahan yang diperlukan.
+
+**B. Implementation**
+
+Lakukan perubahan secara incremental.
+
+**C. Verification**
+
+Jalankan tes dan periksa integrasi.
+
+**D. Documentation**
+
+Perbarui plan, progress journal, dan dokumentasi teknis.
+
+Jangan berpindah ke fase berikutnya dengan menyembunyikan kegagalan fase sebelumnya.
+
+Jika terdapat blocker yang benar-benar menghalangi fase selanjutnya, dokumentasikan dan jelaskan.
+
+Jika kegagalan hanya memengaruhi sebagian fitur, lanjutkan bagian lain yang tidak terdampak apabila aman.
+
+## 11.2. Scope Discipline
+
+Jangan mengerjakan seluruh roadmap melalui satu perubahan besar yang sulit diverifikasi.
+
+Pecah pekerjaan menjadi logical tasks.
+
+Setiap task harus memiliki perubahan yang dapat ditinjau dan diuji.
+
+Jangan:
+
+- Melakukan rewrite seluruh aplikasi tanpa alasan kuat.
+- Mengganti framework tanpa kebutuhan.
+- Menambahkan dependency hanya untuk menghindari implementasi sederhana.
+- Membuat duplicate service.
+- Membuat duplicate data store.
+- Menghapus fitur existing karena dianggap tidak cocok tanpa analisis.
+- Mengubah desain visual secara luas tanpa kaitan dengan fase terkait.
+- Menambahkan fitur yang tidak tercantum dalam scope.
+- Mengorbankan backward compatibility demi implementasi cepat.
+
+Jika menemukan kebutuhan teknis di luar scope, catat sebagai deferred item dan jangan langsung mengerjakannya kecuali diperlukan untuk mencegah kerusakan atau blocker.
+
+---
+
+# 12. PRODUCT EXPERIENCE AND UI GUIDELINES
+
+P2–P8 juga dapat memerlukan perubahan UI.
+
+Namun, UI harus mengikuti kebutuhan sistem, bukan menjadi tujuan utama yang mengalihkan pekerjaan.
+
+Pertahankan identitas visual TheaLearn yang sudah ada sejauh masih layak.
+
+Jangan melakukan redesign menyeluruh.
+
+Prioritaskan:
+
+- Clear information hierarchy.
+- Contextual navigation.
+- Minimal cognitive overhead.
+- Clear learning feedback.
+- Explainable recommendations.
+- Easy access to relevant concepts.
+- Consistent interaction patterns.
+- Responsive layout.
+- Accessible controls.
+- Meaningful loading, error, empty, and partial states.
+
+Jangan menampilkan angka mastery, confidence, coverage, atau diagnosis yang tidak memiliki definisi dan evidence.
+
+Hindari dashboard yang penuh metrik tanpa fungsi keputusan.
+
+Perhatikan bahwa pengguna terutama menggunakan TheaLearn untuk assessment dan quiz. Fitur pembelajaran tambahan harus muncul sebagai dukungan yang relevan terhadap aktivitas utama tersebut.
+
+---
+
+# 13. REGRESSION PROTECTION
+
+Seluruh implementasi P2–P8 wajib menjaga kemampuan yang sudah ada.
+
+Lakukan regression test terhadap:
+
+- Project creation.
+- Material ingestion.
+- Existing Study Sets.
+- Quiz generation.
+- Assessment navigation.
+- Answer submission.
+- Scoring.
+- Question flags.
+- Question filtering.
+- Question history.
+- Source references.
+- Lihat Asal Soal / contextual learning recovery.
+- Study Guide.
+- Mind Map.
+- Knowledge Graph.
+- AI provider routing.
+- Streaming.
+- Cancellation.
+- Storage management.
+- Existing local-first persistence.
+
+Jangan menganggap fitur tetap bekerja hanya karena aplikasinya berhasil melakukan build.
+
+Build success bukan bukti bahwa seluruh behavior benar.
+
+---
+
+# 14. DEFINITION OF DONE
+
+Pekerjaan P2–P8 dianggap berhasil hanya apabila seluruh hal berikut sudah diperiksa.
+
+## Architecture
+
+- Setiap sistem memiliki tanggung jawab yang jelas.
+- Tidak ada duplicate canonical knowledge system.
+- Shared IDs dan data contracts konsisten.
+- Integrasi lintas fase tidak menciptakan circular dependencies yang tidak perlu.
+
+## Functionality
+
+- Fitur yang diimplementasikan bekerja pada alur pengguna sebenarnya.
+- Error dan partial states ditangani.
+- Data dapat ditelusuri.
+- User state tetap konsisten.
+
+## Quality
+
+- Unit tests relevan lulus.
+- Integration tests relevan lulus.
+- Regression tests dijalankan.
+- Type checking dan linting dijalankan apabila tersedia.
+- Build berhasil apabila environment mendukungnya.
+
+## Data Safety
+
+- Perubahan schema memiliki migration strategy.
+- Existing user data tidak dibuang secara sembarangan.
+- Persistence diuji.
+- Failed operations tidak dilaporkan sebagai successful operations.
+
+## Documentation
+
+- Execution plan diperbarui.
+- Progress journal diperbarui.
+- Architecture decision dicatat.
+- Data contracts didokumentasikan.
+- Known limitations dijelaskan.
+- Task status sesuai bukti aktual.
+
+Jangan menyatakan seluruh P2–P8 selesai apabila sebagian task belum dikerjakan atau belum diuji.
+
+Laporkan dengan jujur.
+
+---
+
+# 15. FINAL EXECUTION REPORT
+
+Setelah seluruh pekerjaan yang dapat diselesaikan selesai, berikan laporan akhir terstruktur.
+
+Format:
+
+## A. Overall Summary
+
+- Fase yang selesai.
+- Fase yang sebagian selesai.
+- Fase yang belum dikerjakan.
+- Blocker yang masih ada.
+
+## B. Implementation Summary
+
+Untuk setiap P2–P8:
+
+- Objectives.
+- Implemented components.
+- Important architectural decisions.
+- Main changes.
+- Relevant files.
+
+## C. Architecture Changes
+
+Jelaskan perubahan arsitektur secara manusiawi dan teknis.
+
+Jelaskan bagaimana:
+
+- Knowledge Architecture.
+- Learning Diagnosis.
+- Adaptive Orchestrator.
+- Active Learning.
+- Retention.
+- Mastery Analytics.
+- Reliability.
+
+sekarang saling terhubung.
+
+## D. Testing Report
+
+Cantumkan:
+
+- Test commands.
+- Number of passed tests.
+- Number of failed tests.
+- Build result.
+- Type-check result.
+- Known test limitations.
+
+Jangan mengarang angka atau hasil tes.
+
+## E. Data Migration and Compatibility
+
+Jelaskan:
+
+- Schema changes.
+- Migration performed.
+- Compatibility status.
+- Known risks.
+- Recovery considerations.
+
+## F. Remaining Work
+
+Tuliskan seluruh task yang belum selesai menggunakan task ID dari execution plan.
+
+## G. Recovery Status
+
+Pastikan `P2-P8_PROGRESS.md` berisi titik terakhir yang benar-benar diverifikasi.
+
+Sertakan tindakan spesifik yang harus dilakukan ketika pekerjaan dilanjutkan.
+
+---
+
+# 16. FINAL INSTRUCTIONS
+
+Mulai sekarang.
+
+**LANGKAH PERTAMA WAJIB: BUAT DAN SIMPAN `P2-P8_EXECUTION_PLAN.md` DAN `P2-P8_PROGRESS.md` SEBELUM MENYENTUH KODE.**
+
+Jangan melewatkan tahap dokumentasi ini.
+
+Setelah kedua dokumen awal tersimpan:
+
+1. Audit repository.
+2. Buat architecture baseline.
+3. Perbarui execution plan berdasarkan kondisi kode yang sebenarnya.
+4. Mulai implementasi P2.
+5. Lanjutkan secara berurutan hingga P7.
+6. Kerjakan P8 sebagai engineering workstream lintas fase dan tangani risiko kritis sedini mungkin.
+7. Perbarui progress journal secara berkala.
+8. Jalankan pengujian pada setiap fase.
+9. Pertahankan seluruh fitur existing yang masih valid.
+10. Berikan final execution report berdasarkan hasil nyata.
+
+**JANGAN HANYA MENULIS RENCANA DAN BERHENTI.**
+
+Dokumentasikan rencana terlebih dahulu, kemudian lanjutkan implementasi.
+
+**JANGAN JUGA TERBURU-BURU MENULIS KODE SEBELUM MEMAHAMI ARSITEKTUR.**
+
+Keseimbangan yang dicari adalah: rencana tersimpan sejak awal, implementasi berjalan bertahap, perubahan dapat diverifikasi, dan pekerjaan dapat dipulihkan kapan saja.
+
+Prioritas tertinggi bukan jumlah file yang diubah atau banyaknya fitur yang ditambahkan.
+
+Prioritas tertinggi adalah menjadikan TheaLearn sebuah sistem pembelajaran yang benar-benar terintegrasi, adaptif, dapat dipercaya, dan tahan terhadap pertumbuhan kompleksitas produk.

@@ -8,8 +8,15 @@ import {
   StorageInventorySummary,
 } from '../utils/storageQuota';
 import { deleteBlobByHash, purgeOrphanedBlobs } from '../utils/nativeBinaryStore';
+import {
+  clearExpiredCaches,
+  clearLastStorageError,
+  getLastStorageError,
+  StorageErrorEvent,
+} from '../utils/storage';
 import { StudySet, UiLanguage } from '../types';
 import {
+  AlertTriangle,
   HardDrive,
   ShieldCheck,
   ShieldAlert,
@@ -42,6 +49,9 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [confirmDeleteHash, setConfirmDeleteHash] = useState<string | null>(null);
+  const [storageError, setStorageError] = useState<StorageErrorEvent | null>(() =>
+    getLastStorageError()
+  );
 
   const isId = uiLang === 'id';
 
@@ -52,6 +62,7 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
       setQuota(q);
       const inv = await getStorageInventory(allStudySets);
       setInventory(inv);
+      setStorageError(getLastStorageError());
     } finally {
       setIsLoading(false);
     }
@@ -62,6 +73,7 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
       refreshData();
       setActionNotice(null);
       setConfirmDeleteHash(null);
+      setStorageError(getLastStorageError());
     }
   }, [isOpen, allStudySets]);
 
@@ -133,6 +145,26 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
     }
   };
 
+  const handleClearTempCache = () => {
+    const { clearedKeys } = clearExpiredCaches({ forceModelCache: true });
+    clearLastStorageError();
+    setStorageError(null);
+    onStorageChanged?.();
+    if (clearedKeys.length > 0) {
+      setActionNotice(
+        isId
+          ? `Cache sementara dibersihkan (${clearedKeys.length} entri). Study Set dan riwayat belajar Anda tetap aman.`
+          : `Temporary cache cleared (${clearedKeys.length} entries). Your Study Sets and learning history were not deleted.`
+      );
+    } else {
+      setActionNotice(
+        isId
+          ? 'Tidak ada cache sementara yang perlu dibersihkan. Study Set dan riwayat belajar tetap aman.'
+          : 'No temporary cache to clear. Your Study Sets and learning history remain intact.'
+      );
+    }
+  };
+
   const orphanCount = inventory?.items.filter((i) => i.isOrphaned).length ?? 0;
 
   return (
@@ -177,6 +209,37 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
 
         {/* Content Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {storageError && (
+            <div className="rounded-lg bg-[#2A1718] border border-red-500/40 p-3 text-xs text-red-200 flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold text-red-100">
+                    {storageError.code === 'quota_exceeded'
+                      ? isId
+                        ? 'Kuota penyimpanan lokal penuh'
+                        : 'Local storage quota reached'
+                      : isId
+                      ? 'Terjadi kendala saat menyimpan data lokal'
+                      : 'Local storage write issue detected'}
+                  </div>
+                  <p className="text-red-200/80 mt-0.5">{storageError.message}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  clearLastStorageError();
+                  setStorageError(null);
+                }}
+                className="p-1 rounded text-red-300 hover:text-white hover:bg-red-500/20"
+                title={isId ? 'Tutup peringatan' : 'Dismiss warning'}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {actionNotice && (
             <div className="rounded-lg bg-[#17191C] border border-[#E8A838]/40 p-3 text-xs text-[#E8A838] flex items-center gap-2">
               <Sparkles className="w-4 h-4 shrink-0" />
@@ -219,16 +282,35 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
                 )}
               </div>
 
-              {!quota?.persisted && (
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={handleRequestPersist}
-                  className="px-3 py-1 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] font-semibold text-xs transition-colors"
+                  onClick={handleClearTempCache}
+                  className="px-3 py-1 rounded-lg bg-[#1E2025] hover:bg-[#272A30] border border-[#2F333B] text-[#D4D3CE] font-medium text-xs transition-colors"
+                  title={
+                    isId
+                      ? 'Hanya menghapus cache sementara (tidak menghapus Study Set atau riwayat belajar)'
+                      : 'Clears temporary cache only (does not delete Study Sets or learning history)'
+                  }
                 >
-                  {isId ? 'Kunci Anti-Hapus Browser' : 'Request Persistent Storage'}
+                  {isId ? 'Bersihkan Cache Sementara' : 'Clear Temporary Cache'}
                 </button>
-              )}
+                {!quota?.persisted && (
+                  <button
+                    type="button"
+                    onClick={handleRequestPersist}
+                    className="px-3 py-1 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] font-semibold text-xs transition-colors"
+                  >
+                    {isId ? 'Kunci Anti-Hapus Browser' : 'Request Persistent Storage'}
+                  </button>
+                )}
+              </div>
             </div>
+            <p className="text-[11px] text-[#94969C]">
+              {isId
+                ? 'Membersihkan cache sementara hanya menghapus daftar model yang kedaluwarsa; Study Set dan riwayat belajar tidak dihapus.'
+                : 'Clearing temporary cache only removes expired model listings; Study Sets and learning history are not deleted.'}
+            </p>
           </div>
 
           {/* Deduplication & Savings Summary */}

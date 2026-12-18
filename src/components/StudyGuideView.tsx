@@ -25,6 +25,10 @@ import { isAbortError } from '../utils/abort';
 import { determinant } from '../utils/matrixEngine';
 import { isRecoveryContextValidForSet, resolveStudyGuideFocus } from '../utils/learningRecovery';
 import {
+  computeKnowledgeCoverageReport,
+  resolveSectionIndexByIdOrFallback,
+} from '../utils/knowledgeArchitecture';
+import {
   AlertTriangle,
   ArrowLeft,
   BookOpen,
@@ -804,6 +808,61 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                   </div>
                 </div>
               )}
+              {(() => {
+                const coverage =
+                  studySet.knowledgeGraph && studySet.knowledgeGraph.nodes.length > 0
+                    ? computeKnowledgeCoverageReport(studySet)
+                    : null;
+                if (!coverage) return null;
+                const isPartial = coverage.status !== 'ready';
+                return (
+                  <div
+                    className={`rounded-xl border px-4 py-3 flex flex-wrap items-start justify-between gap-3 text-xs ${
+                      isPartial
+                        ? 'bg-[#17191C] border-[#E8A838]/40 text-[#D4D3CE]'
+                        : 'bg-[#17191C] border-[#34D399]/35 text-[#D4D3CE]'
+                    }`}
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 font-semibold text-[#F4F3EF]">
+                        {isPartial ? (
+                          <AlertTriangle className="w-3.5 h-3.5 text-[#E8A838] shrink-0" />
+                        ) : (
+                          <ShieldCheck className="w-3.5 h-3.5 text-[#34D399] shrink-0" />
+                        )}
+                        <span>
+                          {isPartial
+                            ? isId
+                              ? 'Status Cakupan Pengetahuan: Parsial'
+                              : 'Knowledge Coverage: Partial'
+                            : isId
+                            ? 'Status Cakupan Pengetahuan: Siap'
+                            : 'Knowledge Coverage: Ready'}
+                        </span>
+                      </div>
+                      {coverage.reasons.length > 0 && (
+                        <p className="text-[11px] text-[#94969C]">{coverage.reasons.slice(0, 2).join(' ')}</p>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums text-[#94969C] shrink-0">
+                      <span>
+                        {isId ? 'Konsep' : 'Concepts'}: {coverage.concept.covered}/{coverage.concept.total}
+                      </span>
+                      <span>
+                        {isId ? 'Tautan Guide' : 'Guide Links'}: {coverage.studyGuide.covered}/{coverage.studyGuide.total}
+                      </span>
+                      <span>
+                        {isId ? 'Bukti' : 'Evidence'}: {coverage.evidence.covered}/{coverage.evidence.total}
+                      </span>
+                      {coverage.staleSectionIds.length > 0 && (
+                        <span className="text-[#FDE68A]">
+                          {coverage.staleSectionIds.length} {isId ? 'perlu disegarkan' : 'stale'}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Executive Overview + Cross-Concept Bridges + Multi-Agent Check & Balance */}
               <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-6 space-y-4">
@@ -1060,6 +1119,15 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                           : ''
                       }`}
                     >
+                      {section.stale && (
+                        <div className="inline-flex items-center gap-1.5 rounded-md bg-[#241D0F] border border-[#E8A838]/45 px-2.5 py-1 text-[11px] text-[#FDE68A]">
+                          <AlertTriangle className="w-3 h-3 text-[#E8A838]" />
+                          <span>
+                            {isId ? 'Perlu disegarkan' : 'Needs refresh'}
+                            {section.staleReason ? ` — ${section.staleReason}` : ''}
+                          </span>
+                        </div>
+                      )}
                       {isFocusedSection && sectionFocus && (
                         <div className="rounded-lg bg-[#0E0F11] border border-[#E8A838]/45 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
@@ -1527,6 +1595,14 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
           onGenerateMindMap={onGenerateMindMap}
           onDrillConcept={onDrillMindMapNode}
           onNavigateToStudyGuideSection={handleNavigateToSection}
+          onNavigateToStudyGuideSectionId={(sectionId, fallbackIndex) => {
+            const resolved = resolveSectionIndexByIdOrFallback(
+              studySet.studyGuide,
+              sectionId,
+              fallbackIndex
+            );
+            if (resolved >= 0) handleNavigateToSection(resolved);
+          }}
           onOpenGrounding={onOpenGrounding}
         />
       )}

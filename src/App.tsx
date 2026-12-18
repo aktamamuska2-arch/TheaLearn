@@ -1,7 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ActiveConceptDrillContext,
+  ActiveLearningContext,
+  ActiveLearningPattern,
+  AdaptiveInterventionRecommendation,
   ApiKeySlot,
   ChecklistItemStatus,
   CoarenaModel,
@@ -9,9 +12,14 @@ import {
   ExamSession,
   FeedbackLogEntry,
   FeynmanSession,
+  FlashcardItem,
   GenerationTraceEvent,
   GroundingRequest,
   KnowledgeGraphData,
+  LearnerGoalPreferences,
+  LearningDiagnosisRecord,
+  LearningErrorCategory,
+  LearningEvidenceEvent,
   LikertLevel,
   MaterialItem,
   MindMapNode,
@@ -37,11 +45,14 @@ import { getDefaultIndicatorsForLikert } from './constants/variability';
 import { getQuestionFlagLabel } from './constants/questionFlags';
 import { inferMisconceptionTagsForMistake } from './constants/misconceptions';
 import {
+  evaluateExamAnswer,
   evaluateQuestionSubmission,
   findNextPendingQuestionIndex,
   formatCorrectAnswerSummary,
   formatUserAnswerSummary,
+  isExamAnswerComplete,
   isQuestionAnswered,
+  isQuestionCorrect,
   resetQuestionAnswer,
 } from './utils/questionHelpers';
 import {
@@ -126,6 +137,27 @@ import {
   OpenStudyGuideSectionPayload,
   QuestionLearningContextDrawer,
 } from './components/QuestionLearningContextDrawer';
+import { ActiveLearningDrawer } from './components/ActiveLearningDrawer';
+import {
+  resolveSectionIndexByIdOrFallback,
+  resolveSectionsForConcept,
+} from './utils/knowledgeArchitecture';
+import {
+  createAssessmentEvidence,
+  createFeynmanEvidence,
+  createFlashcardEvidence,
+} from './utils/learningEvidence';
+import {
+  applyDiagnosisOverride,
+  diagnoseLearningDifficulty,
+} from './utils/learningDiagnosis';
+import {
+  orchestrateNextIntervention,
+  recordInterventionFeedback,
+} from './utils/adaptiveOrchestrator';
+import { createActiveLearningContext } from './utils/activeLearning';
+import { computeAllConceptMastery } from './utils/masteryAnalytics';
+import { syncStudySetLearningState } from './utils/learningSync';
 import {
   buildContextualDrillRequestParams,
   ContextualDrillTarget,
@@ -212,6 +244,12 @@ export default function App() {
     useState<QuestionLearningContextRequest | null>(null);
   const [returnToContextAfterGrounding, setReturnToContextAfterGrounding] =
     useState<QuestionLearningContextRequest | null>(null);
+  const [activeLearningContext, setActiveLearningContext] =
+    useState<ActiveLearningContext | null>(null);
+  const [excludedInterventions, setExcludedInterventions] = useState<Record<string, string[]>>({});
+  const [dismissedInterventionKeys, setDismissedInterventionKeys] = useState<
+    Record<string, boolean>
+  >({});
   const [recoveryReturn, setRecoveryReturn] = useState<RecoveryReturnContext | null>(null);
   const [studyGuideFocus, setStudyGuideFocus] = useState<StudyGuideSectionFocus | null>(null);
   const [activeDrillContext, setActiveDrillContext] =
@@ -501,6 +539,7 @@ export default function App() {
   const clearRecoveryUiState = useCallback((forSetId?: string) => {
     setLearningContextRequest(null);
     setReturnToContextAfterGrounding(null);
+    setActiveLearningContext(null);
     setContextualDrillError(null);
     setDrillingConceptId(null);
     drillingConceptKeyRef.current = null;
@@ -509,6 +548,8 @@ export default function App() {
       setRecoveryReturn(null);
       setStudyGuideFocus(null);
       setActiveDrillContext(null);
+      setExcludedInterventions({});
+      setDismissedInterventionKeys({});
     } else {
       setRecoveryReturn((prev) => (prev?.studySetId === forSetId ? null : prev));
       setStudyGuideFocus((prev) => (prev?.studySetId === forSetId ? null : prev));
@@ -737,14 +778,143 @@ export default function App() {
   const handleSaveFeynmanSession = useCallback(
     (sessionKey: string, session: FeynmanSession) => {
       if (!activeSet) return;
-      updateSetById(activeSet.id, (prev) => ({
-        ...prev,
-        feynmanSessions: {
-          ...(prev.feynmanSessions || {}),
-          [sessionKey]: session,
-        },
-        updatedAt: Date.now(),
-      }));
+      const feynmanEvent = createFeynmanEvidence({ session });
+      updateSetById(activeSet.id, (prev) => {
+        const next: StudySet = {
+          ...prev,
+          feynmanSessions: {
+            ...(prev.feynmanSessions || {}),
+            [sessionKey]: session,
+          },
+          updatedAt: Date.now(),
+        };
+        return feynmanEvent ? syncStudySetLearningState(next, feynmanEvent) : next;
+      });
+    },
+    [activeSet, updateSetById]
+  );
+
+  const handleOpenStudyGuideSectionById = useCallback(
+    (sectionId: string, fallbackIndex?: number) => {
+      const targetSet =
+        studySetsRef.current.find((s) => s.id === activeSetIdRef.current) ?? activeSet;
+      const idx = resolveSectionIndexByIdOrFallback(
+        targetSet?.studyGuide,
+        sectionId,
+        fallbackIndex
+      );
+      if (idx >= 0) {
+        handleOpenStudyGuideSection(idx);
+      } else {
+        setActiveTab('study_guide');
+      }
+    },
+    [activeSet, handleOpenStudyGuideSection]
+  );
+
+  const handleLaunchActiveLearning = useCallback(
+    (
+      pattern: ActiveLearningPattern,
+      conceptId: string,
+      conceptLabel: string,
+      opts?: { questionId?: string; diagnosisId?: string; interventionId?: string }
+    ) => {
+      if (!activeSet) return;
+      const { context, startEvent } = createActiveLearningContext({
+        pattern,
+        conceptIds: conceptId ? [conceptId] : [],
+        conceptLabel: conceptLabel || (isId ? 'Konsep' : 'Concept'),
+        questionId: opts?.questionId,
+        diagnosisId: opts?.diagnosisId,
+        interventionId: opts?.interventionId,
+      });
+      setLearningContextRequest(null);
+      setActiveLearningContext(context);
+      updateSetById(activeSet.id, (prev) => syncStudySetLearningState(prev, startEvent));
+    },
+    [activeSet, isId, updateSetById]
+  );
+
+  const handleCompleteActiveLearning = useCallback(
+    (completedContext: ActiveLearningContext, event?: LearningEvidenceEvent) => {
+      if (!activeSet) return;
+      updateSetById(activeSet.id, (prev) => {
+        const existing = Array.isArray(prev.activeLearningSessions)
+          ? prev.activeLearningSessions
+          : [];
+        const updatedSessions = [
+          ...existing.filter((s) => s.sessionId !== completedContext.sessionId),
+          completedContext,
+        ].slice(-150);
+        const next: StudySet = {
+          ...prev,
+          activeLearningSessions: updatedSessions,
+          updatedAt: Date.now(),
+        };
+        return event ? syncStudySetLearningState(next, event) : next;
+      });
+      setActiveLearningContext(null);
+    },
+    [activeSet, updateSetById]
+  );
+
+  const handleAbandonActiveLearning = useCallback(
+    (abandonedContext: ActiveLearningContext, event: LearningEvidenceEvent) => {
+      if (!activeSet) return;
+      updateSetById(activeSet.id, (prev) => {
+        const existing = Array.isArray(prev.activeLearningSessions)
+          ? prev.activeLearningSessions
+          : [];
+        const updatedSessions = [
+          ...existing.filter((s) => s.sessionId !== abandonedContext.sessionId),
+          abandonedContext,
+        ].slice(-150);
+        const next: StudySet = {
+          ...prev,
+          activeLearningSessions: updatedSessions,
+          updatedAt: Date.now(),
+        };
+        return syncStudySetLearningState(next, event);
+      });
+      setActiveLearningContext(null);
+    },
+    [activeSet, updateSetById]
+  );
+
+  const handleOverrideDiagnosis = useCallback(
+    (diagnosisId: string, category: LearningErrorCategory, note?: string) => {
+      if (!activeSet) return;
+      const nowMs = Date.now();
+      updateSetById(activeSet.id, (prev) => {
+        const nextDiagnoses = (prev.diagnoses || []).map((d) =>
+          d.diagnosisId === diagnosisId ? applyDiagnosisOverride(d, { category, note }, nowMs) : d
+        );
+        const draft: StudySet = {
+          ...prev,
+          diagnoses: nextDiagnoses,
+          updatedAt: nowMs,
+        };
+        return {
+          ...draft,
+          masteryRecords: computeAllConceptMastery(draft, nowMs),
+        };
+      });
+    },
+    [activeSet, updateSetById]
+  );
+
+  const handleUpdateLearnerGoals = useCallback(
+    (goals: LearnerGoalPreferences) => {
+      updateActiveSet({ learnerGoals: goals });
+    },
+    [updateActiveSet]
+  );
+
+  const handleFlashcardReviewed = useCallback(
+    (card: FlashcardItem, outcome: 'learning' | 'known') => {
+      if (!activeSet) return;
+      const event = createFlashcardEvidence({ card, outcome });
+      updateSetById(activeSet.id, (prev) => syncStudySetLearningState(prev, event));
     },
     [activeSet, updateSetById]
   );
@@ -1950,21 +2120,57 @@ export default function App() {
           )
         : activeSet.knowledgeGraph;
 
-    updateActiveSet({
-      level: nextLevel,
-      xpPercent: nextXp,
-      masteryStars: nextStars,
-      barCompleted: finalBarCompleted,
-      barBaseTarget: baseTarget,
-      barRemedialAdded: finalRemedialAdded,
-      barChecklistStatuses: finalBarStatuses,
-      completedStarChecklists: nextCompletedStarsList,
-      mistakes: nextMistakes,
-      knowledgeGraph: nextKnowledgeGraph,
-      questions: activeSet.questions.map((q) =>
-        q.id === questionId ? updatedTargetQ : q
-      ),
+    const answeredAt = updatedTargetQ.answeredAt ?? Date.now();
+    const assessEv = createAssessmentEvidence({
+      question: updatedTargetQ,
+      isCorrect,
+      sourceType: activeDrillContext ? 'concept_drill' : 'smart_study',
+      recordedAt: answeredAt,
     });
+    const diagnosisRecord: LearningDiagnosisRecord | null = isCorrect
+      ? null
+      : diagnoseLearningDifficulty({
+          question: updatedTargetQ,
+          selectedOptionIndex: chosenIdxForMistake >= 0 ? chosenIdxForMistake : undefined,
+          userAnswerSummary: userAnsSummary,
+          expectedAnswerSummary: correctAnsSummary,
+          misconceptionTags: inferMisconceptionTagsForMistake({
+            question: updatedTargetQ,
+            chosenIndex: chosenIdxForMistake >= 0 ? chosenIdxForMistake : undefined,
+            userAnswerSummary: userAnsSummary,
+          }),
+          priorDiagnoses: activeSet.diagnoses,
+          priorEvidence: activeSet.learningEvidence,
+          knowledgeGraph: nextKnowledgeGraph,
+          masteryRecords: activeSet.masteryRecords,
+          feynmanSessions: Object.values(activeSet.feynmanSessions || {}),
+          recordedAt: answeredAt,
+        });
+
+    updateSetById(activeSet.id, (prev) =>
+      syncStudySetLearningState(
+        {
+          ...prev,
+          level: nextLevel,
+          xpPercent: nextXp,
+          masteryStars: nextStars,
+          barCompleted: finalBarCompleted,
+          barBaseTarget: baseTarget,
+          barRemedialAdded: finalRemedialAdded,
+          barChecklistStatuses: finalBarStatuses,
+          completedStarChecklists: nextCompletedStarsList,
+          mistakes: nextMistakes,
+          knowledgeGraph: nextKnowledgeGraph,
+          questions: prev.questions.map((q) =>
+            q.id === questionId ? updatedTargetQ : q
+          ),
+          updatedAt: answeredAt,
+        },
+        assessEv,
+        diagnosisRecord,
+        answeredAt
+      )
+    );
 
     // If wrong AND bar isn't resetting right now, silently generate paraphrased remedial question at end of bar
     if (!isCorrect && nextCompleted < totalInBar) {
@@ -2458,6 +2664,192 @@ export default function App() {
       ...(nextKg ? { knowledgeGraph: nextKg } : {}),
     });
   };
+
+  const handleInterventionFeedback = (
+    rec: AdaptiveInterventionRecommendation,
+    action: 'skipped' | 'dismissed' | 'alternative_requested',
+    scopeKey: string
+  ) => {
+    if (!activeSet) return;
+    updateSetById(activeSet.id, (prev) => ({
+      ...prev,
+      interventionHistory: recordInterventionFeedback(prev.interventionHistory, {
+        interventionId: rec.interventionId,
+        interventionType: rec.type,
+        conceptIds: rec.action.targetConceptIds,
+        action,
+      }),
+    }));
+    if (action === 'dismissed') {
+      setDismissedInterventionKeys((prev) => ({ ...prev, [scopeKey]: true }));
+    } else {
+      setExcludedInterventions((prev) => ({
+        ...prev,
+        [scopeKey]: Array.from(new Set([...(prev[scopeKey] || []), rec.interventionId])),
+      }));
+    }
+  };
+
+  const handleExecuteIntervention = (rec: AdaptiveInterventionRecommendation) => {
+    if (!activeSet) return;
+    updateSetById(activeSet.id, (prev) => ({
+      ...prev,
+      interventionHistory: recordInterventionFeedback(prev.interventionHistory, {
+        interventionId: rec.interventionId,
+        interventionType: rec.type,
+        conceptIds: rec.action.targetConceptIds,
+        action: 'accepted',
+      }),
+    }));
+
+    const targetConceptId = rec.action.targetConceptIds[0] || '';
+    const targetConceptLabel =
+      activeSet.knowledgeGraph?.nodes.find((n) => n.id === targetConceptId)?.label ||
+      (isId ? rec.action.labelId : rec.action.labelEn);
+
+    switch (rec.action.type) {
+      case 'prerequisite_review':
+      case 'study_guide_section': {
+        const directSecId = rec.action.targetSectionIds[0];
+        const mappedSecId =
+          directSecId ||
+          (targetConceptId
+            ? resolveSectionsForConcept(activeSet.studyGuide, targetConceptId)[0]?.sectionId
+            : undefined);
+        setLearningContextRequest(null);
+        if (mappedSecId) {
+          handleOpenStudyGuideSectionById(mappedSecId);
+        } else {
+          setActiveTab('study_guide');
+        }
+        break;
+      }
+      case 'explain_back':
+      case 'guided_application':
+      case 'conceptual_contrast':
+      case 'predict_and_explore':
+      case 'transfer_challenge': {
+        const pattern: ActiveLearningPattern =
+          rec.action.activityPattern || rec.action.type;
+        handleLaunchActiveLearning(pattern, targetConceptId, targetConceptLabel, {
+          questionId: rec.action.questionId,
+          diagnosisId: rec.diagnosisId,
+          interventionId: rec.interventionId,
+        });
+        break;
+      }
+      case 'retrieval_flashcard':
+      case 'scheduled_review': {
+        setLearningContextRequest(null);
+        setActiveTab('flashcards');
+        break;
+      }
+      case 'concept_drill': {
+        setLearningContextRequest(null);
+        if (targetConceptId) {
+          void launchConceptDrill(
+            { conceptId: targetConceptId, conceptLabel: targetConceptLabel },
+            { mappingSourceHint: 'contextual_drill', count: 3 }
+          );
+        } else {
+          showToast(
+            isId
+              ? 'Konsep target belum tersedia untuk latihan terfokus.'
+              : 'No target concept is available for a focused drill.',
+            'info'
+          );
+        }
+        break;
+      }
+      case 'source_grounding_check': {
+        const q =
+          (rec.action.questionId
+            ? activeSet.questions.find((item) => item.id === rec.action.questionId)
+            : undefined) || learningContextRequest?.question;
+        setLearningContextRequest(null);
+        handleOpenGrounding({
+          title:
+            targetConceptLabel ||
+            q?.question?.slice(0, 60) ||
+            (isId ? 'Sumber Materi' : 'Source Material'),
+          queryText: q?.question || targetConceptLabel,
+          conceptId: targetConceptId || undefined,
+          conceptLabel: targetConceptLabel || undefined,
+          targetConceptIds: rec.action.targetConceptIds,
+          evidenceIds: q?.evidenceIds,
+          sourceMaterialId: q?.sourceMaterialId,
+          sourcePageNumber: q?.sourcePageNumber,
+          sourceExcerpt: q?.sourceExcerpt,
+        });
+        break;
+      }
+    }
+  };
+
+  const activeSmartStudyQuestion = useMemo(() => {
+    if (!activeSet || activeSet.questions.length === 0) return null;
+    const idx = Math.min(questionIndexBySet[activeSet.id] ?? 0, activeSet.questions.length - 1);
+    return activeSet.questions[idx] ?? null;
+  }, [activeSet, questionIndexBySet]);
+
+  const smartStudyRecommendation = useMemo<AdaptiveInterventionRecommendation | null>(() => {
+    if (!activeSet || !activeSmartStudyQuestion || !isQuestionAnswered(activeSmartStudyQuestion)) {
+      return null;
+    }
+    const scopeKey = activeSmartStudyQuestion.id;
+    if (dismissedInterventionKeys[scopeKey]) return null;
+    const latestDiag = [...(activeSet.diagnoses || [])]
+      .reverse()
+      .find((d) => d.questionId === activeSmartStudyQuestion.id);
+    const result = orchestrateNextIntervention({
+      studySet: activeSet,
+      question: activeSmartStudyQuestion,
+      diagnosis: latestDiag ?? null,
+      wasCorrect: isQuestionCorrect(activeSmartStudyQuestion),
+      excludedInterventionIds: excludedInterventions[scopeKey] || [],
+    });
+    return result.primary;
+  }, [activeSet, activeSmartStudyQuestion, dismissedInterventionKeys, excludedInterventions]);
+
+  const contextDrawerQuestion = useMemo(() => {
+    if (!learningContextRequest || !activeSet || learningContextRequest.studySetId !== activeSet.id) {
+      return null;
+    }
+    return learningContextRequest.sourceMode === 'smart_study'
+      ? activeSet.questions.find((q) => q.id === learningContextRequest.question.id) ||
+          learningContextRequest.question
+      : learningContextRequest.question;
+  }, [activeSet, learningContextRequest]);
+
+  const contextDrawerDiagnosis = useMemo<LearningDiagnosisRecord | null>(() => {
+    if (!activeSet || !contextDrawerQuestion) return null;
+    return (
+      [...(activeSet.diagnoses || [])]
+        .reverse()
+        .find((d) => d.questionId === contextDrawerQuestion.id) ?? null
+    );
+  }, [activeSet, contextDrawerQuestion]);
+
+  const contextDrawerRecommendation = useMemo<AdaptiveInterventionRecommendation | null>(() => {
+    if (!activeSet || !contextDrawerQuestion) return null;
+    const scopeKey = `ctx:${contextDrawerQuestion.id}`;
+    if (dismissedInterventionKeys[scopeKey]) return null;
+    const answered = isQuestionAnswered(contextDrawerQuestion);
+    const result = orchestrateNextIntervention({
+      studySet: activeSet,
+      question: contextDrawerQuestion,
+      diagnosis: contextDrawerDiagnosis,
+      wasCorrect: answered ? isQuestionCorrect(contextDrawerQuestion) : undefined,
+      excludedInterventionIds: excludedInterventions[scopeKey] || [],
+    });
+    return result.primary;
+  }, [
+    activeSet,
+    contextDrawerQuestion,
+    contextDrawerDiagnosis,
+    dismissedInterventionKeys,
+    excludedInterventions,
+  ]);
 
   const handleAnalyzeMistakePatterns = async () => {
     if (!activeSet) return;
@@ -3433,6 +3825,13 @@ export default function App() {
                 }}
                 onDismissDrillBanner={() => setActiveDrillContext(null)}
                 onSaveFeynmanSession={handleSaveFeynmanSession}
+                adaptiveRecommendation={smartStudyRecommendation}
+                onAcceptIntervention={handleExecuteIntervention}
+                onInterventionFeedback={(rec, action) => {
+                  if (activeSmartStudyQuestion) {
+                    handleInterventionFeedback(rec, action, activeSmartStudyQuestion.id);
+                  }
+                }}
               />
             </div>
           )}
@@ -3464,9 +3863,33 @@ export default function App() {
                 onRotationNotice={(msg) => showToast(msg, 'info')}
                 onTraceEvent={appendTraceEvent}
                 onLiveThinking={setLiveThinkingText}
-                onSaveExamResult={(session) =>
-                  setExamHistory((prev) => [session, ...prev])
-                }
+                onSaveExamResult={(session) => {
+                  setExamHistory((prev) => [session, ...prev]);
+                  try {
+                    const recordedAt = session.completedAt ?? Date.now();
+                    const events: LearningEvidenceEvent[] = [];
+                    for (const q of session.questions) {
+                      const rawAns = session.answers[q.id];
+                      if (!isExamAnswerComplete(q, rawAns)) continue;
+                      events.push(
+                        createAssessmentEvidence({
+                          question: q,
+                          isCorrect: evaluateExamAnswer(q, rawAns),
+                          sourceType: 'test',
+                          sessionId: session.id,
+                          recordedAt,
+                        })
+                      );
+                    }
+                    if (events.length > 0) {
+                      updateSetById(session.studySetId, (prev) =>
+                        syncStudySetLearningState(prev, events, null, recordedAt)
+                      );
+                    }
+                  } catch {
+                    // Never block saving exam history if evidence sync fails
+                  }
+                }}
                 onRecordExamMistakes={handleRecordExamMistakes}
                 onSyncQuestionFlag={handleSyncQuestionFlagFromTest}
                 onOpenGrounding={handleOpenGrounding}
@@ -3606,6 +4029,41 @@ export default function App() {
                     isGenerating={isGenerating && generationTarget === 'flashcards'}
                     onGenerateFlashcards={handleGenerateFlashcards}
                     onUpdateFlashcards={(cards) => updateActiveSet({ flashcards: cards })}
+                    onFlashcardReviewed={handleFlashcardReviewed}
+                    onLaunchConceptReviewDrill={(conceptIds, label) => {
+                      const firstId = conceptIds[0];
+                      if (!firstId) return;
+                      void launchConceptDrill(
+                        { conceptId: firstId, conceptLabel: label },
+                        { mappingSourceHint: 'contextual_drill', count: 3 }
+                      );
+                    }}
+                    onLaunchConceptExplainBack={(conceptId) => {
+                      const label =
+                        activeSet.knowledgeGraph?.nodes.find((n) => n.id === conceptId)?.label ||
+                        conceptId;
+                      handleLaunchActiveLearning('explain_back', conceptId, label);
+                    }}
+                    onLaunchInterleavedReview={(conceptIds) => {
+                      const firstId = conceptIds[0];
+                      if (!firstId) return;
+                      const labels = conceptIds
+                        .map(
+                          (cid) =>
+                            activeSet.knowledgeGraph?.nodes.find((n) => n.id === cid)?.label || cid
+                        )
+                        .slice(0, 3);
+                      showToast(
+                        isId
+                          ? `Memulai review selang-seling: ${labels.join(' · ')}`
+                          : `Starting interleaved review: ${labels.join(' · ')}`,
+                        'info'
+                      );
+                      void launchConceptDrill(
+                        { conceptId: firstId, conceptLabel: labels[0] || firstId },
+                        { mappingSourceHint: 'contextual_drill', count: 4 }
+                      );
+                    }}
                   />
                 )}
 
@@ -3620,6 +4078,18 @@ export default function App() {
                     onToggleResolved={handleToggleMistakeResolved}
                     onRemoveMistake={handleRemoveMistake}
                     onOpenGrounding={handleOpenGrounding}
+                    onOverrideDiagnosis={handleOverrideDiagnosis}
+                    onUpdateLearnerGoals={handleUpdateLearnerGoals}
+                    onRequestConceptReassessment={(conceptId, conceptLabel) => {
+                      void launchConceptDrill(
+                        { conceptId, conceptLabel },
+                        { mappingSourceHint: 'contextual_drill', count: 3 }
+                      );
+                    }}
+                    onOpenStudyGuideSection={handleOpenStudyGuideSectionById}
+                    onLaunchActiveLearning={(pattern, conceptId, conceptLabel) => {
+                      handleLaunchActiveLearning(pattern, conceptId, conceptLabel);
+                    }}
                   />
                 )}
 
@@ -3718,8 +4188,43 @@ export default function App() {
                   void handleDrillConceptFromContext(target);
                 }}
                 onOpenSourceGrounding={handleOpenSourceFromContext}
+                diagnosis={contextDrawerDiagnosis}
+                recommendation={contextDrawerRecommendation}
+                onAcceptIntervention={handleExecuteIntervention}
+                onInterventionFeedback={(rec, action) => {
+                  handleInterventionFeedback(
+                    rec,
+                    action,
+                    `ctx:${learningContextRequest.question.id}`
+                  );
+                }}
               />
             )}
+          {activeLearningContext && activeSet && (
+            <ActiveLearningDrawer
+              key={`al-${activeLearningContext.sessionId}`}
+              context={activeLearningContext}
+              studySet={activeSet}
+              uiLang={uiLang}
+              slots={slots}
+              activeSlotIndex={activeSlotIndex}
+              selectedModel={selectedModel}
+              slotModelOverrides={slotModelOverrides}
+              onSlotsChange={syncSlots}
+              onActiveSlotChange={syncActiveSlot}
+              onRotationNotice={(msg) => showToast(msg, 'info')}
+              onSaveFeynmanSession={handleSaveFeynmanSession}
+              onComplete={handleCompleteActiveLearning}
+              onAbandon={handleAbandonActiveLearning}
+              onLaunchConceptDrill={(conceptId, conceptLabel) => {
+                setActiveLearningContext(null);
+                void launchConceptDrill(
+                  { conceptId, conceptLabel },
+                  { mappingSourceHint: 'contextual_drill', count: 3 }
+                );
+              }}
+            />
+          )}
           {groundingRequest && activeSet && (
             <SourceGroundingSplitDrawer
               key={`grounding-${activeSet.id}`}

@@ -7,16 +7,67 @@ import {
   ResearchProject,
   SlotModelOverrides,
   StudySet,
+  StudySetMigrationReport,
   UiLanguage,
 } from '../types';
 import { CATALOG_STUDY_SETS } from '../data/catalogSets';
 import { normalizeAuditSummary } from './questionAudit';
 import { compressGzip, decompressGzip } from './compression';
-import {
-  computeCanonicalMaterialFingerprint,
-  migrateKnowledgeGraphSchema,
-} from './knowledgeGraph';
+import { computeCanonicalMaterialFingerprint } from './knowledgeGraph';
+import { migrateStudySetSchema } from './schemaMigration';
 import { sanitizeCustomRateLimits } from './customRateLimiter';
+
+export interface StorageErrorEvent {
+  code: 'quota_exceeded' | 'idb_write_failed' | 'local_write_failed';
+  key: string;
+  message: string;
+  occurredAt: number;
+}
+
+const storageErrorListeners = new Set<(event: StorageErrorEvent) => void>();
+let lastStorageError: StorageErrorEvent | null = null;
+let lastMigrationReports: StudySetMigrationReport[] = [];
+
+function emitStorageError(event: StorageErrorEvent): void {
+  lastStorageError = event;
+  storageErrorListeners.forEach((cb) => {
+    try {
+      cb(event);
+    } catch {
+      // Listener errors should never break storage writes
+    }
+  });
+}
+
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { name?: string; code?: number };
+  return (
+    record.name === 'QuotaExceededError' ||
+    record.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    record.code === 22 ||
+    record.code === 1014
+  );
+}
+
+export function onStorageError(cb: (event: StorageErrorEvent) => void): () => void {
+  storageErrorListeners.add(cb);
+  return () => {
+    storageErrorListeners.delete(cb);
+  };
+}
+
+export function getLastStorageError(): StorageErrorEvent | null {
+  return lastStorageError;
+}
+
+export function clearLastStorageError(): void {
+  lastStorageError = null;
+}
+
+export function getLastMigrationReports(): StudySetMigrationReport[] {
+  return [...lastMigrationReports];
+}
 
 function normalizeQuestionListAudit(items: unknown): QuestionItem[] {
   if (!Array.isArray(items)) return [];
@@ -85,6 +136,12 @@ async function writeCompressedIdbNow(key: string, data: unknown): Promise<void> 
     });
   } catch (err) {
     console.warn(`Gagal menulis compressed IndexedDB untuk ${key}:`, err);
+    emitStorageError({
+      code: isQuotaExceededError(err) ? 'quota_exceeded' : 'idb_write_failed',
+      key,
+      message: err instanceof Error ? err.message : 'Gagal menulis data ke IndexedDB.',
+      occurredAt: Date.now(),
+    });
   }
 }
 
@@ -275,8 +332,13 @@ const MAX_LOCAL_CACHE_BYTES = 800_000;
 function safeWrite(key: string, value: unknown): void {
   try {
     localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // Ignore quota errors gracefully
+  } catch (err) {
+    emitStorageError({
+      code: isQuotaExceededError(err) ? 'quota_exceeded' : 'local_write_failed',
+      key,
+      message: err instanceof Error ? err.message : 'Gagal menyimpan data ke localStorage.',
+      occurredAt: Date.now(),
+    });
   }
 }
 
@@ -312,27 +374,33 @@ const VALID_SUBJECT_FOCUSES = new Set([
 ]);
 
 export function sanitizeLoadedStudySets(saved: StudySet[]): StudySet[] {
-  return saved.map((s) => {
-    const sanitizedKg = s.knowledgeGraph
-      ? migrateKnowledgeGraphSchema(s.knowledgeGraph, s)
-      : null;
+  const reports: StudySetMigrationReport[] = [];
+  const results: StudySet[] = [];
 
-    return {
-      ...s,
+  for (const s of saved) {
+    const migration = migrateStudySetSchema(s);
+    const { studySet: migrated, ...report } = migration;
+    reports.push(report);
+    if (!migrated) continue;
+
+    results.push({
+      ...migrated,
       subjectFocus:
-        s.subjectFocus && VALID_SUBJECT_FOCUSES.has(s.subjectFocus)
-          ? s.subjectFocus
+        migrated.subjectFocus && VALID_SUBJECT_FOCUSES.has(migrated.subjectFocus)
+          ? migrated.subjectFocus
           : 'general',
       explanationLanguage:
-        s.explanationLanguage === 'id' || s.explanationLanguage === 'en' || s.explanationLanguage === 'auto'
-          ? s.explanationLanguage
+        migrated.explanationLanguage === 'id' ||
+        migrated.explanationLanguage === 'en' ||
+        migrated.explanationLanguage === 'auto'
+          ? migrated.explanationLanguage
           : 'auto',
-      optionCount: s.optionCount === 5 ? 5 : 4,
-      mindMap: s.mindMap ?? null,
-      knowledgeGraph: sanitizedKg,
-      questions: normalizeQuestionListAudit(s.questions),
-      mistakes: Array.isArray(s.mistakes)
-        ? s.mistakes.map((m) =>
+      optionCount: migrated.optionCount === 5 ? 5 : 4,
+      mindMap: migrated.mindMap ?? null,
+      knowledgeGraph: migrated.knowledgeGraph ?? null,
+      questions: normalizeQuestionListAudit(migrated.questions),
+      mistakes: Array.isArray(migrated.mistakes)
+        ? migrated.mistakes.map((m) =>
             m?.question?.auditSummary
               ? {
                   ...m,
@@ -344,15 +412,30 @@ export function sanitizeLoadedStudySets(saved: StudySet[]): StudySet[] {
               : m
           )
         : [],
-      weakSpotAnalysis: s.weakSpotAnalysis ?? null,
-      barBaseTarget: typeof s.barBaseTarget === 'number' && s.barBaseTarget > 0 ? s.barBaseTarget : 20,
-      barCompleted: typeof s.barCompleted === 'number' ? s.barCompleted : 0,
-      barRemedialAdded: typeof s.barRemedialAdded === 'number' ? s.barRemedialAdded : 0,
-      barChecklistStatuses: s.barChecklistStatuses && typeof s.barChecklistStatuses === 'object' ? s.barChecklistStatuses : {},
-      completedStarChecklists: Array.isArray(s.completedStarChecklists) ? s.completedStarChecklists : [],
-      feynmanSessions: s.feynmanSessions && typeof s.feynmanSessions === 'object' ? s.feynmanSessions : {},
-    };
-  });
+      weakSpotAnalysis: migrated.weakSpotAnalysis ?? null,
+      barBaseTarget:
+        typeof migrated.barBaseTarget === 'number' && migrated.barBaseTarget > 0
+          ? migrated.barBaseTarget
+          : 20,
+      barCompleted: typeof migrated.barCompleted === 'number' ? migrated.barCompleted : 0,
+      barRemedialAdded:
+        typeof migrated.barRemedialAdded === 'number' ? migrated.barRemedialAdded : 0,
+      barChecklistStatuses:
+        migrated.barChecklistStatuses && typeof migrated.barChecklistStatuses === 'object'
+          ? migrated.barChecklistStatuses
+          : {},
+      completedStarChecklists: Array.isArray(migrated.completedStarChecklists)
+        ? migrated.completedStarChecklists
+        : [],
+      feynmanSessions:
+        migrated.feynmanSessions && typeof migrated.feynmanSessions === 'object'
+          ? migrated.feynmanSessions
+          : {},
+    });
+  }
+
+  lastMigrationReports = reports;
+  return results;
 }
 
 export function loadStudySets(): StudySet[] {
@@ -469,12 +552,101 @@ export function saveSelectedModel(modelId: string): void {
   safeWrite(KEYS.SELECTED_MODEL, modelId);
 }
 
+export const AVAILABLE_MODELS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+interface CachedModelsEnvelope {
+  cachedAt: number;
+  models: CoarenaModel[];
+}
+
 export function loadAvailableModels(): CoarenaModel[] {
-  return safeRead<CoarenaModel[]>(KEYS.AVAILABLE_MODELS, []);
+  const raw = safeRead<CoarenaModel[] | CachedModelsEnvelope | null>(KEYS.AVAILABLE_MODELS, null);
+  if (!raw) return [];
+  // Backward-compatible with legacy bare array format
+  if (Array.isArray(raw)) return raw;
+  if (
+    typeof raw === 'object' &&
+    typeof raw.cachedAt === 'number' &&
+    Array.isArray(raw.models)
+  ) {
+    if (Date.now() - raw.cachedAt > AVAILABLE_MODELS_CACHE_TTL_MS) {
+      return [];
+    }
+    return raw.models;
+  }
+  return [];
 }
 
 export function saveAvailableModels(models: CoarenaModel[]): void {
-  safeWrite(KEYS.AVAILABLE_MODELS, models);
+  const envelope: CachedModelsEnvelope = {
+    cachedAt: Date.now(),
+    models,
+  };
+  safeWrite(KEYS.AVAILABLE_MODELS, envelope);
+}
+
+/**
+ * Clears ONLY expired temporary caches (and malformed feedback log entries).
+ * NEVER removes STUDY_SETS, EXAM_HISTORY, RESEARCH_PROJECTS, or learningEvidence.
+ */
+export function clearExpiredCaches(options?: { forceModelCache?: boolean }): {
+  clearedKeys: string[];
+} {
+  const clearedKeys: string[] = [];
+  if (typeof localStorage === 'undefined') return { clearedKeys };
+
+  try {
+    const rawModels = localStorage.getItem(KEYS.AVAILABLE_MODELS);
+    if (rawModels !== null) {
+      let shouldRemove = options?.forceModelCache === true;
+      if (!shouldRemove) {
+        try {
+          const parsed = JSON.parse(rawModels) as unknown;
+          if (
+            parsed &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed) &&
+            typeof (parsed as CachedModelsEnvelope).cachedAt === 'number'
+          ) {
+            shouldRemove =
+              Date.now() - (parsed as CachedModelsEnvelope).cachedAt >
+              AVAILABLE_MODELS_CACHE_TTL_MS;
+          } else if (!Array.isArray(parsed)) {
+            shouldRemove = true;
+          }
+        } catch {
+          shouldRemove = true;
+        }
+      }
+      if (shouldRemove) {
+        localStorage.removeItem(KEYS.AVAILABLE_MODELS);
+        clearedKeys.push(KEYS.AVAILABLE_MODELS);
+      }
+    }
+  } catch {
+    // Ignore read/remove failures
+  }
+
+  try {
+    const rawLogs = localStorage.getItem(KEYS.FEEDBACK_LOGS);
+    if (rawLogs !== null) {
+      let malformed = false;
+      try {
+        const parsed = JSON.parse(rawLogs) as unknown;
+        if (!Array.isArray(parsed)) malformed = true;
+      } catch {
+        malformed = true;
+      }
+      if (malformed) {
+        localStorage.removeItem(KEYS.FEEDBACK_LOGS);
+        clearedKeys.push(KEYS.FEEDBACK_LOGS);
+      }
+    }
+  } catch {
+    // Ignore read/remove failures
+  }
+
+  return { clearedKeys };
 }
 
 export function loadUiLanguage(): UiLanguage {
