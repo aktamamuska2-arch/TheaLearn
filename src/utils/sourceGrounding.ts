@@ -1,11 +1,24 @@
 import { GroundingRequest, MaterialItem, StudySet } from '../types';
+import {
+  extractMaterialPages,
+  getKnownMaterialPageBounds,
+  matchExcerptAgainstText,
+} from './evidenceVerification';
 
 export interface ResolvedGroundingTarget {
   material: MaterialItem | null;
-  pageNumber: number;
+  pageNumber?: number;
+  displayFallbackPage: number;
   excerpt: string;
   highlightKeywords: string[];
-  confidence: 'explicit' | 'matched' | 'fallback';
+  groundingTier:
+    | 'explicit_page_verified'
+    | 'explicit_page_unverified'
+    | 'excerpt_page_matched'
+    | 'document_only'
+    | 'unresolved';
+  confidence: 'explicit' | 'matched' | 'inferred' | 'fallback' | 'unresolved';
+  verificationNote?: string;
 }
 
 const STOPWORDS = new Set([
@@ -69,26 +82,16 @@ function findBestSentenceExcerpt(blockText: string, keywords: string[]): string 
   return bestSentence.slice(0, 280);
 }
 
-function splitContentIntoPageSections(content: string): Array<{ pageNumber: number; text: string }> {
-  const markers = Array.from(
-    content.matchAll(/===\s*HALAMAN\s+(\d+)[^=]*===/gi)
-  );
-  if (markers.length === 0) {
-    return [{ pageNumber: 1, text: content }];
+function isValidPageForMaterial(mat: MaterialItem, pageNumber: number): boolean {
+  if (!Number.isFinite(pageNumber) || pageNumber < 1) return false;
+  const bounds = getKnownMaterialPageBounds(mat);
+  if (bounds.maxKnownPage !== null && pageNumber > bounds.maxKnownPage) {
+    return false;
   }
-
-  const sections: Array<{ pageNumber: number; text: string }> = [];
-  for (let i = 0; i < markers.length; i++) {
-    const m = markers[i];
-    const startIdx = (m.index ?? 0) + m[0].length;
-    const endIdx = i + 1 < markers.length ? (markers[i + 1].index ?? content.length) : content.length;
-    const pageNum = Number(m[1]) || i + 1;
-    sections.push({
-      pageNumber: pageNum,
-      text: content.slice(startIdx, endIdx).trim(),
-    });
+  if (bounds.explicitPageNumbers.size > 0 && !bounds.explicitPageNumbers.has(pageNumber)) {
+    return false;
   }
-  return sections;
+  return true;
 }
 
 export function resolveSourceGrounding(
@@ -106,114 +109,180 @@ export function resolveSourceGrounding(
   if (materials.length === 0) {
     return {
       material: null,
-      pageNumber: 1,
+      pageNumber: undefined,
+      displayFallbackPage: 1,
       excerpt: request.sourceExcerpt || '',
       highlightKeywords: keywords,
-      confidence: 'fallback',
+      groundingTier: 'unresolved',
+      confidence: 'unresolved',
+      verificationNote: 'Tidak ada materi sumber yang tersedia di Study Set.',
     };
   }
 
-  // 1. Explicit grounding match (e.g., AI recorded sourceMaterialId or sourcePageNumber)
-  if (request.sourceMaterialId) {
-    const explicitMat = materials.find((m) => m.id === request.sourceMaterialId);
-    if (explicitMat) {
-      const pageNum = Math.max(1, request.sourcePageNumber || 1);
-      const matchedPage = explicitMat.pageNotes?.find((p) => p.pageNumber === pageNum);
+  const explicitMat = request.sourceMaterialId
+    ? materials.find((m) => m.id === request.sourceMaterialId) || null
+    : null;
+
+  const hasExplicitPage =
+    typeof request.sourcePageNumber === 'number' &&
+    Number.isFinite(request.sourcePageNumber) &&
+    request.sourcePageNumber >= 1;
+  const requestedPage = hasExplicitPage ? Math.round(request.sourcePageNumber!) : undefined;
+
+  // 1. Explicit material + explicit page check (strictly validated; NEVER silently fabricate page 1)
+  if (explicitMat && requestedPage !== undefined) {
+    const pageValid = isValidPageForMaterial(explicitMat, requestedPage);
+    if (pageValid) {
+      const pages = extractMaterialPages(explicitMat);
+      const matchedPage = pages.find((p) => p.pageNumber === requestedPage);
+      const pageText = matchedPage?.combinedText || explicitMat.content || '';
+      const excerptCandidate = (request.sourceExcerpt || '').trim();
+      const excerptCheck = excerptCandidate
+        ? matchExcerptAgainstText(excerptCandidate, pageText)
+        : null;
+      const isVerified = Boolean(
+        !excerptCandidate ||
+          excerptCheck?.kind === 'exact_normalized' ||
+          excerptCheck?.kind === 'fuzzy_quote' ||
+          (matchedPage && keywords.some((kw) => pageText.toLowerCase().includes(kw)))
+      );
+
       const excerpt =
-        request.sourceExcerpt ||
-        (matchedPage
-          ? findBestSentenceExcerpt(
-              `${matchedPage.rawText} ${matchedPage.aiSummaryNote}`,
-              keywords
-            )
-          : findBestSentenceExcerpt(explicitMat.content, keywords));
+        excerptCandidate || findBestSentenceExcerpt(pageText, keywords);
 
       return {
         material: explicitMat,
-        pageNumber: pageNum,
+        pageNumber: requestedPage,
+        displayFallbackPage: requestedPage,
         excerpt,
         highlightKeywords: keywords,
-        confidence: 'explicit',
+        groundingTier: isVerified ? 'explicit_page_verified' : 'explicit_page_unverified',
+        confidence: isVerified ? 'explicit' : 'inferred',
+        verificationNote: isVerified
+          ? `Terverifikasi ke dokumen "${explicitMat.title}" Hal. ${requestedPage}.`
+          : `Halaman ${requestedPage} valid pada "${explicitMat.title}", namun kutipan tidak cocok verbatim.`,
       };
     }
   }
 
-  // 2. Score every page across all materials
-  let bestScore = -1;
-  let bestTarget: ResolvedGroundingTarget | null = null;
+  // 2. Excerpt / keyword search across explicitMat (if present) or all materials
+  const searchMaterials = explicitMat ? [explicitMat] : materials;
+  let bestMatch: {
+    material: MaterialItem;
+    pageNumber?: number;
+    hasExplicitMarker: boolean;
+    excerpt: string;
+    score: number;
+    excerptKind: 'exact_normalized' | 'fuzzy_quote' | 'paraphrase_support' | 'no_match';
+  } | null = null;
 
-  for (const mat of materials) {
-    // Prefer PDF/native binary materials slightly when scores tie
-    const nativeBonus = mat.hasNativeBinary ? 0.25 : 0;
+  for (const mat of searchMaterials) {
+    const pages = extractMaterialPages(mat);
+    const nativeBonus = mat.hasNativeBinary ? 0.15 : 0;
 
-    if (mat.pageNotes && mat.pageNotes.length > 0) {
-      for (const pn of mat.pageNotes) {
-        const haystack = `${pn.rawText || ''} ${pn.aiSummaryNote || ''} ${pn.scribbleTranscript || ''}`.toLowerCase();
-        let score = nativeBonus;
+    for (const pg of pages) {
+      const hay = `${pg.primaryText}\n${pg.supplementaryText}`.toLowerCase();
+      let score = nativeBonus;
+      let excerptKind: 'exact_normalized' | 'fuzzy_quote' | 'paraphrase_support' | 'no_match' =
+        'no_match';
 
-        if (request.sourceExcerpt && haystack.includes(request.sourceExcerpt.toLowerCase().slice(0, 48))) {
-          score += 12;
-        }
-        if (request.sourcePageNumber && pn.pageNumber === request.sourcePageNumber) {
-          score += 5;
-        }
-        for (const kw of keywords) {
-          if (haystack.includes(kw)) {
-            score += kw.length >= 7 ? 2 : 1;
-          }
-        }
+      if (request.sourceExcerpt?.trim()) {
+        const m = matchExcerptAgainstText(request.sourceExcerpt, pg.combinedText);
+        excerptKind = m.kind;
+        if (m.kind === 'exact_normalized') score += 16;
+        else if (m.kind === 'fuzzy_quote') score += 12;
+        else if (m.kind === 'paraphrase_support') score += 6;
+      }
 
-        if (score > bestScore) {
-          bestScore = score;
-          bestTarget = {
-            material: mat,
-            pageNumber: pn.pageNumber,
-            excerpt:
-              request.sourceExcerpt ||
-              findBestSentenceExcerpt(`${pn.rawText}\n${pn.aiSummaryNote}`, keywords),
-            highlightKeywords: keywords,
-            confidence: score >= 2 ? 'matched' : 'fallback',
-          };
+      if (requestedPage !== undefined && pg.pageNumber === requestedPage && pg.hasExplicitPageMarker) {
+        score += 4;
+      }
+
+      let kwHits = 0;
+      for (const kw of keywords) {
+        if (hay.includes(kw)) {
+          score += kw.length >= 7 ? 2 : 1;
+          kwHits++;
         }
       }
-    } else {
-      const sections = splitContentIntoPageSections(mat.content || '');
-      for (const sec of sections) {
-        const haystack = sec.text.toLowerCase();
-        let score = nativeBonus;
-        if (request.sourceExcerpt && haystack.includes(request.sourceExcerpt.toLowerCase().slice(0, 48))) {
-          score += 12;
-        }
-        if (request.sourcePageNumber && sec.pageNumber === request.sourcePageNumber) {
-          score += 5;
-        }
-        for (const kw of keywords) {
-          if (haystack.includes(kw)) {
-            score += kw.length >= 7 ? 2 : 1;
-          }
-        }
-        if (score > bestScore) {
-          bestScore = score;
-          bestTarget = {
-            material: mat,
-            pageNumber: sec.pageNumber,
-            excerpt: request.sourceExcerpt || findBestSentenceExcerpt(sec.text, keywords),
-            highlightKeywords: keywords,
-            confidence: score >= 2 ? 'matched' : 'fallback',
-          };
-        }
+
+      if (!bestMatch || score > bestMatch.score) {
+        bestMatch = {
+          material: mat,
+          pageNumber: pg.hasExplicitPageMarker ? pg.pageNumber : undefined,
+          hasExplicitMarker: pg.hasExplicitPageMarker,
+          excerpt:
+            request.sourceExcerpt?.trim() ||
+            (kwHits > 0 ? findBestSentenceExcerpt(pg.combinedText, keywords) : findBestSentenceExcerpt(pg.combinedText, [])),
+          score,
+          excerptKind,
+        };
       }
     }
   }
 
-  if (bestTarget) return bestTarget;
+  // Only claim 'matched' with an actual pageNumber if an explicit page marker exists and match is genuine
+  if (bestMatch && bestMatch.score >= 3) {
+    const hasSpecificPage = typeof bestMatch.pageNumber === 'number' && bestMatch.pageNumber >= 1;
+    if (
+      hasSpecificPage &&
+      (bestMatch.excerptKind === 'exact_normalized' ||
+        bestMatch.excerptKind === 'fuzzy_quote' ||
+        bestMatch.score >= 5)
+    ) {
+      return {
+        material: bestMatch.material,
+        pageNumber: bestMatch.pageNumber,
+        displayFallbackPage: bestMatch.pageNumber!,
+        excerpt: bestMatch.excerpt,
+        highlightKeywords: keywords,
+        groundingTier: 'excerpt_page_matched',
+        confidence: 'matched',
+        verificationNote: `Cocok ke "${bestMatch.material.title}" Hal. ${bestMatch.pageNumber}.`,
+      };
+    }
 
-  const firstMat = materials.find((m) => m.hasNativeBinary) || materials[0];
+    return {
+      material: bestMatch.material,
+      pageNumber: bestMatch.pageNumber,
+      displayFallbackPage: bestMatch.pageNumber || 1,
+      excerpt: bestMatch.excerpt,
+      highlightKeywords: keywords,
+      groundingTier: explicitMat || bestMatch.pageNumber === undefined ? 'document_only' : 'explicit_page_unverified',
+      confidence: explicitMat ? 'matched' : 'inferred',
+      verificationNote: hasSpecificPage
+        ? `Ditemukan relevansi lemah/parafrase pada "${bestMatch.material.title}" sekitar Hal. ${bestMatch.pageNumber}.`
+        : `Terhubung ke dokumen "${bestMatch.material.title}" (halaman tidak spesifik).`,
+    };
+  }
+
+  // 3. Document-only link (explicitMat existed without valid page or match) vs unresolved
+  if (explicitMat) {
+    return {
+      material: explicitMat,
+      pageNumber: undefined,
+      displayFallbackPage: 1,
+      excerpt:
+        request.sourceExcerpt ||
+        findBestSentenceExcerpt(explicitMat.content, keywords),
+      highlightKeywords: keywords,
+      groundingTier: 'document_only',
+      confidence: 'inferred',
+      verificationNote: requestedPage
+        ? `Halaman ${requestedPage} tidak ditemukan pada "${explicitMat.title}"; menampilkan dokumen terkait tanpa halaman spesifik.`
+        : `Terhubung ke dokumen "${explicitMat.title}" tanpa penanda halaman spesifik.`,
+    };
+  }
+
+  const firstMat = materials.find((m) => m.hasNativeBinary) || materials[0] || null;
   return {
     material: firstMat,
-    pageNumber: Math.max(1, request.sourcePageNumber || 1),
-    excerpt: request.sourceExcerpt || findBestSentenceExcerpt(firstMat.content, keywords),
+    pageNumber: undefined,
+    displayFallbackPage: 1,
+    excerpt: request.sourceExcerpt || '',
     highlightKeywords: keywords,
-    confidence: 'fallback',
+    groundingTier: 'unresolved',
+    confidence: 'unresolved',
+    verificationNote: 'Sumber halaman/kutipan spesifik tidak dapat diverifikasi secara deterministik.',
   };
 }

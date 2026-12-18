@@ -135,6 +135,13 @@ export function buildLearnerAdaptiveProfile(
   for (const q of answeredOrdered) {
     const cIds = q.targetConceptIds || [];
     if (cIds.length === 0) continue;
+    if (q.conceptMappingStatus === 'unmapped') continue;
+    if (
+      q.conceptMappingStatus === 'inferred' &&
+      (typeof q.conceptMappingConfidence !== 'number' || q.conceptMappingConfidence < 0.76)
+    ) {
+      continue;
+    }
     const ok = isQuestionCorrect(q);
     const ts = q.answeredAt || Date.now();
     for (const cid of cIds) {

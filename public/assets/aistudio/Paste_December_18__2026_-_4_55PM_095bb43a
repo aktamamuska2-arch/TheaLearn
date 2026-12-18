@@ -1,0 +1,770 @@
+# THEALEARN — P0 IMPLEMENTATION
+## Learning Integrity, Knowledge Graph Completeness & Evidence-Grounded Assessment
+
+**Repository:** https://github.com/aktamamuska2-arch/TheaLearn
+
+**Branch:** `main`
+
+**Project:** TheaLearn (Coarena Adaptive Study Studio)
+
+**Scope:** Priority 0 (P0), First Implementation Round.
+
+---
+
+# 1. YOUR ROLE
+
+Act as a Senior Software Architect, Learning Systems Engineer, Knowledge Graph Engineer, and Quality Assurance Engineer.
+
+You are working on an existing, functioning application. You are NOT starting a new project.
+
+Your task is to critically inspect the current repository, identify the actual implementation gaps, design the smallest robust architectural improvements, and implement them directly.
+
+You must understand the existing architecture before modifying anything.
+
+Do not blindly trust this prompt's file references or previous audit findings. Re-open the current source files, follow the actual execution paths, and verify whether each identified issue still exists. If an issue has already been fixed, do not implement it again.
+
+Your objective is to improve the integrity and reliability of TheaLearn's learning experience, not to maximize the number of changed files.
+
+**Do not merely produce an audit report or implementation plan. Complete the implementation, run the available quality checks, and report the actual results.**
+
+# 2. PRODUCT DIRECTION: DO NOT CHANGE THE IDENTITY
+
+TheaLearn is an evidence-backed adaptive assessment platform.
+
+Its primary learning activity is active assessment through quizzes and testing.
+
+Its supporting learning infrastructure includes:
+
+- Canonical Knowledge Graph.
+- Deep Study Guide and structured learning notes.
+- Interactive Mind Map.
+- Source Grounding.
+- Learner feedback and adaptive question generation.
+- AI-assisted assessment quality control.
+
+The fundamental learning cycle is:
+
+Material → Knowledge Representation → Assessment → Learner Response → Knowledge Reconciliation → Contextual Learning Support → Retesting.
+
+The user must be able to start answering questions immediately. Rich learning resources should support the assessment experience rather than force users into a passive video-course experience.
+
+**NON-NEGOTIABLE: Preserve the zero-wait question generation philosophy.**
+
+Never solve Knowledge Graph synchronization by forcing users to wait until every AI process has finished before seeing their first question.
+
+Keep the existing six-slot provider orchestration, streaming, failover, multi-agent auditing, local fallback, and other proven mechanisms wherever possible.
+
+Do not rewrite these systems unnecessarily.
+
+# 3. P0-A: COMPLETE SOURCE INGESTION AND SEGMENT PROCESSING
+
+## Problem
+
+Inspect:
+
+- `src/services/coarenaService.ts`
+- `src/utils/documentHierarchy.ts`
+- `src/utils/substanceFilter.ts`
+- `src/types.ts`
+- Material ingestion components and extractors.
+
+Pay particular attention to:
+
+`segmentAllMaterialsForArchitect()`
+
+The current implementation has a maximum of eight segments and, for massive documents, samples eight distributed windows instead of processing the entire source sequentially.
+
+Additionally, `generateKnowledgeGraph()` currently applies:
+
+`segmentAllMaterialsForArchitect(...).slice(0, 6)`
+
+This can discard additional segments.
+
+The segmenter also constructs its main text from `material.content`, while `MaterialItem` can contain supplementary `pageNotes` with:
+
+- `rawText`
+- `aiSummaryNote`
+- `scribbleTranscript`
+- `pageNumber`
+- `extractionMode`
+
+The existing hierarchical document system understands these page-level structures, but the large-document segmenting path does not consistently provide their full contents to AI extraction.
+
+The same segmenter is also used by Study Guide generation.
+
+## Required implementation
+
+Create a robust canonical source segmentation pipeline shared by Knowledge Graph and Study Guide processing.
+
+Requirements:
+
+1. Process the complete available learning source. Never silently discard the middle or final sections of a document because a fixed maximum segment count was reached.
+
+2. Preserve document structure:
+   - Material ID.
+   - Source title.
+   - Page number or page range.
+   - Section/chapter identity.
+   - Source block identity where available.
+   - Segment index.
+   - Segment content fingerprint.
+
+3. Include both primary extracted material and relevant supplementary page-level information.
+
+4. Handle PDF text, Vision extraction, handwritten notes, and OCR content without blindly duplicating identical information. Preserve the distinction between raw source text and AI-generated supplementary summaries.
+
+5. Use bounded concurrency and controlled token budgets. Do not send an entire massive textbook in a single model request.
+
+6. Use overlapping chunks where necessary to preserve context around segment boundaries, while preventing duplicate nodes and evidence during graph merging.
+
+7. Maintain a processing manifest recording:
+   - Total segments discovered.
+   - Segments successfully processed.
+   - Failed segments.
+   - Retried segments.
+   - Unresolved segments.
+   - Source pages represented.
+
+8. Retry failed segments individually when possible. Do not rerun the entire extraction pipeline for one failed chunk.
+
+9. Do not mark a partially processed document as fully processed.
+
+10. Preserve partial outputs when some provider requests fail, but clearly represent their incomplete status.
+
+Apply this to BOTH Knowledge Graph extraction and Study Guide generation.
+
+If the Study Guide author successfully generates sections from seven segments but fails on another segment, the resulting document must not silently present itself as a fully covered guide.
+
+It may still be displayed as a partial result, provided its status and missing coverage are explicit.
+
+# 4. P0-B: KNOWLEDGE GRAPH READINESS, FRESHNESS AND REUSABILITY
+
+Inspect:
+
+- `src/utils/knowledgeGraph.ts`
+- `src/services/coarenaService.ts`
+- `src/App.tsx`
+- `src/types.ts`
+
+Focus on:
+
+- `computeCanonicalMaterialFingerprint()`
+- `isKnowledgeGraphFresh()`
+- `generateKnowledgeGraph()`
+- `auditKnowledgeGraphCoverage()`
+- `ensureStudyGuideArchitect()`
+- `validateCrossArtifactConsistency()`
+
+## Problem 1: Source fingerprint is incomplete
+
+The current fingerprint considers material content and the number of page notes, but it does not fully incorporate the contents of individual page notes.
+
+A page note can change while its count remains the same.
+
+The fingerprint should reflect all relevant learning-source inputs.
+
+## Required implementation
+
+Create a deterministic source fingerprint that covers, where applicable:
+
+- Material identity and title.
+- Material source type.
+- Primary extracted content.
+- Page note content.
+- Page numbers.
+- OCR and Vision extraction data.
+- Handwritten transcription.
+- Supplementary AI summary notes.
+- Relevant study topic metadata.
+- Subject focus.
+- Learning language and other generation settings that materially affect the resulting knowledge representation.
+- Extraction pipeline/schema version.
+
+Avoid unnecessary fingerprint changes caused by timestamps or irrelevant presentation metadata.
+
+Preserve existing graph version migration and stable concept identities.
+
+## Problem 2: Freshness is not the same as completeness
+
+A graph can have a matching fingerprint but still have unresolved source chunks, incomplete evidence, or an unsuccessful coverage audit.
+
+Do not treat source freshness, structural validity, and pedagogical completeness as interchangeable.
+
+Implement clearly separated states for:
+
+1. Source freshness.
+2. Structural validity.
+3. Source extraction completeness.
+4. Evidence verification.
+5. Readiness for learning-system consumption.
+
+You may improve the existing status model or introduce a compatible readiness model.
+
+Do not unnecessarily invalidate a usable partial graph or create an endless regeneration loop when an upstream provider is unavailable.
+
+A partial graph must remain recoverable, explicitly marked, and eligible for targeted retry.
+
+However, a partial graph must never be represented as a fully verified and complete knowledge source.
+
+## Problem 3: Graph generation is coupled too tightly to Study Guide generation
+
+Inspect `ensureStudyGuideArchitect()`.
+
+Its early generation condition currently focuses primarily on Study Guide checklist and fingerprint state.
+
+The presence of an existing Study Guide must not prevent the system from detecting a missing or stale Knowledge Graph.
+
+Separate the responsibility of ensuring a canonical Knowledge Graph from the responsibility of generating or refreshing the Study Guide.
+
+A valid Study Guide must not cause a missing Knowledge Graph to be overlooked.
+
+The Knowledge Graph lifecycle should be independently orchestrated and reusable by all learning components.
+
+# 5. P0-C: ZERO-WAIT QUESTION RECONCILIATION
+
+This is one of the most important tasks in this round.
+
+Inspect:
+
+- `src/App.tsx`
+- `src/services/coarenaService.ts`
+- `src/utils/knowledgeGraph.ts`
+- `src/types.ts`
+- `src/components/SmartStudyView.tsx`
+- `src/components/TestView.tsx`
+
+Pay particular attention to:
+
+- `handleGenerateQuestions()`
+- `generateAdaptiveQuestions()`
+- `normalizeAiQuestionList()`
+- `ensureStudyGuideArchitect()`
+- `updateKnowledgeGraphMastery()`
+
+## Problem
+
+Question generation and Knowledge Graph creation currently run asynchronously.
+
+The first question batch can be generated before the Knowledge Graph becomes available.
+
+That is intentional for zero-wait UX.
+
+However, the resulting questions may have:
+
+- No `targetConceptIds`.
+- No prerequisite relationships.
+- No supporting evidence IDs.
+- No Study Guide section relationship.
+- No valid `graphVersion`.
+
+When the Knowledge Graph becomes available, existing questions must be reconciled.
+
+## Required implementation: Post-Generation Knowledge Reconciliation
+
+Implement a background reconciliation pipeline.
+
+Expected workflow:
+
+1. Start question generation immediately.
+2. Deliver the first available question batch without waiting for the graph.
+3. Independently build or refresh the canonical Knowledge Graph.
+4. Once a usable graph is available, identify previously generated questions that are unmapped or linked to an obsolete graph version.
+5. Reconcile their concept relationships using the canonical graph.
+6. Resolve associated prerequisites, supporting evidence, and Study Guide sections where sufficient information exists.
+7. Update the persisted questions without altering their original assessment content or user responses.
+8. Mark their graph version and mapping status appropriately.
+9. Re-run cross-artifact consistency validation.
+
+The process must be:
+
+- Asynchronous.
+- Idempotent.
+- Abort-aware.
+- Compatible with background prefetching.
+- Safe for concurrent question generation.
+- Safe when the active Study Set changes.
+
+### Critical data-preservation rules
+
+Never overwrite:
+
+- Question ID.
+- Question text.
+- Options.
+- Correct answer.
+- Solution steps.
+- User answer.
+- User correctness.
+- Answer timestamps.
+- User flags.
+- User ratings.
+- Existing mistake history.
+
+Only update the knowledge linkage and associated metadata that genuinely need reconciliation.
+
+If the user has already answered a question before reconciliation, the historical answer must not be lost or counted twice.
+
+Ensure that any graph mastery projection is updated idempotently or derived from existing answer history rather than blindly applying duplicate increments.
+
+Do not regrade a question just because its graph linkage changes.
+
+### Unresolved mapping
+
+If the system cannot confidently identify a concept:
+
+- Do not invent a concept relationship.
+- Preserve the question.
+- Mark it as unmapped or needing reconciliation.
+- Keep the source and question content accessible.
+- Do not silently treat an unresolved mapping as successful.
+
+# 6. P0-D: CONTEXTUAL SUBGRAPH RETRIEVAL AND EXACT CONCEPT TARGETING
+
+Inspect:
+
+- `buildKnowledgeGraphPromptContext()`
+- `generateSingleQuestionSubBatch()`
+- `normalizeAiQuestionList()`
+- `handleDrillMindMapNode()`
+- `src/components/MindMapView.tsx`
+
+## Problem 1: First-N node retrieval
+
+The current `buildKnowledgeGraphPromptContext()` uses `graph.nodes.slice(0, maxNodes)`.
+
+This is not sufficient for larger Knowledge Graphs.
+
+A question about a concept located near the end of a textbook might not receive its relevant concept node, even though that node exists in the canonical graph.
+
+## Required implementation
+
+Replace arbitrary first-N selection with contextual subgraph retrieval.
+
+The retrieval should support:
+
+- Explicit target concept IDs.
+- Target checklist items.
+- Target Study Guide section.
+- Relevant source segments.
+- Prerequisite ancestors.
+- Closely related semantic concepts.
+- Relevant evidence.
+- Relevant application concepts when needed.
+
+Prioritize the requested learning target and its immediate context.
+
+Keep prompt budgets controlled.
+
+The system should not send the entire graph to every agent.
+
+## Problem 2: Unreliable lexical matching
+
+The question normalization layer currently tries to match nodes through substring occurrences of:
+
+- Concept labels.
+- Canonical names.
+- Aliases.
+- Keywords.
+
+This is useful as a fallback, but it is not equivalent to an explicitly verified concept relationship.
+
+Implement mapping provenance and confidence.
+
+At minimum, distinguish:
+
+- `explicit`: exact valid canonical concept ID.
+- `resolved`: successfully resolved through the concept identity registry.
+- `inferred`: identified through semantic or heuristic matching.
+- `unmapped`: no sufficiently reliable relationship found.
+
+Design the corresponding type fields after inspecting the current data model.
+
+Do not allow weak lexical matches to masquerade as explicit mappings.
+
+Where confidence is insufficient, retain the question but mark the mapping as unresolved.
+
+Do not allow uncertain mappings to silently influence concept mastery.
+
+Maintain compatibility with older imported Study Sets.
+
+## Problem 3: Mind Map targeted drill
+
+When a user selects a Mind Map node and chooses to generate practice questions, the node ID must become an explicit learning target.
+
+The current approach of modifying `promptTopic` with the node label and description is insufficient as the sole targeting mechanism.
+
+Pass the canonical node ID through the complete question-generation pipeline.
+
+The generator must prioritize the selected node and may include its necessary prerequisites and associated evidence.
+
+Do not change the user's original study topic merely to simulate targeted practice.
+
+# 7. P0-E: SOURCE GROUNDING AND EVIDENCE VERIFICATION
+
+Inspect:
+
+- `src/utils/sourceGrounding.ts`
+- `src/components/SourceGroundingSplitDrawer.tsx`
+- `src/utils/knowledgeGraph.ts`
+- `src/services/coarenaService.ts`
+- `src/types.ts`
+
+This section is critical to TheaLearn's credibility.
+
+## Problem 1: Document association is not page verification
+
+A question may be associated with a single uploaded material, but that does not establish its exact page.
+
+Do not convert missing `sourcePageNumber` into page 1.
+
+Do not label a source as explicitly connected to a particular page merely because the document ID exists.
+
+Separate:
+
+1. Document association.
+2. Page identification.
+3. Excerpt matching.
+4. Exact quote verification.
+5. Inferred source relationship.
+
+Each level must have its own honest confidence/status representation.
+
+## Problem 2: Page-level grounding must be deterministic
+
+When resolving a source:
+
+- Verify that the requested material exists.
+- Verify that the requested page exists where page metadata is available.
+- Compare the source excerpt against the actual page text after safe text normalization.
+- Support small whitespace, punctuation, and formatting differences.
+- Handle equations and mathematical notation without naively comparing raw representations.
+- Search for a better page match when the exact location is missing.
+- Apply a reasonable match threshold.
+
+If no convincing match exists, return an unresolved/fallback result instead of pretending that the first page is correct.
+
+The UI must communicate whether the page was explicitly matched, textually matched, inferred, or not identified.
+
+## Problem 3: AI must not verify its own citations
+
+Inspect the evidence normalization logic in `validateKnowledgeGraphIntegrity()`.
+
+The current implementation can preserve an AI-provided `verificationStatus: verified` for direct evidence without deterministic comparison against the original source content.
+
+Change this.
+
+An LLM statement is not verification.
+
+Implement deterministic evidence checks:
+
+- Confirm the referenced material exists.
+- Confirm page validity when a page is claimed.
+- Confirm that exact direct quotations can be located in the source.
+- Distinguish direct quotations from paraphrases.
+- Treat inferred knowledge relationships as inferred.
+- Treat unsupported or unverifiable claims as unverified/unresolved.
+
+Use a defensible verification state model.
+
+Do not automatically reject all useful paraphrased content. Instead, distinguish source association, source support, exact quotation verification, and inference.
+
+Preserve provenance for individual evidence items.
+
+## Problem 4: Study Guide audit source coverage
+
+Inspect `src/utils/studyGuideAudit.ts`.
+
+The current `buildCompactSourceContextForAudit()` reduces the source context to a limited number of characters per segment.
+
+A critic can therefore inspect Study Guide sections while seeing only a small leading excerpt of each original segment.
+
+Improve the source comparison mechanism.
+
+Prefer section-specific source references or evidence blocks that connect each Study Guide section to the original source passages.
+
+If there is insufficient evidence to verify a section, do not report it as fully source-verified.
+
+Preserve token limits and controlled concurrency.
+
+# 8. P0-F: STRICT CROSS-ARTIFACT CONSISTENCY
+
+Inspect:
+
+`validateCrossArtifactConsistency()` in `src/utils/knowledgeGraph.ts`.
+
+Expand the audit to cover the complete learning relationship model.
+
+It must account for:
+
+- Question-to-concept mapping.
+- Question-to-evidence references.
+- Question-to-source references.
+- Study Guide section-to-concept mappings.
+- Study Guide section-to-evidence mappings.
+- Mind Map node and edge projection fidelity.
+- Knowledge Graph structural integrity.
+- Source fingerprint freshness.
+- Graph version consistency.
+- Evidence provenance.
+- Missing and orphaned evidence.
+- Missing or uncertain concept mappings.
+- Source page validity.
+
+Specifically fix these observed gaps:
+
+1. A question without `targetConceptIds` must not automatically be considered correctly mapped.
+2. Check both `sourceMaterialId` and `sourceMaterialIds`.
+3. Detect questions whose graph linkage is missing, unknown, or outdated.
+4. Validate referenced evidence IDs against the canonical evidence collection.
+5. Include orphaned evidence in meaningful audit warnings and quality assessment.
+6. Validate Mind Map node consistency as well as edge consistency.
+7. Distinguish structural validity from pedagogical/source correctness.
+
+Introduce mapping coverage and evidence coverage metrics where useful.
+
+Do not make arbitrary threshold decisions without examining the domain.
+
+A `pass` status must mean the relevant required integrity conditions actually passed.
+
+Use a clear distinction between:
+
+- Passed.
+- Passed with warnings.
+- Needs reconciliation.
+- Unverified.
+- Failed.
+
+Keep the validation fail-closed for unsupported claims, but do not make harmless optional relationships cause unnecessary failure.
+
+# 9. TESTING REQUIREMENTS
+
+Extend the existing test architecture.
+
+Do not replace existing tests.
+
+Create regression tests for these scenarios:
+
+### A. Complete source processing
+
+- A document produces more than eight segments.
+- All segments are processed.
+- No beginning, middle, or ending segment is silently omitted.
+- Segment overlap does not cause duplicate concepts/evidence.
+- A failed segment is retried independently.
+- Partial processing remains explicitly marked.
+- Supplementary Vision/page note changes are detected by source fingerprint.
+
+### B. Knowledge Graph readiness
+
+- A fresh and complete graph can be reused.
+- A graph with incomplete source coverage is not incorrectly considered fully ready.
+- A missing graph is detected even when an existing Study Guide has a valid checklist.
+- Partial extraction does not cause an infinite automatic regeneration loop.
+- Existing graph versions and concept identities remain stable where appropriate.
+
+### C. Zero-wait reconciliation
+
+Simulate the following real scenario:
+
+1. Start question generation without a Knowledge Graph.
+2. Deliver the first question batch.
+3. Simulate the user answering one question.
+4. Complete Knowledge Graph generation.
+5. Reconcile the existing question.
+6. Confirm that its target concept and graph version are now valid.
+7. Confirm that the original answer and correctness are unchanged.
+8. Confirm that mastery/history is not double-counted.
+
+Also test cancellation, active Study Set switching, rapid repeated generation, and duplicate reconciliation requests.
+
+### D. Concept mapping
+
+- Valid explicit concept IDs remain correct.
+- Invalid IDs do not become trusted mappings.
+- Registry aliases resolve correctly.
+- Ambiguous lexical matches remain uncertain.
+- Unmapped questions remain usable without false concept attribution.
+- A Mind Map drill targets the exact requested node.
+
+### E. Source grounding and evidence
+
+- A document-only association does not invent page 1.
+- A nonexistent page is not reported as explicitly matched.
+- Exact source excerpts are verified.
+- False AI-generated quotations are rejected or downgraded.
+- Inferred evidence cannot become verified merely because the model claims it is verified.
+- A source with no convincing page match returns an honest fallback state.
+
+### F. Cross-artifact audit
+
+- Empty concept mapping is detected.
+- Dangling concept IDs are detected.
+- Dangling evidence IDs are detected.
+- Invalid material IDs are detected in singular and plural fields.
+- Missing graph versions are appropriately represented.
+- Outdated versions are detected.
+- Orphaned evidence affects the audit status.
+- Valid, partially valid, and invalid Study Sets produce distinguishable outcomes.
+
+Use deterministic fixtures and mocked AI responses.
+
+Never require live API credentials to execute these tests.
+
+# 10. ENGINEERING CONSTRAINTS
+
+Follow these rules carefully.
+
+1. Preserve existing React, TypeScript, Express, Vite, and local-first architecture.
+2. Preserve existing six-slot provider routing and failover.
+3. Preserve the multi-agent assessment audit pipeline.
+4. Preserve streaming and first-question availability.
+5. Preserve existing Study Set export/import compatibility.
+6. Introduce appropriate migration defaults for new fields.
+7. Avoid broad refactoring of unrelated components.
+8. Avoid changing the visual design system unnecessarily.
+9. Do not rebuild storage quota functionality that already exists.
+10. Do not introduce unnecessary dependencies.
+11. Do not create new AI agents just to solve deterministic data-integrity problems.
+12. Do not silently convert uncertain evidence into verified evidence.
+13. Do not discard existing user learning history.
+14. Respect AbortController cancellation and concurrency coordination.
+15. Avoid modifying generated files or unrelated assets unless genuinely required.
+
+Prefer small, domain-specific modules over adding more responsibilities to the already large `App.tsx` and `coarenaService.ts`.
+
+Where appropriate, extract pure functions to make the reconciliation, verification, and audit mechanisms testable.
+
+# 11. USER EXPERIENCE REQUIREMENTS
+
+The implementation should produce only the necessary UI changes.
+
+Preserve the existing design language.
+
+The user should experience:
+
+- Questions remain immediately available.
+- Background Knowledge Graph processing remains non-blocking.
+- Partial knowledge processing is communicated honestly.
+- Source panels no longer claim unsupported page accuracy.
+- Questions can be reconciled without losing answers.
+- Unmapped concepts are represented honestly instead of being assigned randomly.
+- Existing `Cek Materi` / `Source` behavior becomes more trustworthy.
+
+Do not turn this round into a large interface redesign.
+
+The purpose is to make the existing learning experience reliable.
+
+# 12. ACCEPTANCE CRITERIA
+
+This round is complete only when the following conditions are demonstrated:
+
+1. The Knowledge Graph and Study Guide ingestion pipeline no longer silently samples or drops source segments.
+2. Relevant primary and supplementary page-level source data are processed.
+3. Processing completeness is recorded and distinguishable from successful structural validation.
+4. Knowledge Graph readiness and freshness are evaluated independently.
+5. An existing Study Guide cannot conceal a missing or outdated Knowledge Graph.
+6. Zero-wait question delivery is preserved.
+7. Questions generated before graph availability can be reconciled afterward.
+8. Reconciliation never destroys user answers or duplicates historical learning events.
+9. Contextual retrieval can retrieve concepts from anywhere in a large graph.
+10. Mind Map drills carry explicit canonical target IDs.
+11. Heuristic concept mappings are distinguishable from explicit mappings.
+12. A document association no longer implies page-level verification.
+13. Evidence verification is grounded in actual source content.
+14. Cross-artifact audits detect the missing relationships described above.
+15. All new functionality has regression tests.
+
+# 13. IMPLEMENTATION PROCEDURE
+
+Work in the following sequence.
+
+**Step 1: Repository inspection**
+
+Inspect the actual current repository and establish the execution paths involved.
+
+Identify reusable functions, current schemas, existing migrations, and tests.
+
+Do not duplicate existing logic.
+
+**Step 2: Technical implementation map**
+
+Establish a concise internal change map:
+
+- Root cause.
+- Relevant modules.
+- Necessary type/schema changes.
+- Persistence/migration implications.
+- Required regression tests.
+
+Keep the changes within this P0 scope.
+
+**Step 3: Implementation**
+
+Implement the improvements in dependency order:
+
+Source ingestion → Knowledge Graph readiness → Question reconciliation → Contextual mapping → Evidence verification → Cross-artifact audit.
+
+Keep each change compatible with existing functionality.
+
+**Step 4: Verification**
+
+Run:
+
+```bash
+npm run lint
+npm test
+npm run build
+```
+
+Fix regressions caused by your changes.
+
+Do not report a passing check unless it was actually executed successfully.
+
+**Step 5: Documentation**
+
+Update the existing `DOKUMENTASI_SISTEM_PRD.md` to reflect the actual new architecture.
+
+Do not rewrite the entire PRD.
+
+Document:
+
+- New source ingestion behavior.
+- Knowledge Graph readiness states.
+- Question reconciliation lifecycle.
+- Evidence verification semantics.
+- Cross-artifact validation changes.
+- Migration and compatibility behavior.
+- Remaining limitations.
+
+**Step 6: Final implementation report**
+
+Provide:
+
+1. Summary of the root causes discovered.
+2. Changes implemented.
+3. Files modified and their responsibilities.
+4. Changes to data models and migrations.
+5. New regression tests.
+6. Exact results of lint, tests, and build.
+7. Any remaining limitations.
+8. Any findings that could not be safely resolved.
+
+Separate implemented, partially implemented, and unimplemented work.
+
+Do not claim that source or evidence integrity is perfect if there are still unresolved limitations.
+
+---
+
+# FINAL DIRECTIVE
+
+The goal of this round is not to make TheaLearn look more advanced.
+
+The goal is to ensure that the knowledge used by TheaLearn is complete enough, its relationships are defensible, its sources are traceable, and its assessment results remain consistent even when AI processes execute asynchronously.
+
+Preserve the existing product direction.
+
+Do not implement P1 or P2 work in this round.
+
+Prioritize correctness, traceability, completeness, idempotency, and regression safety over feature count.
+
+**Make TheaLearn trustworthy before making it more complicated.**

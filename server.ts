@@ -2839,32 +2839,35 @@ async function startServer() {
   });
 
   const isExplicitDev = process.env.NODE_ENV === 'development';
-  const isCloudRun = Boolean(process.env.K_SERVICE || process.env.K_REVISION);
   const distPath = path.resolve(__dirname, 'dist');
   const distIndex = path.join(distPath, 'index.html');
   const hasDist = fs.existsSync(distIndex);
-  const isProduction = isCloudRun || (!isExplicitDev && (process.env.NODE_ENV === 'production' || hasDist));
+  const useViteDev = isExplicitDev || !hasDist;
 
-  if (!isProduction && (isExplicitDev || !hasDist)) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+  if (useViteDev) {
+    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      })
+    );
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
     });
-    app.use(vite.middlewares);
   } else {
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
-      if (hasDist) {
-        res.sendFile(distIndex);
-      } else {
-        res.status(503).send('Application assets are initializing. Please refresh momentarily.');
-      }
+      res.sendFile(distIndex);
     });
   }
 
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`TheaLearn server successfully listening on 0.0.0.0:${PORT} (mode: ${isProduction ? 'production' : 'development'})`);
+    console.log(`TheaLearn server successfully listening on 0.0.0.0:${PORT} (mode: ${useViteDev ? 'development' : 'production'})`);
   });
 
   server.on('error', (err) => {

@@ -9,6 +9,7 @@ import {
   FeynmanSession,
   GenerationTraceEvent,
   GroundingRequest,
+  KnowledgeGraphData,
   LikertLevel,
   MaterialItem,
   MindMapNode,
@@ -89,11 +90,17 @@ import {
   sendCoarenaFeedback,
 } from './services/coarenaService';
 import {
+  bindStudyGuideSectionsToGraph,
   convertKnowledgeGraphToMindMap,
-  isKnowledgeGraphFresh,
+  evaluateKnowledgeGraphReadiness,
+  shouldSkipAutomaticKnowledgeGraphRegen,
   updateKnowledgeGraphMastery,
   validateCrossArtifactConsistency,
 } from './utils/knowledgeGraph';
+import {
+  canProjectConceptMastery,
+  reconcileQuestionsWithKnowledgeGraph,
+} from './utils/questionReconciliation';
 import { computeOverallAuditStatus } from './utils/questionAudit';
 import { exportStudySetJson } from './utils/exportImport';
 import { HomeView } from './components/HomeView';
@@ -206,8 +213,11 @@ export default function App() {
   const prefetchCooldownUntilRef = useRef(0);
   const architectInFlightRef = useRef<Set<string>>(new Set());
   const architectCooldownUntilRef = useRef<Record<string, number>>({});
+  const kgFallbackCooldownBySetRef = useRef<Record<string, number>>({});
+  const reconciliationLockRef = useRef<Set<string>>(new Set());
   const reauditLockRef = useRef(false);
   const reauditCooldownUntilRef = useRef(0);
+  const studySetsRef = useRef<StudySet[]>(studySets);
   const slotsRef = useRef<ApiKeySlot[]>(slots);
   const activeSlotRef = useRef<number>(activeSlotIndex);
   const questionResetEpochRef = useRef<number>(0);
@@ -318,6 +328,7 @@ export default function App() {
 
   // Persist to localStorage + IndexedDB ONLY after async startup hydration finishes
   useEffect(() => {
+    studySetsRef.current = studySets;
     if (!storageReady) return;
     saveStudySets(studySets);
   }, [studySets, storageReady]);
@@ -586,21 +597,81 @@ export default function App() {
     []
   );
 
+  const reconcileSetQuestionsWithKnowledgeGraph = useCallback(
+    (targetSetId: string, kgOverride?: KnowledgeGraphData | null) => {
+      if (!targetSetId || reconciliationLockRef.current.has(targetSetId)) return;
+      const liveSet = studySetsRef.current.find((s) => s.id === targetSetId);
+      if (!liveSet) return;
+      const candidateKg = kgOverride ?? liveSet.knowledgeGraph;
+      if (!candidateKg || !candidateKg.nodes || candidateKg.nodes.length === 0) return;
+
+      reconciliationLockRef.current.add(targetSetId);
+      try {
+        updateSetById(targetSetId, (prev) => {
+          const prevKg = prev.knowledgeGraph;
+          const chosenKg =
+            kgOverride &&
+            (!prevKg || (kgOverride.version ?? 1) >= (prevKg.version ?? 1))
+              ? kgOverride
+              : prevKg;
+          if (!chosenKg || !chosenKg.nodes || chosenKg.nodes.length === 0) {
+            return prev;
+          }
+
+          const recon = reconcileQuestionsWithKnowledgeGraph(
+            prev.questions,
+            prev,
+            chosenKg,
+            { projectAnsweredMastery: true }
+          );
+          if (recon.changedCount === 0 && recon.masteryAppliedQuestionIds.length === 0) {
+            return prev;
+          }
+
+          const nextKg: KnowledgeGraphData = {
+            ...recon.knowledgeGraph,
+            readiness: evaluateKnowledgeGraphReadiness(recon.knowledgeGraph, prev),
+          };
+          nextKg.crossArtifactAudit = validateCrossArtifactConsistency({
+            ...prev,
+            questions: recon.questions,
+            knowledgeGraph: nextKg,
+          });
+
+          return {
+            ...prev,
+            questions: recon.questions,
+            knowledgeGraph: nextKg,
+            updatedAt: Date.now(),
+          };
+        });
+      } finally {
+        reconciliationLockRef.current.delete(targetSetId);
+      }
+    },
+    [updateSetById]
+  );
+
   const ensureStudyGuideArchitect = useCallback(
     async (targetSet: StudySet, notifyUser = false): Promise<StudySet> => {
       const hasSource = targetSet.materials.length > 0 || targetSet.promptTopic.trim().length > 0;
       if (!hasSource) return targetSet;
 
       const fingerprint = computeMaterialFingerprint(targetSet);
-      const needsArchitect =
+      const needsKg = !shouldSkipAutomaticKnowledgeGraphRegen(
+        targetSet.knowledgeGraph,
+        targetSet,
+        kgFallbackCooldownBySetRef.current[targetSet.id]
+      );
+      const needsGuide =
         !targetSet.studyGuide?.checklist ||
         targetSet.studyGuide.checklist.length === 0 ||
         (targetSet.studyGuide.materialFingerprint &&
           targetSet.studyGuide.materialFingerprint !== fingerprint);
 
-      if (!needsArchitect) return targetSet;
+      if (!needsKg && !needsGuide) return targetSet;
       if (architectInFlightRef.current.has(targetSet.id)) return targetSet;
-      if (!notifyUser && Date.now() < (architectCooldownUntilRef.current[targetSet.id] ?? 0)) {
+      if (!notifyUser && !needsKg && Date.now() < (architectCooldownUntilRef.current[targetSet.id] ?? 0)) {
         return targetSet;
       }
 
@@ -617,10 +688,10 @@ export default function App() {
       }
 
       try {
-        // Knowledge Graph First: ensure canonical Knowledge Graph exists before drafting Study Guide
+        // Knowledge Graph First (decoupled from checklist existence)
         let kg = targetSet.knowledgeGraph ?? null;
         let projectedMap = targetSet.mindMap ?? null;
-        if (!isKnowledgeGraphFresh(kg, targetSet)) {
+        if (needsKg) {
           kg = await generateKnowledgeGraph({
             studySet: targetSet,
             slots: slotsRef.current,
@@ -634,26 +705,41 @@ export default function App() {
             onRotationNotice: (msg) => showToast(msg, 'info'),
             onTraceEvent: appendTraceEvent,
           });
+          if (kg.isLocalFallback || kg.processingManifest?.isPartial) {
+            kgFallbackCooldownBySetRef.current[targetSet.id] = Date.now() + 180_000;
+          } else {
+            delete kgFallbackCooldownBySetRef.current[targetSet.id];
+          }
           projectedMap = convertKnowledgeGraphToMindMap(kg);
         }
 
         if (controller.signal.aborted) return targetSet;
         const setWithKg: StudySet = { ...targetSet, knowledgeGraph: kg };
-        const guide = await generateStudyGuide({
-          studySet: setWithKg,
-          slots: slotsRef.current,
-          activeSlotIndex: activeSlotRef.current,
-          model: selectedModel,
-          slotModelOverrides,
-          availableModels,
-          signal: controller.signal,
-          onSlotMutate: mutateSlot,
-          onSlotsChange: syncSlots,
-          onActiveSlotChange: syncActiveSlot,
-          onRotationNotice: (msg) => showToast(msg, 'info'),
-          onTraceEvent: appendTraceEvent,
-          onLiveThinking: setLiveThinkingText,
-        });
+        let guide = targetSet.studyGuide ?? null;
+        if (needsGuide) {
+          guide = await generateStudyGuide({
+            studySet: setWithKg,
+            slots: slotsRef.current,
+            activeSlotIndex: activeSlotRef.current,
+            model: selectedModel,
+            slotModelOverrides,
+            availableModels,
+            signal: controller.signal,
+            onSlotMutate: mutateSlot,
+            onSlotsChange: syncSlots,
+            onActiveSlotChange: syncActiveSlot,
+            onRotationNotice: (msg) => showToast(msg, 'info'),
+            onTraceEvent: appendTraceEvent,
+            onLiveThinking: setLiveThinkingText,
+          });
+        } else if (guide && kg) {
+          guide = {
+            ...guide,
+            sections: bindStudyGuideSectionsToGraph(guide.sections, kg),
+            graphId: kg.id,
+            graphVersion: kg.version,
+          };
+        }
 
         if (controller.signal.aborted) return targetSet;
         const syncedMap = kg ? convertKnowledgeGraphToMindMap(kg) : projectedMap;
@@ -663,35 +749,58 @@ export default function App() {
               staleArtifacts: { ...kg.staleArtifacts, studyGuide: false, mindMap: false },
             }
           : null;
-        if (syncedKg) {
-          syncedKg.crossArtifactAudit = validateCrossArtifactConsistency({
+
+        let committedUpdated: StudySet | null = null;
+        updateSetById(targetSet.id, (prev) => {
+          const recon = syncedKg
+            ? reconcileQuestionsWithKnowledgeGraph(prev.questions, { ...prev, studyGuide: guide ?? prev.studyGuide }, syncedKg, {
+                projectAnsweredMastery: true,
+              })
+            : null;
+          const nextQuestions = recon ? recon.questions : prev.questions;
+          const finalKg = recon
+            ? {
+                ...recon.knowledgeGraph,
+                readiness: evaluateKnowledgeGraphReadiness(recon.knowledgeGraph, prev),
+              }
+            : syncedKg;
+          if (finalKg) {
+            finalKg.crossArtifactAudit = validateCrossArtifactConsistency({
+              ...prev,
+              questions: nextQuestions,
+              knowledgeGraph: finalKg,
+              mindMap: syncedMap ?? prev.mindMap,
+              studyGuide: guide ?? prev.studyGuide,
+            });
+          }
+          const nextSet: StudySet = {
+            ...prev,
+            questions: nextQuestions,
+            knowledgeGraph: finalKg ?? prev.knowledgeGraph,
+            mindMap: syncedMap ?? prev.mindMap,
+            studyGuide: guide ?? prev.studyGuide,
+            updatedAt: Date.now(),
+          };
+          committedUpdated = nextSet;
+          return nextSet;
+        });
+
+        if (guide && (!guide.checklist || guide.checklist.length === 0 || guide.isLocalFallback)) {
+          architectCooldownUntilRef.current[targetSet.id] = Date.now() + 120_000;
+        }
+        return (
+          committedUpdated || {
             ...setWithKg,
             knowledgeGraph: syncedKg,
             mindMap: syncedMap,
             studyGuide: guide,
-          });
-        }
-        const updated: StudySet = {
-          ...setWithKg,
-          knowledgeGraph: syncedKg,
-          mindMap: syncedMap,
-          studyGuide: guide,
-          updatedAt: Date.now(),
-        };
-        updateSetById(targetSet.id, (prev) => ({
-          ...prev,
-          knowledgeGraph: kg,
-          mindMap: syncedMap ?? prev.mindMap,
-          studyGuide: guide,
-          updatedAt: Date.now(),
-        }));
-        if (!guide.checklist || guide.checklist.length === 0 || guide.isLocalFallback) {
-          architectCooldownUntilRef.current[targetSet.id] = Date.now() + 120_000;
-        }
-        return updated;
+            updatedAt: Date.now(),
+          }
+        );
       } catch (err) {
         if (isAbortError(err, controller.signal)) return targetSet;
         architectCooldownUntilRef.current[targetSet.id] = Date.now() + 120_000;
+        kgFallbackCooldownBySetRef.current[targetSet.id] = Date.now() + 120_000;
         throw err;
       } finally {
         if (architectAbortRef.current === controller) {
@@ -977,6 +1086,28 @@ export default function App() {
     appendTraceEvent,
   ]);
 
+  // Background Zero-Wait Question Reconciliation: binds Batch 1 / stale-version questions idempotently when KG is ready
+  useEffect(() => {
+    if (!storageReady || !activeSet || !activeSet.knowledgeGraph) return;
+    const kg = activeSet.knowledgeGraph;
+    if (!kg.nodes || kg.nodes.length === 0) return;
+
+    const readiness = evaluateKnowledgeGraphReadiness(kg, activeSet);
+    if (!readiness.canReuseForGeneration) return;
+
+    const kgVer = typeof kg.version === 'number' ? kg.version : 1;
+    const hasPendingRecon = activeSet.questions.some(
+      (q) =>
+        q.reconciliationStatus === 'needs_reconciliation' ||
+        (!q.targetConceptIds?.length && q.reconciliationStatus !== 'unmapped') ||
+        (typeof q.graphVersion === 'number' && q.graphVersion < kgVer) ||
+        (q.graphVersion === undefined && q.reconciliationStatus !== 'unmapped')
+    );
+
+    if (!hasPendingRecon) return;
+    reconcileSetQuestionsWithKnowledgeGraph(activeSet.id, kg);
+  }, [storageReady, activeSet, reconcileSetQuestionsWithKnowledgeGraph]);
+
   const handleUpdateSlot = useCallback((slotIndex: number, patch: Partial<ApiKeySlot>) => {
     const next = applySingleSlotMutation(slotsRef.current, slotIndex, (s) => ({
       ...s,
@@ -1016,6 +1147,7 @@ export default function App() {
     prefetchCooldownUntilRef.current = 0;
     reauditCooldownUntilRef.current = 0;
     architectCooldownUntilRef.current = {};
+    kgFallbackCooldownBySetRef.current = {};
     showToast(
       isId ? 'Semua status limit key direset ke Siap.' : 'Exhausted key statuses reset.',
       'info'
@@ -1255,9 +1387,10 @@ export default function App() {
         ? 'Membangun Knowledge Graph 4-Layer sebagai sumber kebenaran...'
         : 'Building 4-Layer Knowledge Graph as canonical source of truth...'
     );
+    const targetSetId = activeSet.id;
     try {
       let kg = activeSet.knowledgeGraph ?? null;
-      if (!isKnowledgeGraphFresh(kg, activeSet)) {
+      if (evaluateKnowledgeGraphReadiness(kg, activeSet).readinessStatus !== 'ready') {
         kg = await generateKnowledgeGraph({
           studySet: activeSet,
           slots: slotsRef.current,
@@ -1308,18 +1441,39 @@ export default function App() {
             staleArtifacts: { ...kg.staleArtifacts, studyGuide: false, mindMap: false },
           }
         : null;
-      if (syncedKg) {
-        syncedKg.crossArtifactAudit = validateCrossArtifactConsistency({
-          ...activeSet,
-          knowledgeGraph: syncedKg,
-          mindMap: syncedMindMap,
+      updateSetById(targetSetId, (prev) => {
+        const recon = syncedKg
+          ? reconcileQuestionsWithKnowledgeGraph(
+              prev.questions,
+              { ...prev, studyGuide: guide },
+              syncedKg,
+              { projectAnsweredMastery: true }
+            )
+          : null;
+        const nextQuestions = recon ? recon.questions : prev.questions;
+        const finalKg = recon
+          ? {
+              ...recon.knowledgeGraph,
+              readiness: evaluateKnowledgeGraphReadiness(recon.knowledgeGraph, prev),
+            }
+          : syncedKg;
+        if (finalKg) {
+          finalKg.crossArtifactAudit = validateCrossArtifactConsistency({
+            ...prev,
+            questions: nextQuestions,
+            knowledgeGraph: finalKg,
+            mindMap: syncedMindMap ?? prev.mindMap,
+            studyGuide: guide,
+          });
+        }
+        return {
+          ...prev,
+          questions: nextQuestions,
+          knowledgeGraph: finalKg,
+          mindMap: syncedMindMap ?? prev.mindMap,
           studyGuide: guide,
-        });
-      }
-      updateActiveSet({
-        knowledgeGraph: syncedKg,
-        mindMap: syncedMindMap,
-        studyGuide: guide,
+          updatedAt: Date.now(),
+        };
       });
       setActiveTab('study_guide');
       const statusLabel =
@@ -1563,8 +1717,15 @@ export default function App() {
         ];
 
     const nextKnowledgeGraph =
-      activeSet.knowledgeGraph && targetQ.targetConceptIds?.length
-        ? updateKnowledgeGraphMastery(activeSet.knowledgeGraph, targetQ.targetConceptIds, isCorrect)
+      activeSet.knowledgeGraph &&
+      targetQ.targetConceptIds?.length &&
+      canProjectConceptMastery(targetQ)
+        ? updateKnowledgeGraphMastery(
+            activeSet.knowledgeGraph,
+            targetQ.targetConceptIds,
+            isCorrect,
+            targetQ.id
+          )
         : activeSet.knowledgeGraph;
 
     updateActiveSet({
@@ -1778,6 +1939,7 @@ export default function App() {
     const controller = new AbortController();
     secondaryGenAbortRef.current = controller;
 
+    const targetSetId = activeSet.id;
     setIsGeneratingMindMap(true);
     try {
       const { knowledgeGraph, mindMap } = await generateKnowledgeGraphAndMindMap({
@@ -1794,7 +1956,28 @@ export default function App() {
         onTraceEvent: appendTraceEvent,
       });
       if (controller.signal.aborted) return;
-      updateActiveSet({ knowledgeGraph, mindMap });
+      updateSetById(targetSetId, (prev) => {
+        const recon = reconcileQuestionsWithKnowledgeGraph(prev.questions, prev, knowledgeGraph, {
+          projectAnsweredMastery: true,
+        });
+        const finalKg: KnowledgeGraphData = {
+          ...recon.knowledgeGraph,
+          readiness: evaluateKnowledgeGraphReadiness(recon.knowledgeGraph, prev),
+        };
+        finalKg.crossArtifactAudit = validateCrossArtifactConsistency({
+          ...prev,
+          questions: recon.questions,
+          knowledgeGraph: finalKg,
+          mindMap,
+        });
+        return {
+          ...prev,
+          questions: recon.questions,
+          knowledgeGraph: finalKg,
+          mindMap,
+          updatedAt: Date.now(),
+        };
+      });
       showToast(
         isId
           ? 'Knowledge Graph 4-Layer & Peta Konsep interaktif berhasil dibangun.'
@@ -1830,15 +2013,22 @@ export default function App() {
     setIsGenerating(true);
     setGenerationTarget('questions');
     try {
-      const focusedSet: StudySet = {
-        ...activeSet,
-        promptTopic: `${activeSet.promptTopic ? `${activeSet.promptTopic}\n` : ''}Fokus Konsep Peta Konsep: ${node.label} — ${node.summary}`,
-      };
+      const targetConceptId = node.kgNodeId || node.id;
+      const matchingChecklist =
+        typeof node.studyGuideSectionIndex === 'number' && activeSet.studyGuide?.checklist
+          ? activeSet.studyGuide.checklist.filter(
+              (c) => c.sectionIndex === node.studyGuideSectionIndex
+            )
+          : undefined;
       const res = await generateAdaptiveQuestions({
-        studySet: focusedSet,
+        studySet: activeSet,
         count: 4,
         likertLevel: activeSet.likertLevel,
         activeIndicators: activeSet.enabledIndicators,
+        targetChecklistItems:
+          matchingChecklist && matchingChecklist.length > 0 ? matchingChecklist : undefined,
+        targetConceptIds: targetConceptId ? [targetConceptId] : undefined,
+        mappingSourceHint: 'mindmap_drill',
         feedbackLogs,
         slots: slotsRef.current,
         activeSlotIndex: activeSlotRef.current,
@@ -1926,8 +2116,13 @@ export default function App() {
     let nextKg = activeSet.knowledgeGraph;
     if (nextKg) {
       for (const m of uniqueNew) {
-        if (m.question.targetConceptIds?.length) {
-          nextKg = updateKnowledgeGraphMastery(nextKg, m.question.targetConceptIds, false);
+        if (m.question.targetConceptIds?.length && canProjectConceptMastery(m.question)) {
+          nextKg = updateKnowledgeGraphMastery(
+            nextKg,
+            m.question.targetConceptIds,
+            false,
+            m.question.id
+          );
         }
       }
     }

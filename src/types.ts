@@ -736,11 +736,35 @@ export interface QuestionItem {
   relatedSectionIndices?: number[];
   evidenceIds?: string[];
   graphVersion?: number;
+  conceptMappingStatus?: ConceptMappingConfidence;
+  conceptMappingConfidence?: number;
+  conceptMappingSource?: ConceptMappingSource;
+  reconciliationStatus?: QuestionReconciliationStatus;
+  reconciledAt?: number;
+  candidateConceptIds?: string[];
   reasoningScratchpad?: string;
   modelThinking?: string;
   verificationDerivation?: string;
   auditSummary?: QuestionAuditSummary;
 }
+
+export type ConceptMappingConfidence = 'explicit' | 'resolved' | 'inferred' | 'unmapped';
+
+export type ConceptMappingSource =
+  | 'canonical_id'
+  | 'registry_alias'
+  | 'label_match'
+  | 'lexical_heuristic'
+  | 'mindmap_drill'
+  | 'post_gen_reconciliation'
+  | 'none';
+
+export type QuestionReconciliationStatus =
+  | 'mapped'
+  | 'reconciled'
+  | 'unmapped'
+  | 'needs_reconciliation'
+  | 'stale_version';
 
 export type QuestionFlagReason =
   | 'katex_unreadable'
@@ -897,6 +921,9 @@ export interface StudyGuideData {
   modelId?: string;
   coarenaRequestId?: string;
   isLocalFallback?: boolean;
+  processingManifest?: ProcessingManifest;
+  isPartialCoverage?: boolean;
+  missingCoverageNotes?: string[];
 }
 
 export type KnowledgeEntityType =
@@ -963,8 +990,80 @@ export interface KnowledgeEvidence {
   confidence: number; // 0..1
   verificationStatus?: EvidenceVerificationStatus;
   verified: boolean;
+  evidenceRole?: EvidenceRole;
+  verificationMethod?:
+    | 'deterministic_text_match'
+    | 'deterministic_page_mismatch'
+    | 'unverified_model_claim'
+    | 'synthetic'
+    | 'none';
+  verifiedAgainstPage?: number;
+  verificationNote?: string;
   relatedConceptIds?: string[];
   relatedRelationshipIds?: string[];
+}
+
+export type EvidenceRole =
+  | 'direct_quote'
+  | 'paraphrase_support'
+  | 'inferred_claim'
+  | 'synthetic_summary'
+  | 'unresolved';
+
+export interface ProcessingManifest {
+  pipelineType: 'knowledge_graph' | 'study_guide';
+  totalSegments: number;
+  processedSegments: number;
+  succeededSegments: number;
+  failedSegments: number;
+  retriedSegments: number;
+  unresolvedSegmentIndices: number[];
+  failedSegmentIndices: number[];
+  pagesRepresented: number[];
+  totalSourceChars: number;
+  isPartial: boolean;
+  completenessStatus: 'complete' | 'partial' | 'failed';
+  generatedAt: number;
+}
+
+export interface CanonicalSourceSegment {
+  segmentIndex: number;
+  materialId: string;
+  materialTitle: string;
+  sourceType: MaterialSourceType;
+  pageStart?: number;
+  pageEnd?: number;
+  pagesRepresented: number[];
+  chapterTitle?: string;
+  sectionTitle?: string;
+  sourceBlockIds: string[];
+  primaryText: string;
+  supplementaryText: string;
+  promptText: string;
+  charCount: number;
+  contentFingerprint: string;
+  hasAiSummaryNotes?: boolean;
+  hasScribbleTranscript?: boolean;
+}
+
+export interface KnowledgeGraphReadiness {
+  freshnessStatus: 'fresh' | 'stale' | 'missing';
+  structuralStatus: 'valid' | 'invalid' | 'missing';
+  completenessStatus: 'complete' | 'partial' | 'fallback' | 'missing';
+  evidenceStatus: 'verified' | 'partially_verified' | 'unverified' | 'missing';
+  readinessStatus: 'ready' | 'usable_partial' | 'stale' | 'fallback_only' | 'not_ready';
+  canReuseForGeneration: boolean;
+  canClaimComplete: boolean;
+  needsRetrySegments: boolean;
+  reasons: string[];
+}
+
+export interface KnowledgeMasteryEvent {
+  questionId: string;
+  conceptIds: string[];
+  isCorrect: boolean;
+  recordedAt: number;
+  graphVersion: number;
 }
 
 export interface KnowledgeNode {
@@ -1052,7 +1151,7 @@ export interface KnowledgeGraphCoverageAudit {
 }
 
 export interface CrossArtifactConsistencyAudit {
-  overallStatus: 'pass' | 'pass_with_warnings' | 'needs_reconciliation' | 'failed';
+  overallStatus: 'pass' | 'pass_with_warnings' | 'needs_reconciliation' | 'unverified' | 'failed';
   isValid?: boolean;
   auditedAt: number;
   unmappedGraphConcepts: string[];
@@ -1064,7 +1163,19 @@ export interface CrossArtifactConsistencyAudit {
   unsupportedSourceMaterialIds?: string[];
   unsupportedRelationships?: string[];
   mindMapDivergentEdges: string[];
+  mindMapDivergentNodes?: string[];
   orphanedEvidenceIds: string[];
+  danglingEvidenceIdsInQuestions?: string[];
+  danglingEvidenceIdsInStudyGuide?: string[];
+  unmappedQuestionsCount?: number;
+  unmappedQuestionIds?: string[];
+  questionsMissingGraphVersionCount?: number;
+  staleQuestionVersionIds?: string[];
+  invalidPageReferences?: string[];
+  questionConceptCoveragePercent?: number;
+  evidenceVerificationPercent?: number;
+  structuralValid?: boolean;
+  pedagogicalAndSourceValid?: boolean;
   staleArtifactsDetected: string[];
   staleArtifacts?: string[];
   warnings?: string[];
@@ -1090,6 +1201,9 @@ export interface KnowledgeGraphData {
   hierarchyOutlines?: KnowledgeGraphOutline[];
   coverageAudit?: KnowledgeGraphCoverageAudit;
   crossArtifactAudit?: CrossArtifactConsistencyAudit;
+  processingManifest?: ProcessingManifest;
+  readiness?: KnowledgeGraphReadiness;
+  appliedMasteryLedger?: Record<string, KnowledgeMasteryEvent>;
   schemaVersion?: number;
   migratedFromSchemaVersion?: number;
   sourceFingerprint?: string;
@@ -1470,6 +1584,8 @@ export interface GroundingRequest {
   keywords?: string[];
   conceptId?: string;
   conceptLabel?: string;
+  conceptMappingStatus?: ConceptMappingConfidence;
+  targetConceptIds?: string[];
   relatedSectionIndex?: number;
   evidenceIds?: string[];
   prerequisiteLabels?: string[];

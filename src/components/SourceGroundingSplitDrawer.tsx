@@ -53,7 +53,9 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
   const [selectedMaterialId, setSelectedMaterialId] = useState<string>(
     resolved.material?.id || studySet.materials[0]?.id || ''
   );
-  const [pageNumber, setPageNumber] = useState<number>(resolved.pageNumber || 1);
+  const [pageNumber, setPageNumber] = useState<number>(
+    resolved.pageNumber ?? resolved.displayFallbackPage
+  );
   const [totalPages, setTotalPages] = useState<number>(
     resolved.material?.nativePageCount || resolved.material?.pageNotes?.length || 1
   );
@@ -82,7 +84,7 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
     const nextResolved = resolveSourceGrounding(studySet, request);
     if (nextResolved.material) {
       setSelectedMaterialId(nextResolved.material.id);
-      setPageNumber(nextResolved.pageNumber || 1);
+      setPageNumber(nextResolved.pageNumber ?? nextResolved.displayFallbackPage);
       setTotalPages(
         nextResolved.material.nativePageCount || nextResolved.material.pageNotes?.length || 1
       );
@@ -349,18 +351,26 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
               {isId ? 'Cek di Halaman Materi Asli' : 'Verify in Source Material'}
             </h2>
           </div>
-          <p className="text-[11px] font-mono text-[#94969C] truncate mt-0.5">
-            {resolved.confidence === 'explicit'
+          <p className="text-[11px] font-mono text-[#94969C] truncate mt-0.5" title={resolved.verificationNote}>
+            {resolved.groundingTier === 'explicit_page_verified' && typeof resolved.pageNumber === 'number'
               ? isId
                 ? `Terhubung langsung ke Hal. ${resolved.pageNumber}`
                 : `Pinned to Page ${resolved.pageNumber}`
-              : resolved.confidence === 'matched'
+              : resolved.groundingTier === 'explicit_page_unverified' && typeof resolved.pageNumber === 'number'
+              ? isId
+                ? `Hal. ${resolved.pageNumber} (kutipan belum terverifikasi)`
+                : `Page ${resolved.pageNumber} (unverified excerpt)`
+              : resolved.groundingTier === 'excerpt_page_matched' && typeof resolved.pageNumber === 'number'
               ? isId
                 ? `Kecocokan terbaik · Hal. ${resolved.pageNumber}`
                 : `Best match · Page ${resolved.pageNumber}`
+              : resolved.groundingTier === 'document_only'
+              ? isId
+                ? 'Dokumen terkait · Halaman tidak spesifik'
+                : 'Linked document · Page not specified'
               : isId
-              ? 'Menampilkan materi utama'
-              : 'Showing primary material'}
+              ? 'Sumber halaman spesifik belum terverifikasi'
+              : 'Specific source page unverified'}
           </p>
         </div>
 
@@ -550,7 +560,13 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
         {resolved.excerpt && (
           <div className="text-xs text-[#D4D3CE] leading-relaxed">
             <span className="font-mono text-[11px] text-[#E8A838] mr-2">
-              {isId ? `Kutipan Terkait (Hal. ${resolved.pageNumber}):` : `Matched Excerpt (P.${resolved.pageNumber}):`}
+              {typeof resolved.pageNumber === 'number'
+                ? isId
+                  ? `Kutipan Terkait (Hal. ${resolved.pageNumber}):`
+                  : `Matched Excerpt (P.${resolved.pageNumber}):`
+                : isId
+                ? 'Kutipan Terkait (Halaman tidak spesifik):'
+                : 'Related Excerpt (Page unspecified):'}
             </span>
             <span className="text-[#F4F3EF]">{resolved.excerpt}</span>
           </div>
@@ -571,15 +587,17 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
               className="w-full rounded-lg bg-[#0E0F11] border border-[#272A30] focus:border-[#E8A838] pl-8 pr-3 py-1.5 text-xs text-[#F4F3EF] placeholder:text-[#686B73] focus:outline-none"
             />
           </div>
-          {pdfDoc && resolved.pageNumber !== pageNumber && (
-            <button
-              type="button"
-              onClick={() => setPageNumber(resolved.pageNumber)}
-              className="px-2.5 py-1.5 rounded-lg bg-[#E8A838]/15 hover:bg-[#E8A838]/25 border border-[#E8A838]/50 text-[11px] font-mono text-[#E8A838] whitespace-nowrap shrink-0"
-            >
-              {isId ? `Ke Hal. ${resolved.pageNumber}` : `Jump P.${resolved.pageNumber}`}
-            </button>
-          )}
+          {pdfDoc &&
+            typeof resolved.pageNumber === 'number' &&
+            resolved.pageNumber !== pageNumber && (
+              <button
+                type="button"
+                onClick={() => setPageNumber(resolved.pageNumber!)}
+                className="px-2.5 py-1.5 rounded-lg bg-[#E8A838]/15 hover:bg-[#E8A838]/25 border border-[#E8A838]/50 text-[11px] font-mono text-[#E8A838] whitespace-nowrap shrink-0"
+              >
+                {isId ? `Ke Hal. ${resolved.pageNumber}` : `Jump P.${resolved.pageNumber}`}
+              </button>
+            )}
         </div>
       </div>
 

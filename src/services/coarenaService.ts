@@ -2,8 +2,11 @@ import {
   ActivePassiveRewriteConfig,
   ApiKeySlot,
   Calculus3DSpec,
+  CanonicalSourceSegment,
   CategoricalMatrixConfig,
   CoarenaModel,
+  ConceptMappingConfidence,
+  ConceptMappingSource,
   EnglishSkillKind,
   ErrorCorrectionConfig,
   FeynmanDiagnosisStatus,
@@ -22,8 +25,10 @@ import {
   MatrixVisualSpec,
   MindMapData,
   MistakeRecord,
+  ProcessingManifest,
   QuestionAuditSummary,
   QuestionItem,
+  QuestionReconciliationStatus,
   QuestionType,
   ReadingEvidenceAnchor,
   ReadingPassageData,
@@ -136,16 +141,21 @@ import {
   buildKnowledgeGraphPromptContext,
   convertKnowledgeGraphToMindMap,
   convertOutlinesToHierarchyOutlines,
+  evaluateKnowledgeGraphReadiness,
   findPrerequisiteAncestors,
   generateKgEdgeId,
   generateKgEvidenceId,
   generateKgNodeId,
   identifyRootPrerequisiteGap,
-  isKnowledgeGraphFresh,
   mergeExtractedGraphChunks,
   validateCrossArtifactConsistency,
   validateKnowledgeGraphIntegrity,
 } from '../utils/knowledgeGraph';
+import {
+  buildCanonicalSourceSegments,
+  buildProcessingManifest,
+} from '../utils/sourceSegmentation';
+import { resolveQuestionConceptMapping } from '../utils/questionReconciliation';
 import { computeMaterialFingerprint } from '../utils/storage';
 import {
   buildProviderRequestHeaders,
@@ -1617,6 +1627,8 @@ function normalizeAiQuestionList(params: {
   likertLevel: LikertLevel;
   activeIndicators: VariabilityIndicatorId[];
   targetItems: StudyGuideChecklistItem[];
+  preferredTargetConceptIds?: string[];
+  mappingSourceHint?: ConceptMappingSource;
   requestId: string;
   usedSlotIndex: number;
   modelId: string;
@@ -2039,55 +2051,54 @@ function normalizeAiQuestionList(params: {
           )
         : undefined;
 
-    // Knowledge Graph Concept & Learning Dependency Grounding
+    // Knowledge Graph Concept & Learning Dependency Grounding (confidence-gated, never overrides explicit IDs)
     let matchedNodes: KnowledgeNode[] = [];
     let matchedConceptIds: string[] | undefined;
     let matchedPrereqIds: string[] | undefined;
     let matchedEvidenceIds: string[] | undefined;
     let matchedSectionIndices: number[] | undefined;
+    let resolvedMappingStatus: ConceptMappingConfidence = 'unmapped';
+    let resolvedMappingConfidence = 0;
+    let resolvedMappingSource: ConceptMappingSource = 'none';
+    let resolvedReconciliationStatus: QuestionReconciliationStatus = 'needs_reconciliation';
+    let resolvedCandidateConceptIds: string[] | undefined;
 
-    if (params.studySet.knowledgeGraph?.nodes) {
+    if (params.studySet.knowledgeGraph?.nodes && params.studySet.knowledgeGraph.nodes.length > 0) {
       const kg = params.studySet.knowledgeGraph;
-      const qLower = qText.toLowerCase();
-      const nodeById = new Map(kg.nodes.map((kn) => [kn.id, kn]));
-      const kgRegistry = ConceptIdentityRegistry.fromGraph(kg);
-
-      const explicitResolved: KnowledgeNode[] = [];
-      if (Array.isArray(raw.targetConceptIds)) {
-        for (const rawCid of raw.targetConceptIds) {
-          if (typeof rawCid !== 'string') continue;
-          const trimmed = rawCid.trim();
-          const direct = nodeById.get(trimmed);
-          if (direct) {
-            explicitResolved.push(direct);
-            continue;
-          }
-          const resolvedId = kgRegistry.resolve(trimmed);
-          if (resolvedId && nodeById.has(resolvedId)) {
-            explicitResolved.push(nodeById.get(resolvedId)!);
-          }
+      const resolution = resolveQuestionConceptMapping(
+        {
+          question: qText,
+          explanationBullets: rawBullets,
+          solutionSteps: steps,
+          coveredChecklistLabels: resolvedChecklistLabels,
+          targetConceptIds: Array.isArray(raw.targetConceptIds)
+            ? raw.targetConceptIds.filter((c): c is string => typeof c === 'string')
+            : undefined,
+        },
+        kg,
+        params.studySet,
+        {
+          preferredTargetConceptIds: params.preferredTargetConceptIds,
+          mappingSourceHint: params.mappingSourceHint,
         }
-      }
+      );
 
-      matchedNodes =
-        explicitResolved.length > 0
-          ? Array.from(new Map(explicitResolved.map((n) => [n.id, n])).values())
-          : kg.nodes.filter((kn) => {
-              const knLower = kn.label.toLowerCase();
-              const canonLower = (kn.canonicalName || '').toLowerCase();
-              return (
-                (knLower.length >= 3 && qLower.includes(knLower)) ||
-                (canonLower.length >= 3 && qLower.includes(canonLower)) ||
-                (kn.aliases || []).some((al) => al.length >= 3 && qLower.includes(al.toLowerCase())) ||
-                kn.keywords.some((kw) => kw.length >= 4 && qLower.includes(kw.toLowerCase()))
-              );
-            });
+      matchedNodes = resolution.matchedNodes;
+      resolvedMappingStatus = resolution.conceptMappingStatus;
+      resolvedMappingConfidence = resolution.conceptMappingConfidence;
+      resolvedMappingSource = resolution.conceptMappingSource;
+      resolvedCandidateConceptIds = resolution.candidateConceptIds;
+      resolvedReconciliationStatus =
+        resolution.targetConceptIds.length > 0 ? 'mapped' : 'unmapped';
 
       if (matchedNodes.length > 0) {
         matchedConceptIds = matchedNodes.slice(0, 3).map((n) => n.id);
         const prereqs = matchedNodes.flatMap((n) => findPrerequisiteAncestors(kg, n.id, 2));
         matchedPrereqIds = Array.from(new Set(prereqs.map((p) => p.id)));
-        matchedEvidenceIds = Array.from(new Set(matchedNodes.flatMap((n) => n.evidenceIds)));
+        const validEvIds = new Set((kg.evidence || []).map((e) => e.id));
+        matchedEvidenceIds = Array.from(
+          new Set(matchedNodes.flatMap((n) => n.evidenceIds || []).filter((eid) => validEvIds.has(eid)))
+        );
         const secIdxs = matchedNodes
           .map((n) => n.relatedStudyGuideSectionIndex)
           .filter((sIdx): sIdx is number => typeof sIdx === 'number');
@@ -2095,6 +2106,12 @@ function normalizeAiQuestionList(params: {
           matchedSectionIndices = Array.from(new Set(secIdxs));
         }
       }
+    } else if (params.preferredTargetConceptIds && params.preferredTargetConceptIds.length > 0) {
+      // Preserve explicit drill target IDs until background KG reconciliation runs
+      matchedConceptIds = params.preferredTargetConceptIds.slice(0, 3);
+      resolvedMappingStatus = 'explicit';
+      resolvedMappingConfidence = 1;
+      resolvedMappingSource = params.mappingSourceHint || 'mindmap_drill';
     }
 
     const baseQuestion: QuestionItem = {
@@ -2156,8 +2173,13 @@ function normalizeAiQuestionList(params: {
       coveredChecklistLabels: resolvedChecklistLabels,
       targetConceptIds: matchedConceptIds,
       prerequisiteConceptIds: matchedPrereqIds,
-      evidenceIds: matchedEvidenceIds,
+      evidenceIds: matchedEvidenceIds && matchedEvidenceIds.length > 0 ? matchedEvidenceIds : undefined,
       relatedSectionIndices: matchedSectionIndices,
+      conceptMappingStatus: resolvedMappingStatus,
+      conceptMappingConfidence: resolvedMappingConfidence,
+      conceptMappingSource: resolvedMappingSource,
+      reconciliationStatus: resolvedReconciliationStatus,
+      candidateConceptIds: resolvedCandidateConceptIds,
       sourcePageNumber:
         typeof raw.sourcePageNumber === 'number' && raw.sourcePageNumber >= 1
           ? Math.round(raw.sourcePageNumber)
@@ -2307,6 +2329,8 @@ async function generateSingleQuestionSubBatch(params: {
   likertLevel: LikertLevel;
   activeIndicators: VariabilityIndicatorId[];
   targetChecklistItems: StudyGuideChecklistItem[];
+  targetConceptIds?: string[];
+  mappingSourceHint?: ConceptMappingSource;
   avoidStems: string[];
   adaptiveDirectivesBlock?: string;
   leanMode: boolean;
@@ -2341,10 +2365,21 @@ async function generateSingleQuestionSubBatch(params: {
           .join('\n')}\nInclude "coveredChecklistIds": ["chk-..."] on each question.`
       : '';
 
+  const explicitTargetHint =
+    params.targetConceptIds && params.targetConceptIds.length > 0
+      ? `\nMANDATORY CONCEPT TARGETS (MUST test these exact canonical concept IDs): ${params.targetConceptIds.join(', ')}`
+      : '';
+
   const kgMandate =
     studySet.knowledgeGraph?.nodes && studySet.knowledgeGraph.nodes.length > 0
-      ? `\n\n${buildKnowledgeGraphPromptContext(studySet.knowledgeGraph, 12)}\nInclude "targetConceptIds": ["kg_..."] referencing the exact concept ID(s) each question tests.`
-      : '';
+      ? `\n\n${buildKnowledgeGraphPromptContext(studySet.knowledgeGraph, {
+          maxNodes: leanMode ? 10 : 14,
+          targetConceptIds: params.targetConceptIds,
+          relatedSectionIndices: targetChecklistItems.map((i) => i.sectionIndex),
+          checklistLabels: targetChecklistItems.map((i) => i.topic),
+          queryText: `${studySet.promptTopic || ''} ${params.context.slice(0, 1000)}`,
+        })}${explicitTargetHint}\nInclude "targetConceptIds": ["kg_..."] referencing the exact concept ID(s) each question tests.`
+      : explicitTargetHint;
 
   const adaptiveBlock = params.adaptiveDirectivesBlock?.trim()
     ? `\n\nCLOSED-LOOP ADAPTIVE & COUNCIL DIRECTIVES:\n${params.adaptiveDirectivesBlock.trim()}`
@@ -2688,6 +2723,8 @@ ${
     likertLevel,
     activeIndicators,
     targetItems: targetChecklistItems,
+    preferredTargetConceptIds: params.targetConceptIds,
+    mappingSourceHint: params.mappingSourceHint,
     requestId: result.requestId,
     usedSlotIndex: result.usedSlotIndex,
     modelId: result.modelId,
@@ -3487,6 +3524,8 @@ export async function generateAdaptiveQuestions(params: {
   likertLevel: LikertLevel;
   activeIndicators: VariabilityIndicatorId[];
   targetChecklistItems?: StudyGuideChecklistItem[];
+  targetConceptIds?: string[];
+  mappingSourceHint?: ConceptMappingSource;
   feedbackLogs?: FeedbackLogEntry[];
   learnerProfile?: LearnerAdaptiveProfile;
   slots: ApiKeySlot[];
@@ -3521,6 +3560,27 @@ export async function generateAdaptiveQuestions(params: {
     targetItems.length > 0
       ? retrieveMaterialContextForChecklist(studySet, targetItems)
       : buildMaterialContext(studySet);
+
+  if (
+    params.targetConceptIds &&
+    params.targetConceptIds.length > 0 &&
+    studySet.knowledgeGraph?.nodes
+  ) {
+    const targetedKgNodes = studySet.knowledgeGraph.nodes.filter((n) =>
+      params.targetConceptIds!.includes(n.id)
+    );
+    if (targetedKgNodes.length > 0) {
+      const conceptFocusBlock = targetedKgNodes
+        .map(
+          (n) =>
+            `[TARGET KONSEP: ${n.label} (${n.id})]\nRingkasan: ${n.summary}${
+              n.detailedDescription ? `\nDetail: ${n.detailedDescription}` : ''
+            }`
+        )
+        .join('\n\n');
+      fullContext = [conceptFocusBlock, fullContext].filter(Boolean).join('\n\n');
+    }
+  }
 
   // Autonomous Web & Wikipedia Search Grounding when no files/materials were uploaded
   let autonomousGroundingBlock = '';
@@ -3682,6 +3742,8 @@ export async function generateAdaptiveQuestions(params: {
         likertLevel,
         activeIndicators,
         targetChecklistItems: batchChecklist,
+        targetConceptIds: params.targetConceptIds,
+        mappingSourceHint: params.mappingSourceHint,
         avoidStems: seenQuestionsPool.slice(-18).map((q) => q.question),
         adaptiveDirectivesBlock: adaptiveBlock,
         leanMode: false,
@@ -3743,6 +3805,8 @@ export async function generateAdaptiveQuestions(params: {
             likertLevel,
             activeIndicators,
             targetChecklistItems: batchChecklist,
+            targetConceptIds: params.targetConceptIds,
+            mappingSourceHint: params.mappingSourceHint,
             avoidStems: [...seenQuestionsPool.slice(-14), ...batchQuestions].map((q) => q.question),
             adaptiveDirectivesBlock: adaptiveBlock,
             leanMode: true,
@@ -3904,6 +3968,8 @@ export async function generateAdaptiveQuestions(params: {
             likertLevel,
             activeIndicators,
             targetChecklistItems: batchChecklist.slice(0, Math.max(1, rejectedIds.size)),
+            targetConceptIds: params.targetConceptIds,
+            mappingSourceHint: params.mappingSourceHint,
             avoidStems: [...seenQuestionsPool.slice(-14), ...chunkFinal].map((q) => q.question),
             adaptiveDirectivesBlock: formatLearnerProfilePromptBlock(learnerProfile, sessionLessons),
             leanMode: false,
@@ -4383,73 +4449,11 @@ function segmentAllMaterialsForArchitect(
   studySet: StudySet,
   maxCharsPerSegment = 9200
 ): string[] {
-  const header = [
-    studySet.title.trim() ? `Judul Study Set: ${formatSourceLabelForPrompt(studySet.title)}` : '',
-    studySet.promptTopic.trim() ? `Fokus Topik: ${studySet.promptTopic}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  if (studySet.materials.length === 0) {
-    return header ? [header] : [];
-  }
-
-  // Build global chapter map so Architect sees the complete book table of contents even on 500+ page PDFs
-  const outlineLines: string[] = [];
-  for (const m of studySet.materials) {
-    const h = buildDocumentHierarchy(m.id, m.title, m.content, m.pageNotes);
-    outlineLines.push(`• ${formatSourceLabelForPrompt(h.docMap.materialTitle)} (${h.docMap.totalPages} hal):`);
-    for (const ch of h.docMap.outlines.slice(0, 24)) {
-      outlineLines.push(`  - ${ch.title} (Hal. ${ch.pageStart}-${ch.pageEnd})`);
-    }
-  }
-  const globalMapHeader =
-    outlineLines.length > 0
-      ? `[PETA BAB GLOBAL SELURUH MATERI — rujukan internal saja, BUKAN bahan soal/topik]\n${outlineLines.join('\n')}\n`
-      : '';
-
-  const allText = studySet.materials
-    .map(
-      (m, idx) =>
-        `[Materi ${idx + 1}: ${formatSourceLabelForPrompt(m.title)}]\n${sanitizeMaterialForSubstance(m.content)}`
-    )
-    .join('\n\n---\n\n');
-
-  if (allText.length <= maxCharsPerSegment) {
-    return [`${header}\n${globalMapHeader}\n${allText}`.trim()];
-  }
-
-  const maxSegments = 8;
-  const stepSpan = maxCharsPerSegment - 300;
-  const totalEstimatedSegments = Math.ceil(allText.length / stepSpan);
-
-  // If document fits within 8 sequential segments, cover 100% sequentially
-  if (totalEstimatedSegments <= maxSegments) {
-    const segments: string[] = [];
-    let cursor = 0;
-    while (cursor < allText.length && segments.length < maxSegments) {
-      const slice = allText.slice(cursor, cursor + maxCharsPerSegment);
-      segments.push(
-        `${header}\n${segments.length === 0 ? globalMapHeader : ''}[Segmen Materi ${segments.length + 1}]\n${slice}`.trim()
-      );
-      cursor += stepSpan;
-    }
-    return segments;
-  }
-
-  // For massive multi-hundred-page textbooks, distribute 8 windows uniformly across 0%..100%
-  // so Chapters 1..Final are all represented instead of cutting off after page ~35.
-  const segments: string[] = [];
-  const maxStart = Math.max(0, allText.length - maxCharsPerSegment);
-  for (let i = 0; i < maxSegments; i++) {
-    const startOffset = Math.round((i * maxStart) / (maxSegments - 1));
-    const slice = allText.slice(startOffset, startOffset + maxCharsPerSegment);
-    const pct = Math.round((startOffset / Math.max(1, allText.length)) * 100);
-    segments.push(
-      `${header}\n${i === 0 ? globalMapHeader : ''}[Segmen Merata ${i + 1}/${maxSegments} (~posisi ${pct}% dokumen)]\n${slice}`.trim()
-    );
-  }
-  return segments;
+  return buildCanonicalSourceSegments(studySet, {
+    maxCharsPerSegment,
+    overlapChars: 350,
+    includeGlobalOutline: true,
+  }).map((s) => s.promptText);
 }
 
 interface RawStudyGuideSection {
@@ -4770,10 +4774,10 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
 
   const kgBlueprint =
     params.knowledgeGraph?.nodes && params.knowledgeGraph.nodes.length > 0
-      ? `\n\n${buildKnowledgeGraphPromptContext(
-          params.knowledgeGraph,
-          params.leanMode ? 10 : 16
-        )}\nMANDATORY: Populate each section's "conceptIds" array with the exact [kg_...] canonical node IDs it explains (and "evidenceIds" with matching [ev_...] IDs when referenced). Align section titles, concept explanations, prerequisites, and checklistTopics directly with these canonical Knowledge Graph nodes.`
+      ? `\n\n${buildKnowledgeGraphPromptContext(params.knowledgeGraph, {
+          maxNodes: params.leanMode ? 10 : 16,
+          queryText: params.segmentText.slice(0, 1200),
+        })}\nMANDATORY: Populate each section's "conceptIds" array with the exact [kg_...] canonical node IDs it explains (and "evidenceIds" with matching [ev_...] IDs when referenced). Align section titles, concept explanations, prerequisites, and checklistTopics directly with these canonical Knowledge Graph nodes.`
       : '';
 
   const result = await callCoarenaWithFailover({
@@ -4893,7 +4897,12 @@ export async function generateStudyGuide(params: {
   onLiveThinking?: (text: string) => void;
 }): Promise<StudyGuideData> {
   throwIfAborted(params.signal);
-  let segments = segmentAllMaterialsForArchitect(params.studySet);
+  const canonicalSegments: CanonicalSourceSegment[] = buildCanonicalSourceSegments(params.studySet, {
+    maxCharsPerSegment: 9200,
+    overlapChars: 350,
+    includeGlobalOutline: true,
+  });
+  let segments = canonicalSegments.map((s) => s.promptText);
   if (segments.length === 0) {
     throw new Error('Tambahkan materi atau topik terlebih dahulu untuk membuat Study Guide.');
   }
@@ -4977,6 +4986,7 @@ export async function generateStudyGuide(params: {
     modelId: params.model,
     requestId: '',
   }));
+  const retriedSegmentIndices: number[] = [];
 
   const handleStreamUpdate: FailoverCallOptions['onStreamUpdate'] = (evt) => {
     if (!params.onLiveThinking) return;
@@ -5046,6 +5056,7 @@ export async function generateStudyGuide(params: {
     // Tier 3: Split segment into 2 smaller lean sub-batches if primary segment call failed
     if (!chunkSuccess) {
       throwIfAborted(params.signal);
+      retriedSegmentIndices.push(i);
       params.onRotationNotice?.(
         `Segmen ${i + 1} dipecah menjadi 2 sub-batch agar Study Guide tetap berhasil...`
       );
@@ -5141,20 +5152,33 @@ export async function generateStudyGuide(params: {
   const checklist: StudyGuideChecklistItem[] = [];
   const overviews: string[] = [];
   const allConnections: string[] = [];
+  const succeededSegmentIndices: number[] = [];
+  const failedSegmentIndices: number[] = [];
   let lastUsedSlot = architectSlotIdx;
   let lastModelId = params.model;
   let lastRequestId = '';
 
-  for (const res of segmentResults) {
+  segmentResults.forEach((res, idx) => {
     if (res.sections.length > 0) {
+      succeededSegmentIndices.push(idx);
       if (res.overview) overviews.push(res.overview);
       if (res.conceptConnections) allConnections.push(...res.conceptConnections);
       appendParsedSectionsToGuide(res.sections, allSections, checklist);
       lastUsedSlot = res.usedSlotIndex;
       lastModelId = res.modelId;
       lastRequestId = res.requestId;
+    } else {
+      failedSegmentIndices.push(idx);
     }
-  }
+  });
+
+  const guideManifest: ProcessingManifest = buildProcessingManifest({
+    pipelineType: 'study_guide',
+    segments: canonicalSegments,
+    succeededIndices: succeededSegmentIndices,
+    failedIndices: failedSegmentIndices,
+    retriedIndices: retriedSegmentIndices,
+  });
 
   // Tier 4: Deterministic Local Fallback if all AI segments failed completely
   if (allSections.length === 0) {
@@ -5187,6 +5211,7 @@ export async function generateStudyGuide(params: {
     conceptConnections: dedupedConnections.length > 0 ? dedupedConnections : undefined,
     sections: allSections,
     sourceSegments: segments,
+    knowledgeGraph: params.studySet.knowledgeGraph,
     language: params.studySet.language,
     authorSlot: lastUsedSlot,
     authorModel: lastModelId,
@@ -5283,6 +5308,13 @@ export async function generateStudyGuide(params: {
     materialFingerprint: fingerprint,
     graphId: persistedKg?.id,
     graphVersion: persistedKg?.version,
+    processingManifest: guideManifest,
+    isPartialCoverage: guideManifest.isPartial,
+    missingCoverageNotes: guideManifest.isPartial
+      ? [
+          `Sebagian segmen sumber (${guideManifest.failedSegments}/${guideManifest.totalSegments}) tidak berhasil dirangkum.`,
+        ]
+      : undefined,
     architectSlot: lastUsedSlot,
     architectModelId: lastModelId,
     auditSummary: councilResult.auditSummary,
@@ -5729,9 +5761,13 @@ export async function generateKnowledgeGraph(params: {
   }
 
   const currentFingerprint = computeMaterialFingerprint(params.studySet);
-  // Reusable graph cache: strictly reuse only when schema, fingerprint, and non-fallback status all match
-  if (isKnowledgeGraphFresh(params.studySet.knowledgeGraph, params.studySet)) {
-    return params.studySet.knowledgeGraph!;
+  // Reusable graph cache: reuse when complete & ready (partial/stale/fallback graphs can be upgraded on explicit call)
+  if (
+    params.studySet.knowledgeGraph &&
+    evaluateKnowledgeGraphReadiness(params.studySet.knowledgeGraph, params.studySet).readinessStatus ===
+      'ready'
+  ) {
+    return params.studySet.knowledgeGraph;
   }
 
   params.onProgress?.('Mendekomposisi struktur materi & mengekstrak entitas Knowledge Graph 4-Layer...');
@@ -5771,11 +5807,16 @@ export async function generateKnowledgeGraph(params: {
   const auditorSlot = roleMap.editorial_critic.assignedSlotIndex;
 
   try {
-    const rawSegments =
-      context.length > 12000
-        ? segmentAllMaterialsForArchitect(params.studySet, 10000).slice(0, 6)
-        : [context];
-    const segments = rawSegments.length > 0 ? rawSegments : [context];
+    const canonicalSegments: CanonicalSourceSegment[] = buildCanonicalSourceSegments(
+      params.studySet,
+      {
+        maxCharsPerSegment: 10000,
+        overlapChars: 350,
+        includeGlobalOutline: true,
+      }
+    );
+    const segments =
+      canonicalSegments.length > 0 ? canonicalSegments.map((s) => s.promptText) : [context];
     const materials = params.studySet.materials || [];
     const singleMaterialId = materials.length === 1 ? materials[0].id : undefined;
     const materialCatalog =
@@ -5862,7 +5903,7 @@ RULES:
 ${SUBSTANCE_ONLY_PROMPT_RULE}
 - Do NOT output markdown code fences or conversational text.`;
 
-    const chunkResults: ExtractedGraphChunkInput[] = [];
+    const chunkResultByIndex = new Map<number, ExtractedGraphChunkInput>();
     let lastModelId: string | undefined = params.model;
     const concurrency = Math.min(2, segments.length);
     let nextIdx = 0;
@@ -5874,6 +5915,9 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           `Mengekstrak Knowledge Graph segmen ${chunkIndex + 1}/${segments.length}...`
         );
       }
+      const segMaterialId = canonicalSegments[chunkIndex]?.materialId;
+      const chunkMatId =
+        segMaterialId && segMaterialId !== 'topic_only' ? segMaterialId : singleMaterialId;
       try {
         const result = await callCoarenaWithFailover({
           slots: coordinator.getSlots(),
@@ -5910,17 +5954,18 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           const salvagedEvidence = salvageArrayItems<KnowledgeEvidence>(result.content, 'evidence');
           rawParsed = { nodes: salvagedNodes, edges: salvagedEdges, evidence: salvagedEvidence };
         }
-        chunkResults.push({
+        chunkResultByIndex.set(chunkIndex, {
           chunkIndex,
           ok: true,
           data: rawParsed,
-          sourceMaterialId: singleMaterialId,
+          sourceMaterialId: chunkMatId,
         });
       } catch (chunkErr) {
         if (isAbortError(chunkErr, params.signal)) throw chunkErr;
-        chunkResults.push({
+        chunkResultByIndex.set(chunkIndex, {
           chunkIndex,
           ok: false,
+          sourceMaterialId: chunkMatId,
           error: chunkErr instanceof Error ? chunkErr.message : String(chunkErr),
         });
       }
@@ -5934,23 +5979,46 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
     });
     await Promise.all(workers);
 
+    // Individual retry pass for failed segments (never discard working segments, recover failed ones once)
+    const retriedChunkIndices: number[] = [];
+    for (let idx = 0; idx < segments.length; idx++) {
+      const res = chunkResultByIndex.get(idx);
+      if (!res || !res.ok) {
+        throwIfAborted(params.signal);
+        retriedChunkIndices.push(idx);
+        params.onProgress?.(
+          `Mencoba ulang segmen Knowledge Graph ${idx + 1}/${segments.length}...`
+        );
+        await extractChunk(idx);
+      }
+    }
+
+    const chunkResults = Array.from(chunkResultByIndex.values()).sort(
+      (a, b) => a.chunkIndex - b.chunkIndex
+    );
+
     if (!chunkResults.some((c) => c.ok)) {
       throw new Error('Seluruh segmen ekstraksi Knowledge Graph gagal diproses.');
     }
 
-    chunkResults.sort((a, b) => a.chunkIndex - b.chunkIndex);
     const firstTitle = chunkResults.find((c) => c.ok && c.data?.title)?.data?.title;
 
     params.onProgress?.('Mengintegrasikan entitas global, validasi struktur & Audit Cakupan Independen...');
     const merged = mergeExtractedGraphChunks({
       title: firstTitle || params.studySet.title,
+      promptTopic: params.studySet.promptTopic,
       subjectFocus: params.studySet.subjectFocus,
+      language: params.studySet.language,
+      explanationLanguage: params.studySet.explanationLanguage,
       existingGraph: params.studySet.knowledgeGraph,
       chunks: chunkResults,
       outlines,
       sourceFingerprint: currentFingerprint,
       modelId: lastModelId,
       validMaterialIds: materials.map((m) => m.id),
+      materials,
+      segments: canonicalSegments,
+      retriedChunkIndices,
       rawSourceSample: context,
     });
 
@@ -6027,7 +6095,10 @@ Return ONLY valid JSON:
               version: validation.graph.version,
               pipelineStage: 'reconciled',
             },
-            { validMaterialIds: (params.studySet.materials || []).map((m) => m.id) }
+            {
+              validMaterialIds: materials.map((m) => m.id),
+              materials,
+            }
           );
           const postAudit = auditKnowledgeGraphCoverage(validation.graph, outlines, context);
           postAudit.sourceChunksProcessed = coverageAudit.sourceChunksProcessed;
@@ -6049,8 +6120,13 @@ Return ONLY valid JSON:
       }
     }
 
-    // Cross-artifact consistency check & mark ready
-    validation.graph.pipelineStage = 'ready';
+    // Cross-artifact consistency check, readiness evaluation & mark ready/partial
+    const isManifestPartial = Boolean(validation.graph.processingManifest?.isPartial);
+    validation.graph.pipelineStage = isManifestPartial ? 'validated' : 'ready';
+    validation.graph.readiness = evaluateKnowledgeGraphReadiness(
+      validation.graph,
+      params.studySet
+    );
     validation.graph.crossArtifactAudit = validateCrossArtifactConsistency({
       ...params.studySet,
       knowledgeGraph: validation.graph,
@@ -6099,9 +6175,11 @@ export async function generateKnowledgeGraphAndMindMap(params: {
 }): Promise<{ knowledgeGraph: KnowledgeGraphData; mindMap: MindMapData }> {
   throwIfAborted(params.signal);
   const existingKg = params.studySet.knowledgeGraph;
-  const kg = isKnowledgeGraphFresh(existingKg, params.studySet)
-    ? existingKg!
-    : await generateKnowledgeGraph(params);
+  const readiness = evaluateKnowledgeGraphReadiness(existingKg, params.studySet);
+  const kg =
+    readiness.readinessStatus === 'ready'
+      ? existingKg!
+      : await generateKnowledgeGraph(params);
   return {
     knowledgeGraph: kg,
     mindMap: convertKnowledgeGraphToMindMap(kg),
@@ -6273,7 +6351,14 @@ export async function generateWeakSpotDrillQuestions(params: {
       : '';
   const kgContext =
     params.studySet.knowledgeGraph?.nodes && params.studySet.knowledgeGraph.nodes.length > 0
-      ? `\n\n${buildKnowledgeGraphPromptContext(params.studySet.knowledgeGraph, 10)}`
+      ? `\n\n${buildKnowledgeGraphPromptContext(params.studySet.knowledgeGraph, {
+          maxNodes: 10,
+          targetConceptIds: (learnerProfile.rootPrerequisiteGaps || []).flatMap((g) => [
+            g.conceptId,
+            g.failedPrerequisiteId,
+          ]),
+          queryText: weakPrompt.slice(0, 600),
+        })}`
       : '';
 
   const coordinator = createSlotCoordinator({

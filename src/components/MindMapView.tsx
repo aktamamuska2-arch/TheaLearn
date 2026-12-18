@@ -230,7 +230,7 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
       {/* Top Header & Graph Controls */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-base font-display font-semibold text-[#F4F3EF]">
               {mindMap?.title ||
                 (isId ? 'Peta Konsep & Knowledge Graph Kanonikal' : 'Canonical Knowledge Graph & Mind Map')}
@@ -246,6 +246,27 @@ export const MindMapView: React.FC<MindMapViewProps> = ({
               >
                 <ShieldCheck className="w-3 h-3" />
                 Audit: {coverageAudit.coverageScorePercent}% ({coverageAudit.overallStatus.toUpperCase()})
+              </span>
+            )}
+            {knowledgeGraph?.readiness && knowledgeGraph.readiness.readinessStatus !== 'ready' && (
+              <span
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono font-medium border bg-[#241D0F] text-[#FDE68A] border-[#E8A838]/40"
+                title={knowledgeGraph.readiness.reasons.join(' ')}
+              >
+                {knowledgeGraph.readiness.readinessStatus === 'usable_partial' &&
+                knowledgeGraph.processingManifest
+                  ? isId
+                    ? `Parsial ${knowledgeGraph.processingManifest.succeededSegments}/${knowledgeGraph.processingManifest.totalSegments} segmen`
+                    : `Partial ${knowledgeGraph.processingManifest.succeededSegments}/${knowledgeGraph.processingManifest.totalSegments} segments`
+                  : knowledgeGraph.readiness.readinessStatus === 'fallback_only'
+                  ? isId
+                    ? 'Cadangan Lokal'
+                    : 'Local Fallback'
+                  : knowledgeGraph.readiness.readinessStatus === 'stale'
+                  ? isId
+                    ? 'Materi Berubah · Perlu Pembaruan'
+                    : 'Stale · Needs Refresh'
+                  : knowledgeGraph.readiness.readinessStatus.toUpperCase()}
               </span>
             )}
           </div>

@@ -1,6 +1,7 @@
 import {
   CriticVerdict,
   GenerationTraceEvent,
+  KnowledgeGraphData,
   StudyGuideAuditStatus,
   StudyGuideAuditSummary,
   StudyGuidePitfall,
@@ -72,6 +73,7 @@ export interface RunStudyGuideAuditCouncilParams {
   conceptConnections?: string[];
   sections: StudyGuideSection[];
   sourceSegments: string[];
+  knowledgeGraph?: KnowledgeGraphData | null;
   language: StudyLanguage;
   authorSlot: number;
   authorModel: string;
@@ -515,13 +517,142 @@ export function computeStudyGuideOverallStatus(params: {
   return 'unverified';
 }
 
-function buildCompactSourceContextForAudit(sourceSegments: string[], maxTotalChars = 11000): string {
-  if (sourceSegments.length === 0) return '';
-  const perSegBudget = Math.max(1200, Math.floor(maxTotalChars / sourceSegments.length));
-  return sourceSegments
-    .map((seg, i) => `[Sumber Segmen ${i + 1}]\n${seg.slice(0, perSegBudget)}`)
-    .join('\n\n---\n\n')
-    .slice(0, maxTotalChars);
+function extractAuditKeywords(text: string): string[] {
+  return Array.from(
+    new Set(
+      (text || '')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, ' ')
+        .split(' ')
+        .filter((w) => w.length >= 4)
+    )
+  ).slice(0, 12);
+}
+
+function extractBestWindowFromSegment(segment: string, keywords: string[], windowBudget: number): string {
+  const trimmed = (segment || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= windowBudget || keywords.length === 0) {
+    return trimmed.slice(0, windowBudget);
+  }
+
+  const windowCount = Math.ceil(trimmed.length / windowBudget);
+  let bestStart = 0;
+  let bestScore = -1;
+  for (let i = 0; i < windowCount; i++) {
+    const start = i * windowBudget;
+    const sliceLower = trimmed.slice(start, start + windowBudget).toLowerCase();
+    let score = 0;
+    for (const kw of keywords) {
+      if (sliceLower.includes(kw)) score += kw.length >= 7 ? 2 : 1;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestStart = start;
+    }
+  }
+  return trimmed.slice(bestStart, bestStart + windowBudget);
+}
+
+export function buildCompactSourceContextForAudit(
+  sourceSegments: string[],
+  sections: StudyGuideSection[] = [],
+  knowledgeGraph?: KnowledgeGraphData | null,
+  maxTotalChars = 12000
+): string {
+  if (sourceSegments.length === 0 && !knowledgeGraph?.evidence?.length) return '';
+
+  const parts: string[] = [];
+  let usedChars = 0;
+
+  // 1. Section-targeted passages across ALL source segments (spanning early, middle, and late pages)
+  const kgEvidenceMap = new Map((knowledgeGraph?.evidence || []).map((e) => [e.id, e]));
+  const selectedSegmentIndices = new Set<number>();
+
+  if (sections.length > 0 && sourceSegments.length > 0) {
+    const perSecBudget = Math.max(
+      700,
+      Math.min(1800, Math.floor((maxTotalChars * 0.65) / Math.max(1, sections.length)))
+    );
+
+    sections.forEach((sec, secIdx) => {
+      if (usedChars >= maxTotalChars * 0.72) return;
+      const keywords = extractAuditKeywords(
+        `${sec.title} ${sec.summary} ${(sec.keyPoints || []).join(' ')}`
+      );
+
+      let bestSegIdx = Math.min(secIdx, sourceSegments.length - 1);
+      let bestScore = -1;
+      sourceSegments.forEach((seg, segIdx) => {
+        const segLower = seg.toLowerCase();
+        let score = 0;
+        if (sec.sourceExcerpt && segLower.includes(sec.sourceExcerpt.toLowerCase().slice(0, 36))) {
+          score += 10;
+        }
+        if (sec.sourcePageNumber && segLower.includes(`halaman ${sec.sourcePageNumber}`)) {
+          score += 8;
+        }
+        for (const kw of keywords) {
+          if (segLower.includes(kw)) score += kw.length >= 7 ? 2 : 1;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestSegIdx = segIdx;
+        }
+      });
+
+      selectedSegmentIndices.add(bestSegIdx);
+      const excerpt = extractBestWindowFromSegment(
+        sourceSegments[bestSegIdx] || '',
+        keywords,
+        perSecBudget
+      );
+      const evSnippets = (sec.evidenceIds || [])
+        .map((eid) => kgEvidenceMap.get(eid))
+        .filter((ev): ev is NonNullable<typeof ev> => Boolean(ev))
+        .slice(0, 2)
+        .map(
+          (ev) =>
+            `  • [Bukti ${ev.id}${ev.verified ? ', verified' : ''}${ev.sourcePageNumber ? `, Hal.${ev.sourcePageNumber}` : ''}]: ${ev.content.slice(0, 180)}`
+        )
+        .join('\n');
+
+      const block = `[Konteks Bab #${secIdx + 1}: ${sec.title} | Segmen ${bestSegIdx + 1}/${sourceSegments.length}]\n${excerpt}${evSnippets ? `\n${evSnippets}` : ''}`;
+      if (usedChars + block.length <= maxTotalChars) {
+        parts.push(block);
+        usedChars += block.length + 6;
+      }
+    });
+  }
+
+  // 2. Ensure unvisited segments across the full document remain represented within remaining budget
+  const remainingSegIndices = sourceSegments
+    .map((_, idx) => idx)
+    .filter((idx) => !selectedSegmentIndices.has(idx));
+
+  if (remainingSegIndices.length > 0 && usedChars < maxTotalChars - 400) {
+    const remBudget = Math.max(
+      450,
+      Math.floor((maxTotalChars - usedChars) / remainingSegIndices.length)
+    );
+    for (const segIdx of remainingSegIndices) {
+      if (usedChars >= maxTotalChars - 200) break;
+      const segText = (sourceSegments[segIdx] || '').trim().slice(0, remBudget);
+      if (!segText) continue;
+      const block = `[Sumber Segmen ${segIdx + 1}/${sourceSegments.length}]\n${segText}`;
+      const truncated = block.slice(0, maxTotalChars - usedChars);
+      parts.push(truncated);
+      usedChars += truncated.length + 6;
+    }
+  } else if (parts.length === 0 && sourceSegments.length > 0) {
+    const perSegBudget = Math.max(900, Math.floor(maxTotalChars / sourceSegments.length));
+    return sourceSegments
+      .map((seg, i) => `[Sumber Segmen ${i + 1}]\n${seg.slice(0, perSegBudget)}`)
+      .join('\n\n---\n\n')
+      .slice(0, maxTotalChars);
+  }
+
+  return parts.join('\n\n---\n\n').slice(0, maxTotalChars);
 }
 
 function serializeSectionsForCritics(sections: StudyGuideSection[]): string {
@@ -549,6 +680,7 @@ export async function runStudyGuideAuditCouncil(
     conceptConnections,
     sections,
     sourceSegments,
+    knowledgeGraph,
     language,
     authorSlot,
     authorModel,
@@ -578,7 +710,11 @@ export async function runStudyGuideAuditCouncil(
       katexErrorsBySection.set(idx, errs);
     }
   });
-  const compactSource = buildCompactSourceContextForAudit(sourceSegments);
+  const compactSource = buildCompactSourceContextForAudit(
+    sourceSegments,
+    sanitizedSections,
+    knowledgeGraph
+  );
   const serializedSections = serializeSectionsForCritics(sanitizedSections);
 
   onProgress?.(

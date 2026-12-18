@@ -698,6 +698,27 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
             </div>
           ) : (
             <div className="space-y-6">
+              {(guide.isPartialCoverage || guide.processingManifest?.isPartial) && (
+                <div className="rounded-xl bg-[#241D0F] border border-[#E8A838]/40 px-4 py-3 flex items-start gap-2.5 text-xs text-[#FDE68A]">
+                  <AlertTriangle className="w-4 h-4 text-[#E8A838] shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-[#F4F3EF]">
+                      {isId
+                        ? 'Cakupan Study Guide Parsial'
+                        : 'Partial Study Guide Coverage'}
+                    </p>
+                    <p>
+                      {guide.processingManifest
+                        ? isId
+                          ? `${guide.processingManifest.succeededSegments}/${guide.processingManifest.totalSegments} segmen sumber berhasil dirangkum.`
+                          : `${guide.processingManifest.succeededSegments}/${guide.processingManifest.totalSegments} source segments summarized.`
+                        : ''}
+                      {guide.missingCoverageNotes ? ` ${guide.missingCoverageNotes}` : ''}
+                    </p>
+                  </div>
+                </div>
+              )}
+
               {/* Executive Overview + Cross-Concept Bridges + Multi-Agent Check & Balance */}
               <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">

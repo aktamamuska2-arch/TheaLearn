@@ -365,6 +365,12 @@ export function parseImportedStudySetJson(rawJson: string): StudySet {
           title: candidate.title,
           promptTopic: typeof candidate.promptTopic === 'string' ? candidate.promptTopic : '',
           materials: Array.isArray(candidate.materials) ? candidate.materials : [],
+          subjectFocus: (candidate.subjectFocus as SubjectFocus) || 'general',
+          language: candidate.language === 'en' || candidate.language === 'auto' ? candidate.language : 'id',
+          explanationLanguage:
+            candidate.explanationLanguage === 'id' || candidate.explanationLanguage === 'en'
+              ? candidate.explanationLanguage
+              : 'auto',
         })
       : null,
     mistakes: Array.isArray(candidate.mistakes)
