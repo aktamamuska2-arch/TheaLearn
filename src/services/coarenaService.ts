@@ -2065,13 +2065,19 @@ function normalizeAiQuestionList(params: {
 
     if (params.studySet.knowledgeGraph?.nodes && params.studySet.knowledgeGraph.nodes.length > 0) {
       const kg = params.studySet.knowledgeGraph;
+      const isStrictDrillTarget =
+        (params.mappingSourceHint === 'contextual_drill' ||
+          params.mappingSourceHint === 'mindmap_drill') &&
+        Boolean(params.preferredTargetConceptIds && params.preferredTargetConceptIds.length > 0);
       const resolution = resolveQuestionConceptMapping(
         {
           question: qText,
           explanationBullets: rawBullets,
           solutionSteps: steps,
           coveredChecklistLabels: resolvedChecklistLabels,
-          targetConceptIds: Array.isArray(raw.targetConceptIds)
+          targetConceptIds: isStrictDrillTarget
+            ? undefined
+            : Array.isArray(raw.targetConceptIds)
             ? raw.targetConceptIds.filter((c): c is string => typeof c === 'string')
             : undefined,
         },
@@ -3554,6 +3560,8 @@ export async function generateAdaptiveQuestions(params: {
   const targetItems =
     params.targetChecklistItems && params.targetChecklistItems.length > 0
       ? params.targetChecklistItems
+      : params.targetConceptIds && params.targetConceptIds.length > 0
+      ? []
       : selectDynamicChecklistTargets(studySet, count, learnerProfile);
 
   let fullContext =
@@ -3561,22 +3569,42 @@ export async function generateAdaptiveQuestions(params: {
       ? retrieveMaterialContextForChecklist(studySet, targetItems)
       : buildMaterialContext(studySet);
 
+  let conceptFocusBlock = '';
   if (
     params.targetConceptIds &&
     params.targetConceptIds.length > 0 &&
     studySet.knowledgeGraph?.nodes
   ) {
-    const targetedKgNodes = studySet.knowledgeGraph.nodes.filter((n) =>
-      params.targetConceptIds!.includes(n.id)
-    );
+    const kg = studySet.knowledgeGraph;
+    const evidenceById = new Map((kg.evidence || []).map((e) => [e.id, e]));
+    const targetedKgNodes = kg.nodes.filter((n) => params.targetConceptIds!.includes(n.id));
     if (targetedKgNodes.length > 0) {
-      const conceptFocusBlock = targetedKgNodes
-        .map(
-          (n) =>
-            `[TARGET KONSEP: ${n.label} (${n.id})]\nRingkasan: ${n.summary}${
-              n.detailedDescription ? `\nDetail: ${n.detailedDescription}` : ''
-            }`
-        )
+      conceptFocusBlock = targetedKgNodes
+        .map((n) => {
+          const directPrereqs = findPrerequisiteAncestors(kg, n.id, 1);
+          const verifiedEvidence = (n.evidenceIds || [])
+            .map((eid) => evidenceById.get(eid))
+            .filter(
+              (ev): ev is NonNullable<typeof ev> =>
+                Boolean(ev && ev.verified && ev.verificationStatus === 'verified')
+            )
+            .slice(0, 2);
+          const lines = [
+            `[TARGET KONSEP: ${n.label} (${n.id})]`,
+            n.definition ? `Definisi: ${n.definition}` : '',
+            n.summary ? `Ringkasan: ${n.summary}` : '',
+            n.detailedDescription ? `Detail: ${n.detailedDescription}` : '',
+            directPrereqs.length > 0
+              ? `Prasyarat langsung: ${directPrereqs.map((p) => p.label).join(', ')}`
+              : '',
+            verifiedEvidence.length > 0
+              ? `Bukti terverifikasi:\n${verifiedEvidence
+                  .map((ev) => `- ${ev.title}: ${(ev.quotedText || ev.content).slice(0, 220)}`)
+                  .join('\n')}`
+              : '',
+          ].filter(Boolean);
+          return lines.join('\n');
+        })
         .join('\n\n');
       fullContext = [conceptFocusBlock, fullContext].filter(Boolean).join('\n\n');
     }
@@ -3722,10 +3750,14 @@ export async function generateAdaptiveQuestions(params: {
       batchChecklist.length > 0
         ? retrieveMaterialContextForChecklist(studySet, batchChecklist)
         : fullContext;
-    const chunkContext =
-      autonomousGroundingBlock && !baseChunkContext.includes('REFERENSI SEARCH OTOMATIS')
-        ? `${baseChunkContext}\n\n${autonomousGroundingBlock}`
+    const focusedChunkContext =
+      conceptFocusBlock && !baseChunkContext.includes('[TARGET KONSEP:')
+        ? [conceptFocusBlock, baseChunkContext].filter(Boolean).join('\n\n')
         : baseChunkContext;
+    const chunkContext =
+      autonomousGroundingBlock && !focusedChunkContext.includes('REFERENSI SEARCH OTOMATIS')
+        ? `${focusedChunkContext}\n\n${autonomousGroundingBlock}`
+        : focusedChunkContext;
     const batchLabel =
       chunkSizes.length > 1 ? `Batch ${bIdx + 1}/${chunkSizes.length} (${batchTarget} soal)` : `${batchTarget} soal`;
 
@@ -3866,6 +3898,8 @@ export async function generateAdaptiveQuestions(params: {
         likertLevel,
         activeIndicators,
         targetChecklistItems: batchChecklist.length > 0 ? batchChecklist : targetItems,
+        targetConceptIds: params.targetConceptIds,
+        mappingSourceHint: params.mappingSourceHint,
       }).map((fq) => stampLocalFallbackAudit(fq));
       chunkFinal = [...chunkFinal, ...localFill];
       params.onTraceEvent?.({
@@ -4035,6 +4069,8 @@ export async function generateAdaptiveQuestions(params: {
             likertLevel,
             activeIndicators,
             targetChecklistItems: batchChecklist.length > 0 ? batchChecklist : targetItems,
+            targetConceptIds: params.targetConceptIds,
+            mappingSourceHint: params.mappingSourceHint,
           }).map((fq) =>
             stampLocalFallbackAudit(
               fq,

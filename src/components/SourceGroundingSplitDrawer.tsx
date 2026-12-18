@@ -7,7 +7,9 @@ import {
 } from '../utils/nativeBinaryStore';
 import { resolveSourceGrounding } from '../utils/sourceGrounding';
 import { RichStudyText } from './RichStudyText';
+import { resolveStudyGuideFocus } from '../utils/learningRecovery';
 import {
+  ArrowLeft,
   BookOpen,
   ChevronLeft,
   ChevronRight,
@@ -26,6 +28,7 @@ interface SourceGroundingSplitDrawerProps {
   request: GroundingRequest;
   uiLang: UiLanguage;
   onOpenStudyGuideSection?: (sectionIndex: number) => void;
+  onBackToContext?: () => void;
   onClose: () => void;
 }
 
@@ -42,6 +45,7 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
   request,
   uiLang,
   onOpenStudyGuideSection,
+  onBackToContext,
   onClose,
 }) => {
   const isId = uiLang === 'id';
@@ -374,16 +378,29 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onClose}
-          title={isId ? 'Tutup panel materi (Esc)' : 'Close source panel (Esc)'}
-          aria-label={isId ? 'Tutup panel materi' : 'Close source panel'}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1E2025] hover:bg-[#261214] border border-[#343840] hover:border-[#F87171]/60 text-xs font-semibold text-[#F4F3EF] hover:text-[#FCA5A5] transition-colors shrink-0 whitespace-nowrap"
-        >
-          <span>{isId ? 'Tutup' : 'Close'}</span>
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onBackToContext && (
+            <button
+              type="button"
+              onClick={onBackToContext}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap"
+              title={isId ? 'Kembali ke Konteks Belajar' : 'Back to Learning Context'}
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>{isId ? 'Konteks' : 'Context'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            title={isId ? 'Tutup panel materi (Esc)' : 'Close source panel (Esc)'}
+            aria-label={isId ? 'Tutup panel materi' : 'Close source panel'}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1E2025] hover:bg-[#261214] border border-[#343840] hover:border-[#F87171]/60 text-xs font-semibold text-[#F4F3EF] hover:text-[#FCA5A5] transition-colors shrink-0 whitespace-nowrap"
+          >
+            <span>{isId ? 'Tutup' : 'Close'}</span>
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Knowledge Graph Concept Path & Learning Dependencies Ribbon */}
@@ -394,22 +411,27 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
               <Network className="w-3.5 h-3.5" />
               <span className="font-semibold uppercase tracking-wider">{isId ? 'Jalur Konsep Knowledge Graph' : 'KG Concept Path'}</span>
             </div>
-            {request.relatedSectionIndex !== undefined && (
-              onOpenStudyGuideSection ? (
+            {(() => {
+              const validSecIdx = resolveStudyGuideFocus(
+                studySet.studyGuide?.sections,
+                request.relatedSectionIndex
+              );
+              if (validSecIdx === null) return null;
+              return onOpenStudyGuideSection ? (
                 <button
                   type="button"
-                  onClick={() => onOpenStudyGuideSection(request.relatedSectionIndex!)}
+                  onClick={() => onOpenStudyGuideSection(validSecIdx)}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0E0F11] hover:bg-[#1E2025] border border-[#34D399]/40 text-[10px] font-mono text-[#34D399] transition-colors"
                 >
                   <BookOpen className="w-3 h-3" />
-                  {isId ? `Buka Study Guide #${request.relatedSectionIndex + 1}` : `Open Study Guide #${request.relatedSectionIndex + 1}`}
+                  {isId ? `Buka Study Guide #${validSecIdx + 1}` : `Open Study Guide #${validSecIdx + 1}`}
                 </button>
               ) : (
                 <span className="text-[10px] font-mono text-[#94969C]">
-                  {isId ? `Bagian Study Guide #${request.relatedSectionIndex + 1}` : `Study Guide Section #${request.relatedSectionIndex + 1}`}
+                  {isId ? `Bagian Study Guide #${validSecIdx + 1}` : `Study Guide Section #${validSecIdx + 1}`}
                 </span>
-              )
-            )}
+              );
+            })()}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -440,6 +462,20 @@ export const SourceGroundingSplitDrawer: React.FC<SourceGroundingSplitDrawerProp
                     </span>
                     <span className="font-semibold text-[#F4F3EF] mr-1">{ev.title}:</span>
                     <span>{ev.content}</span>
+                    {ev.verificationStatus && (
+                      <span
+                        className={`ml-1.5 font-mono text-[10px] ${
+                          ev.verificationStatus === 'verified'
+                            ? 'text-[#34D399]'
+                            : ev.verificationStatus === 'inferred' ||
+                              ev.verificationStatus === 'unverified'
+                            ? 'text-[#FBBF24]'
+                            : 'text-[#94969C]'
+                        }`}
+                      >
+                        ({ev.verificationStatus})
+                      </span>
+                    )}
                   </div>
                 ))}
             </div>

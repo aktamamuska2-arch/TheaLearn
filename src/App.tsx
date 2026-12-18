@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  ActiveConceptDrillContext,
   ApiKeySlot,
   ChecklistItemStatus,
   CoarenaModel,
+  ConceptMappingSource,
   ExamSession,
   FeedbackLogEntry,
   FeynmanSession,
@@ -16,14 +18,18 @@ import {
   MistakeRecord,
   NavTab,
   QuestionItem,
+  QuestionLearningContextRequest,
   QuestionSubmissionPayload,
   QuestionUserFlag,
+  RecoveryReturnContext,
   ResearchProject,
   SlotModelOverrides,
   StudyGuideChecklistItem,
+  StudyGuideSectionFocus,
   StudyLanguage,
   StudySet,
   SubjectFocus,
+  TestRestoreFocus,
   UiLanguage,
   VariabilityIndicatorId,
 } from './types';
@@ -116,6 +122,20 @@ import { ApiKeyManagerModal } from './components/ApiKeyManagerModal';
 import { DifficultySettingsModal } from './components/DifficultySettingsModal';
 import { ReasoningTraceDrawer } from './components/ReasoningTraceDrawer';
 import { SourceGroundingSplitDrawer } from './components/SourceGroundingSplitDrawer';
+import {
+  OpenStudyGuideSectionPayload,
+  QuestionLearningContextDrawer,
+} from './components/QuestionLearningContextDrawer';
+import {
+  buildContextualDrillRequestParams,
+  ContextualDrillTarget,
+  isRecoveryContextValidForSet,
+  mergeDrillQuestionsSafely,
+  resolveQuestionLearningContext,
+  resolveReturnQuestionIndex,
+  resolveStudyGuideFocus,
+  shouldAcceptAsyncRecoveryResult,
+} from './utils/learningRecovery';
 import { deleteMaterialBinariesBulk } from './utils/nativeBinaryStore';
 import {
   AlertTriangle,
@@ -188,6 +208,18 @@ export default function App() {
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : false
   );
   const [groundingRequest, setGroundingRequest] = useState<GroundingRequest | null>(null);
+  const [learningContextRequest, setLearningContextRequest] =
+    useState<QuestionLearningContextRequest | null>(null);
+  const [returnToContextAfterGrounding, setReturnToContextAfterGrounding] =
+    useState<QuestionLearningContextRequest | null>(null);
+  const [recoveryReturn, setRecoveryReturn] = useState<RecoveryReturnContext | null>(null);
+  const [studyGuideFocus, setStudyGuideFocus] = useState<StudyGuideSectionFocus | null>(null);
+  const [activeDrillContext, setActiveDrillContext] =
+    useState<ActiveConceptDrillContext | null>(null);
+  const [drillingConceptId, setDrillingConceptId] = useState<string | null>(null);
+  const [contextualDrillError, setContextualDrillError] = useState<string | null>(null);
+  const [testRestoreFocus, setTestRestoreFocus] = useState<TestRestoreFocus | null>(null);
+  const [mountedTestSetIds, setMountedTestSetIds] = useState<string[]>([]);
 
   // Generation, Background Prefetch & Celebration state
   const [isGenerating, setIsGenerating] = useState(false);
@@ -218,6 +250,8 @@ export default function App() {
   const reauditLockRef = useRef(false);
   const reauditCooldownUntilRef = useRef(0);
   const studySetsRef = useRef<StudySet[]>(studySets);
+  const activeSetIdRef = useRef<string>(activeSetId);
+  const drillingConceptKeyRef = useRef<string | null>(null);
   const slotsRef = useRef<ApiKeySlot[]>(slots);
   const activeSlotRef = useRef<number>(activeSlotIndex);
   const questionResetEpochRef = useRef<number>(0);
@@ -464,12 +498,32 @@ export default function App() {
     setPendingRemedialCount(remainingRemedial.length);
   }, []);
 
+  const clearRecoveryUiState = useCallback((forSetId?: string) => {
+    setLearningContextRequest(null);
+    setReturnToContextAfterGrounding(null);
+    setContextualDrillError(null);
+    setDrillingConceptId(null);
+    drillingConceptKeyRef.current = null;
+    setTestRestoreFocus(null);
+    if (!forSetId) {
+      setRecoveryReturn(null);
+      setStudyGuideFocus(null);
+      setActiveDrillContext(null);
+    } else {
+      setRecoveryReturn((prev) => (prev?.studySetId === forSetId ? null : prev));
+      setStudyGuideFocus((prev) => (prev?.studySetId === forSetId ? null : prev));
+      setActiveDrillContext((prev) => (prev?.studySetId === forSetId ? null : prev));
+    }
+  }, []);
+
   useEffect(() => {
+    activeSetIdRef.current = activeSetId;
+    clearRecoveryUiState();
     const closingSetId = activeSetId;
     return () => {
       abortTasksForSet(closingSetId);
     };
-  }, [activeSetId, abortTasksForSet]);
+  }, [activeSetId, abortTasksForSet, clearRecoveryUiState]);
 
   useEffect(() => {
     return () => {
@@ -479,6 +533,15 @@ export default function App() {
 
   const activeSet =
     studySets.find((s) => s.id === activeSetId) ?? studySets[0];
+
+  useEffect(() => {
+    activeSetIdRef.current = activeSet?.id ?? '';
+    if (activeTab === 'test' && activeSet?.id) {
+      setMountedTestSetIds((prev) =>
+        prev.includes(activeSet.id) ? prev : [...prev, activeSet.id]
+      );
+    }
+  }, [activeTab, activeSet?.id]);
 
   const updateSetById = useCallback((setId: string, updater: (prev: StudySet) => StudySet) => {
     setStudySets((prev) =>
@@ -499,18 +562,177 @@ export default function App() {
   );
 
   const handleOpenGrounding = useCallback((req: GroundingRequest) => {
+    setLearningContextRequest(null);
+    setReturnToContextAfterGrounding(null);
     setGroundingRequest(req);
   }, []);
 
-  const handleOpenStudyGuideSection = useCallback((sectionIndex: number) => {
-    setActiveTab('study_guide');
-    setTimeout(() => {
-      const el = document.getElementById(`guide-section-${sectionIndex}`);
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
-    }, 120);
+  const handleOpenQuestionContext = useCallback((req: QuestionLearningContextRequest) => {
+    setGroundingRequest(null);
+    setReturnToContextAfterGrounding(null);
+    setContextualDrillError(null);
+    setLearningContextRequest(req);
   }, []);
+
+  const handleOpenSourceFromContext = useCallback(
+    (req: GroundingRequest) => {
+      if (learningContextRequest) {
+        setReturnToContextAfterGrounding(learningContextRequest);
+      }
+      setLearningContextRequest(null);
+      setGroundingRequest(req);
+    },
+    [learningContextRequest]
+  );
+
+  const handleBackToContextFromGrounding = useCallback(() => {
+    setGroundingRequest(null);
+    setLearningContextRequest(returnToContextAfterGrounding);
+    setReturnToContextAfterGrounding(null);
+  }, [returnToContextAfterGrounding]);
+
+  const buildQuestionReturnLabel = useCallback(
+    (req: Pick<QuestionLearningContextRequest, 'questionIndex' | 'sourceMode' | 'examStatus'>) => {
+      const num = req.questionIndex + 1;
+      if (req.sourceMode === 'test') {
+        if (req.examStatus === 'completed') {
+          return isId ? `Soal #${num} · Review Ujian` : `Question #${num} · Exam Review`;
+        }
+        return isId ? `Soal #${num} · Ujian` : `Question #${num} · Exam`;
+      }
+      return isId ? `Soal #${num} · Smart Study` : `Question #${num} · Smart Study`;
+    },
+    [isId]
+  );
+
+  const handleOpenStudyGuideSection = useCallback(
+    (sectionIndex: number) => {
+      const targetSet = studySetsRef.current.find((s) => s.id === activeSetIdRef.current) ?? activeSet;
+      const validIdx = resolveStudyGuideFocus(targetSet?.studyGuide?.sections, sectionIndex);
+      if (targetSet && validIdx !== null) {
+        setStudyGuideFocus({
+          studySetId: targetSet.id,
+          sectionIndex: validIdx,
+          nonce: Date.now(),
+        });
+        setActiveTab('study_guide');
+      } else if (validIdx !== null) {
+        setActiveTab('study_guide');
+      }
+    },
+    [activeSet]
+  );
+
+  const handleNavigateToStudyGuideFromContext = useCallback(
+    (payload: OpenStudyGuideSectionPayload) => {
+      if (!activeSet) return;
+      const validIdx = resolveStudyGuideFocus(activeSet.studyGuide?.sections, payload.sectionIndex);
+      if (validIdx === null) return;
+      if (learningContextRequest && learningContextRequest.studySetId === activeSet.id) {
+        const questionLabel = buildQuestionReturnLabel(learningContextRequest);
+        setRecoveryReturn({
+          studySetId: activeSet.id,
+          sourceMode: learningContextRequest.sourceMode,
+          questionId: learningContextRequest.question.id,
+          questionIndex: learningContextRequest.questionIndex,
+          questionLabel,
+          conceptLabel: payload.conceptLabel,
+          examSessionId: learningContextRequest.examSessionId,
+          examStatus: learningContextRequest.examStatus,
+          reason: 'study_guide',
+        });
+        setStudyGuideFocus({
+          studySetId: activeSet.id,
+          sectionIndex: validIdx,
+          conceptId: payload.conceptId,
+          conceptLabel: payload.conceptLabel,
+          mappingStatus: payload.mappingStatus,
+          matchReason: payload.matchReason,
+          isConceptualOnly: payload.isConceptualOnly,
+          sourceQuestionLabel: questionLabel,
+          highlightedPassage: payload.highlightedPassage,
+          nonce: Date.now(),
+        });
+      } else {
+        setStudyGuideFocus({
+          studySetId: activeSet.id,
+          sectionIndex: validIdx,
+          conceptId: payload.conceptId,
+          conceptLabel: payload.conceptLabel,
+          mappingStatus: payload.mappingStatus,
+          matchReason: payload.matchReason,
+          isConceptualOnly: payload.isConceptualOnly,
+          highlightedPassage: payload.highlightedPassage,
+          nonce: Date.now(),
+        });
+      }
+      setLearningContextRequest(null);
+      setReturnToContextAfterGrounding(null);
+      setActiveTab('study_guide');
+    },
+    [activeSet, buildQuestionReturnLabel, learningContextRequest]
+  );
+
+  const handleNavigateFromQuestionToStudyGuide = useCallback(
+    (question: QuestionItem, sectionIndex: number, questionIndex: number) => {
+      if (!activeSet) return;
+      const validIdx = resolveStudyGuideFocus(activeSet.studyGuide?.sections, sectionIndex);
+      if (validIdx === null) return;
+      const ctx = resolveQuestionLearningContext(activeSet, question);
+      const questionLabel = isId
+        ? `Soal #${questionIndex + 1} · Smart Study`
+        : `Question #${questionIndex + 1} · Smart Study`;
+      setRecoveryReturn({
+        studySetId: activeSet.id,
+        sourceMode: 'smart_study',
+        questionId: question.id,
+        questionIndex,
+        questionLabel,
+        conceptLabel: ctx.primaryConcept?.node.label,
+        reason: 'study_guide',
+      });
+      setStudyGuideFocus({
+        studySetId: activeSet.id,
+        sectionIndex: validIdx,
+        conceptId: ctx.primaryConcept?.node.id,
+        conceptLabel: ctx.primaryConcept?.node.label,
+        mappingStatus: ctx.mappingStatus,
+        matchReason: ctx.primarySection?.sectionIndex === validIdx ? ctx.primarySection.matchReason : undefined,
+        isConceptualOnly: ctx.primarySection?.isConceptualOnly ?? true,
+        sourceQuestionLabel: questionLabel,
+        nonce: Date.now(),
+      });
+      setActiveTab('study_guide');
+    },
+    [activeSet, isId]
+  );
+
+  const handleReturnToAssessment = useCallback(
+    (overrideReturn?: RecoveryReturnContext) => {
+      const target = overrideReturn || recoveryReturn;
+      if (!activeSet || !isRecoveryContextValidForSet(target, activeSet.id) || !target) return;
+      if (target.sourceMode === 'test') {
+        setTestRestoreFocus({
+          examSessionId: target.examSessionId,
+          questionId: target.questionId,
+          questionIndex: target.questionIndex,
+          nonce: Date.now(),
+        });
+        setActiveTab('test');
+      } else {
+        const idx = resolveReturnQuestionIndex(activeSet.questions, target);
+        setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: idx }));
+        setActiveTab('smart_study');
+      }
+      if (target.reason === 'concept_drill') {
+        setActiveDrillContext(null);
+      } else {
+        setStudyGuideFocus(null);
+      }
+      setRecoveryReturn(null);
+    },
+    [activeSet, recoveryReturn]
+  );
 
   const handleSaveFeynmanSession = useCallback(
     (sessionKey: string, session: FeynmanSession) => {
@@ -1855,6 +2077,7 @@ export default function App() {
     });
     setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: 0 }));
     setStarCelebration(null);
+    clearRecoveryUiState(activeSet.id);
     showToast(
       isId
         ? 'Quiz Smart Study dibatalkan & dimulai ulang dari Soal #1.'
@@ -1881,6 +2104,7 @@ export default function App() {
     }));
     setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: 0 }));
     setStarCelebration(null);
+    clearRecoveryUiState(activeSet.id);
     showToast(
       isId
         ? 'Seluruh soal pada Study Set ini telah dihapus.'
@@ -1908,6 +2132,7 @@ export default function App() {
     updateSetById(activeSet.id, () => clearedSet);
     setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: 0 }));
     setStarCelebration(null);
+    clearRecoveryUiState(activeSet.id);
     await handleGenerateQuestions(4, clearedSet);
   };
 
@@ -1998,37 +2223,121 @@ export default function App() {
     }
   };
 
-  const handleDrillMindMapNode = async (node: MindMapNode) => {
+  const launchConceptDrill = async (
+    target: ContextualDrillTarget,
+    options?: {
+      sourceReturn?: RecoveryReturnContext;
+      mappingSourceHint?: ConceptMappingSource;
+      count?: number;
+    }
+  ) => {
     if (!activeSet) return;
+    const targetSetId = activeSet.id;
+    const drillParams = buildContextualDrillRequestParams(activeSet, target, {
+      mappingSourceHint: options?.mappingSourceHint || 'contextual_drill',
+    });
+    if (!drillParams) {
+      const msg = isId
+        ? 'Konsep target tidak valid untuk membuat latihan terarah.'
+        : 'Target concept is not valid for starting a focused drill.';
+      setContextualDrillError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    const lockKey = `${targetSetId}::${drillParams.conceptId}`;
+    if (drillingConceptKeyRef.current === lockKey) return;
+    drillingConceptKeyRef.current = lockKey;
+    setDrillingConceptId(drillParams.conceptId);
+    setContextualDrillError(null);
+
     abortBackgroundQuestionTasks();
     explicitGenAbortRef.current?.abort();
     const controller = new AbortController();
     explicitGenAbortRef.current = controller;
+    abortSetOwnerRef.current.set(controller, targetSetId);
 
-    const targetSetId = activeSet.id;
-    const initialPrevCount = activeSet.questions.length;
     const epochAtStart = questionResetEpochRef.current;
     let unlockedUi = false;
+    let accumulatedInsertedIds: string[] = [];
+
+    const canAccept = () =>
+      shouldAcceptAsyncRecoveryResult({
+        isAborted: controller.signal.aborted,
+        activeSetId: activeSetIdRef.current,
+        targetSetId,
+        currentEpoch: questionResetEpochRef.current,
+        startEpoch: epochAtStart,
+      });
+
+    const applyIncomingBatch = (incoming: QuestionItem[]) => {
+      if (incoming.length === 0 || !canAccept()) return;
+      const latestSet =
+        studySetsRef.current.find((s) => s.id === targetSetId) ?? activeSet;
+      const projected = mergeDrillQuestionsSafely(latestSet.questions, incoming);
+      const newlyAddedIds = projected.insertedIds.filter(
+        (id) => !accumulatedInsertedIds.includes(id)
+      );
+      if (newlyAddedIds.length === 0) return;
+
+      const jumpIndex =
+        projected.firstInsertedIndex >= 0
+          ? projected.firstInsertedIndex
+          : latestSet.questions.length;
+
+      updateSetById(targetSetId, (prev) => {
+        const merged = mergeDrillQuestionsSafely(prev.questions, incoming);
+        if (merged.insertedIds.length === 0) return prev;
+        return {
+          ...prev,
+          questions: merged.questions,
+          updatedAt: Date.now(),
+        };
+      });
+
+      accumulatedInsertedIds = [...accumulatedInsertedIds, ...newlyAddedIds];
+
+      if (options?.sourceReturn) {
+        const drillCtx: ActiveConceptDrillContext = {
+          studySetId: targetSetId,
+          conceptId: drillParams.conceptId,
+          conceptLabel: drillParams.conceptLabel,
+          isPrerequisite: drillParams.isPrerequisite,
+          parentConceptLabel: drillParams.parentConceptLabel,
+          insertedQuestionIds: accumulatedInsertedIds,
+          sourceReturn: options.sourceReturn,
+          startedAt: Date.now(),
+        };
+        setActiveDrillContext(drillCtx);
+        setRecoveryReturn(options.sourceReturn);
+      }
+
+      if (!unlockedUi) {
+        unlockedUi = true;
+        setQuestionIndexBySet((prev) => ({ ...prev, [targetSetId]: jumpIndex }));
+        setLearningContextRequest(null);
+        setReturnToContextAfterGrounding(null);
+        setActiveTab('smart_study');
+        setIsGenerating(false);
+        setGenerationTarget(null);
+        setIsBackgroundPrefetching(true);
+      }
+    };
 
     setIsGenerating(true);
     setGenerationTarget('questions');
     try {
-      const targetConceptId = node.kgNodeId || node.id;
-      const matchingChecklist =
-        typeof node.studyGuideSectionIndex === 'number' && activeSet.studyGuide?.checklist
-          ? activeSet.studyGuide.checklist.filter(
-              (c) => c.sectionIndex === node.studyGuideSectionIndex
-            )
-          : undefined;
       const res = await generateAdaptiveQuestions({
         studySet: activeSet,
-        count: 4,
+        count: options?.count ?? 3,
         likertLevel: activeSet.likertLevel,
         activeIndicators: activeSet.enabledIndicators,
         targetChecklistItems:
-          matchingChecklist && matchingChecklist.length > 0 ? matchingChecklist : undefined,
-        targetConceptIds: targetConceptId ? [targetConceptId] : undefined,
-        mappingSourceHint: 'mindmap_drill',
+          drillParams.matchingChecklistItems.length > 0
+            ? drillParams.matchingChecklistItems
+            : undefined,
+        targetConceptIds: drillParams.targetConceptIds,
+        mappingSourceHint: drillParams.mappingSourceHint,
         feedbackLogs,
         slots: slotsRef.current,
         activeSlotIndex: activeSlotRef.current,
@@ -2043,60 +2352,43 @@ export default function App() {
         onTraceEvent: appendTraceEvent,
         onLiveThinking: setLiveThinkingText,
         onBatchReady: (batchQuestions) => {
-          if (
-            controller.signal.aborted ||
-            questionResetEpochRef.current !== epochAtStart ||
-            batchQuestions.length === 0
-          ) {
-            return;
-          }
-          updateSetById(targetSetId, (prev) => {
-            const existingIds = new Set(prev.questions.map((q) => q.id));
-            const unique = batchQuestions.filter((q) => !existingIds.has(q.id));
-            if (unique.length === 0) return prev;
-            return {
-              ...prev,
-              questions: [...prev.questions, ...unique],
-              updatedAt: Date.now(),
-            };
-          });
-          if (!unlockedUi) {
-            unlockedUi = true;
-            setQuestionIndexBySet((prev) => ({ ...prev, [targetSetId]: initialPrevCount }));
-            setActiveTab('smart_study');
-            setIsGenerating(false);
-            setGenerationTarget(null);
-            setIsBackgroundPrefetching(true);
-          }
+          applyIncomingBatch(batchQuestions);
         },
       });
-      if (controller.signal.aborted) return;
-      if (!unlockedUi && questionResetEpochRef.current === epochAtStart && res.questions.length > 0) {
-        updateSetById(targetSetId, (prev) => {
-          const existingIds = new Set(prev.questions.map((q) => q.id));
-          const unique = res.questions.filter((q) => !existingIds.has(q.id));
-          return {
-            ...prev,
-            questions: [...prev.questions, ...unique],
-            updatedAt: Date.now(),
-          };
-        });
-        setQuestionIndexBySet((prev) => ({ ...prev, [targetSetId]: initialPrevCount }));
-        setActiveTab('smart_study');
+      if (!canAccept()) return;
+      if (res.questions.length > 0) {
+        applyIncomingBatch(res.questions);
+      }
+      if (accumulatedInsertedIds.length === 0) {
+        const msg = isId
+          ? `Tidak ada soal latihan baru yang dihasilkan untuk "${drillParams.conceptLabel}".`
+          : `No new practice questions were generated for "${drillParams.conceptLabel}".`;
+        setContextualDrillError(msg);
+        showToast(msg, 'error');
+        return;
       }
       showToast(
         isId
-          ? `${res.questions.length} soal terarah untuk "${node.label}" siap dilatih.`
-          : `${res.questions.length} targeted questions for "${node.label}" ready.`,
+          ? `${accumulatedInsertedIds.length} soal terarah untuk "${drillParams.conceptLabel}" siap dilatih.`
+          : `${accumulatedInsertedIds.length} targeted questions for "${drillParams.conceptLabel}" ready.`,
         'success'
       );
     } catch (err) {
       if (isAbortError(err, controller.signal)) return;
-      showToast(
-        err instanceof Error ? err.message : 'Gagal membuat latihan konsep.',
-        'error'
-      );
+      if (!canAccept()) return;
+      const msg =
+        err instanceof Error
+          ? err.message
+          : isId
+          ? 'Gagal membuat latihan konsep terarah.'
+          : 'Failed to generate targeted concept drill.';
+      setContextualDrillError(msg);
+      showToast(msg, 'error');
     } finally {
+      if (drillingConceptKeyRef.current === lockKey) {
+        drillingConceptKeyRef.current = null;
+        setDrillingConceptId(null);
+      }
       if (explicitGenAbortRef.current === controller) {
         explicitGenAbortRef.current = null;
         setIsGenerating(false);
@@ -2104,6 +2396,40 @@ export default function App() {
         setIsBackgroundPrefetching(false);
       }
     }
+  };
+
+  const handleDrillMindMapNode = async (node: MindMapNode) => {
+    await launchConceptDrill(
+      {
+        conceptId: node.kgNodeId || node.id,
+        conceptLabel: node.label,
+        relatedSectionIndex: node.studyGuideSectionIndex,
+      },
+      { mappingSourceHint: 'mindmap_drill', count: 4 }
+    );
+  };
+
+  const handleDrillConceptFromContext = async (target: ContextualDrillTarget) => {
+    if (!activeSet) return;
+    const sourceReturn: RecoveryReturnContext | undefined =
+      learningContextRequest && learningContextRequest.studySetId === activeSet.id
+        ? {
+            studySetId: activeSet.id,
+            sourceMode: learningContextRequest.sourceMode,
+            questionId: learningContextRequest.question.id,
+            questionIndex: learningContextRequest.questionIndex,
+            questionLabel: buildQuestionReturnLabel(learningContextRequest),
+            conceptLabel: target.conceptLabel,
+            examSessionId: learningContextRequest.examSessionId,
+            examStatus: learningContextRequest.examStatus,
+            reason: 'concept_drill',
+          }
+        : undefined;
+    await launchConceptDrill(target, {
+      sourceReturn,
+      mappingSourceHint: 'contextual_drill',
+      count: 3,
+    });
   };
 
   const handleRecordExamMistakes = (newMistakes: MistakeRecord[]) => {
@@ -3057,237 +3383,268 @@ export default function App() {
         {/* Main Content Workspace + Bi-directional Source Grounding Split Pane */}
         <div className="flex-1 flex flex-col lg:flex-row min-w-0 min-h-0">
           <main className="flex-1 overflow-y-auto bg-[#111214] relative min-w-0">
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={`${activeTab}-${activeSet?.id ?? 'none'}`}
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-              className="min-h-full"
+          {/* Keep SmartStudyView & TestView mounted per activeSet.id so learning recovery preserves session state & exam timer */}
+          {activeSet && (
+            <div
+              key={`smart-study-${activeSet.id}`}
+              className={activeTab === 'smart_study' ? 'min-h-full' : 'hidden'}
             >
-              {activeTab === 'home' && (
-                <HomeView
-                  studySets={studySets}
-                  activeSetId={activeSet?.id ?? ''}
-                  uiLang={uiLang}
-                  configuredKeyCount={configuredKeyCount}
-                  onSelectSet={(id, nav) => {
-                    setActiveSetId(id);
-                    setStarCelebration(null);
-                    setGroundingRequest(null);
-                    if (nav) setActiveTab(nav);
-                  }}
-                  onCreateNewSet={handleCreateNewSet}
-                  onImportStudySet={(imported) => {
-                    setStudySets((prev) => [imported, ...prev]);
-                    setActiveSetId(imported.id);
-                    setActiveTab('smart_study');
-                    showToast(
-                      isId
-                        ? `Study Set "${imported.title}" berhasil diimpor.`
-                        : `Imported "${imported.title}".`,
-                      'success'
-                    );
-                  }}
-                  onDeleteSet={(id) => {
-                    const targetSet = studySets.find((s) => s.id === id);
-                    if (targetSet) {
-                      void deleteMaterialBinariesBulk(
-                        targetSet.materials.map((m) => m.id)
-                      );
-                    }
-                    if (activeSetId === id) {
-                      abortAllSetScopedTasks();
+              <SmartStudyView
+                studySet={activeSet}
+                uiLang={uiLang}
+                currentIndex={questionIndexBySet[activeSet.id] ?? 0}
+                isGenerating={isGenerating}
+                isBackgroundPrefetching={isBackgroundPrefetching}
+                pendingRemedialCount={pendingRemedialCount}
+                starCelebration={starCelebration}
+                slots={slots}
+                activeSlotIndex={activeSlotIndex}
+                selectedModel={selectedModel}
+                slotModelOverrides={slotModelOverrides}
+                onSlotsChange={syncSlots}
+                onActiveSlotChange={syncActiveSlot}
+                onRotationNotice={(msg) => showToast(msg, 'info')}
+                onSelectIndex={(idx) =>
+                  setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: idx }))
+                }
+                onAnswerQuestion={handleAnswerQuestion}
+                onSkipQuestion={handleSkipQuestion}
+                onRateQuestion={handleRateQuestion}
+                onFlagQuestion={handleFlagQuestion}
+                onGenerateMoreQuestions={handleGenerateQuestions}
+                onGenerateStudyGuide={handleGenerateStudyGuide}
+                onDrillChecklistItem={handleDrillChecklistItem}
+                onShuffleQuestions={handleShuffleQuestions}
+                onRestartSmartStudy={handleRestartSmartStudy}
+                onClearAllQuestions={handleClearAllQuestions}
+                onClearAndRegenerateQuestions={handleClearAndRegenerateQuestions}
+                onOpenDifficultySettings={() => setIsDifficultyModalOpen(true)}
+                onFeedbackTutorReply={handleFeedbackTutorReply}
+                onDismissCelebration={() => setStarCelebration(null)}
+                onOpenGrounding={handleOpenGrounding}
+                onOpenQuestionContext={handleOpenQuestionContext}
+                onOpenStudyGuideSection={handleOpenStudyGuideSection}
+                onNavigateToStudyGuideFromQuestion={handleNavigateFromQuestionToStudyGuide}
+                activeDrillContext={activeDrillContext}
+                onReturnFromDrill={() => {
+                  if (activeDrillContext) {
+                    handleReturnToAssessment(activeDrillContext.sourceReturn);
+                  }
+                }}
+                onDismissDrillBanner={() => setActiveDrillContext(null)}
+                onSaveFeynmanSession={handleSaveFeynmanSession}
+              />
+            </div>
+          )}
+
+          {activeSet && (activeTab === 'test' || mountedTestSetIds.includes(activeSet.id)) && (
+            <div
+              key={`test-${activeSet.id}`}
+              className={activeTab === 'test' ? 'min-h-full' : 'hidden'}
+            >
+              <TestView
+                studySet={activeSet}
+                uiLang={uiLang}
+                slots={slots}
+                activeSlotIndex={activeSlotIndex}
+                selectedModel={selectedModel}
+                slotModelOverrides={slotModelOverrides}
+                availableModels={availableModels}
+                examHistory={examHistory}
+                feedbackLogs={feedbackLogs}
+                isActiveTab={activeTab === 'test'}
+                restoreFocus={testRestoreFocus}
+                onConsumedRestoreFocus={() => setTestRestoreFocus(null)}
+                onEnsureArchitect={() => {
+                  void ensureStudyGuideArchitect(activeSet, false).catch(() => {});
+                }}
+                onSlotsChange={syncSlots}
+                onSlotMutate={mutateSlot}
+                onActiveSlotChange={syncActiveSlot}
+                onRotationNotice={(msg) => showToast(msg, 'info')}
+                onTraceEvent={appendTraceEvent}
+                onLiveThinking={setLiveThinkingText}
+                onSaveExamResult={(session) =>
+                  setExamHistory((prev) => [session, ...prev])
+                }
+                onRecordExamMistakes={handleRecordExamMistakes}
+                onSyncQuestionFlag={handleSyncQuestionFlagFromTest}
+                onOpenGrounding={handleOpenGrounding}
+                onOpenQuestionContext={handleOpenQuestionContext}
+              />
+            </div>
+          )}
+
+          <AnimatePresence mode="wait">
+            {activeTab !== 'smart_study' && activeTab !== 'test' && (
+              <motion.div
+                key={`${activeTab}-${activeSet?.id ?? 'none'}`}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                className="min-h-full"
+              >
+                {activeTab === 'home' && (
+                  <HomeView
+                    studySets={studySets}
+                    activeSetId={activeSet?.id ?? ''}
+                    uiLang={uiLang}
+                    configuredKeyCount={configuredKeyCount}
+                    onSelectSet={(id, nav) => {
+                      setActiveSetId(id);
+                      setStarCelebration(null);
                       setGroundingRequest(null);
-                    }
-                    setStudySets((prev) => {
-                      const next = prev.filter((s) => s.id !== id);
-                      if (activeSetId === id && next[0]) {
-                        setActiveSetId(next[0].id);
+                      if (nav) setActiveTab(nav);
+                    }}
+                    onCreateNewSet={handleCreateNewSet}
+                    onImportStudySet={(imported) => {
+                      setStudySets((prev) => [imported, ...prev]);
+                      setActiveSetId(imported.id);
+                      setActiveTab('smart_study');
+                      showToast(
+                        isId
+                          ? `Study Set "${imported.title}" berhasil diimpor.`
+                          : `Imported "${imported.title}".`,
+                        'success'
+                      );
+                    }}
+                    onDeleteSet={(id) => {
+                      const targetSet = studySets.find((s) => s.id === id);
+                      if (targetSet) {
+                        void deleteMaterialBinariesBulk(
+                          targetSet.materials.map((m) => m.id)
+                        );
                       }
-                      return next;
-                    });
-                  }}
-                  onUpdateSetSubject={(id: string, subjectFocus: SubjectFocus) => {
-                    updateSetById(id, (prev) => ({
-                      ...prev,
-                      subjectFocus,
-                      updatedAt: Date.now(),
-                    }));
-                  }}
-                  onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
-                />
-              )}
+                      if (activeSetId === id) {
+                        abortAllSetScopedTasks();
+                        setGroundingRequest(null);
+                        clearRecoveryUiState();
+                      }
+                      setStudySets((prev) => {
+                        const next = prev.filter((s) => s.id !== id);
+                        if (activeSetId === id && next[0]) {
+                          setActiveSetId(next[0].id);
+                        }
+                        return next;
+                      });
+                    }}
+                    onUpdateSetSubject={(id: string, subjectFocus: SubjectFocus) => {
+                      updateSetById(id, (prev) => ({
+                        ...prev,
+                        subjectFocus,
+                        updatedAt: Date.now(),
+                      }));
+                    }}
+                    onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
+                  />
+                )}
 
-              {activeTab === 'materials' && activeSet && (
-                <MaterialsView
-                  studySet={activeSet}
-                  allStudySets={studySets}
-                  uiLang={uiLang}
-                  isGenerating={isGenerating}
-                  generationTarget={generationTarget}
-                  onUpdateStudySet={updateActiveSet}
-                  onMaterialsBinaryRemoved={(removedIds) => {
-                    if (removedIds.length === 0) return;
-                    const idSet = new Set(removedIds);
-                    setStudySets((prev) =>
-                      prev.map((s) =>
-                        s.materials.some((m) => idSet.has(m.id))
-                          ? {
-                              ...s,
-                              materials: s.materials.map((m) =>
-                                idSet.has(m.id) ? { ...m, hasNativeBinary: false } : m
-                              ),
-                              updatedAt: Date.now(),
-                            }
-                          : s
-                      )
-                    );
-                  }}
-                  onOpenProvideModal={() => setIsProvideModalOpen(true)}
-                  onGenerateQuestions={() => handleGenerateQuestions(4)}
-                  onGenerateStudyGuide={handleGenerateStudyGuide}
-                  onGenerateFlashcards={handleGenerateFlashcards}
-                  onOpenGrounding={handleOpenGrounding}
-                />
-              )}
+                {activeTab === 'materials' && activeSet && (
+                  <MaterialsView
+                    studySet={activeSet}
+                    allStudySets={studySets}
+                    uiLang={uiLang}
+                    isGenerating={isGenerating}
+                    generationTarget={generationTarget}
+                    onUpdateStudySet={updateActiveSet}
+                    onMaterialsBinaryRemoved={(removedIds) => {
+                      if (removedIds.length === 0) return;
+                      const idSet = new Set(removedIds);
+                      setStudySets((prev) =>
+                        prev.map((s) =>
+                          s.materials.some((m) => idSet.has(m.id))
+                            ? {
+                                ...s,
+                                materials: s.materials.map((m) =>
+                                  idSet.has(m.id) ? { ...m, hasNativeBinary: false } : m
+                                ),
+                                updatedAt: Date.now(),
+                              }
+                            : s
+                        )
+                      );
+                    }}
+                    onOpenProvideModal={() => setIsProvideModalOpen(true)}
+                    onGenerateQuestions={() => handleGenerateQuestions(4)}
+                    onGenerateStudyGuide={handleGenerateStudyGuide}
+                    onGenerateFlashcards={handleGenerateFlashcards}
+                    onOpenGrounding={handleOpenGrounding}
+                  />
+                )}
 
-              {activeTab === 'smart_study' && activeSet && (
-                <SmartStudyView
-                  studySet={activeSet}
-                  uiLang={uiLang}
-                  currentIndex={questionIndexBySet[activeSet.id] ?? 0}
-                  isGenerating={isGenerating}
-                  isBackgroundPrefetching={isBackgroundPrefetching}
-                  pendingRemedialCount={pendingRemedialCount}
-                  starCelebration={starCelebration}
-                  slots={slots}
-                  activeSlotIndex={activeSlotIndex}
-                  selectedModel={selectedModel}
-                  slotModelOverrides={slotModelOverrides}
-                  onSlotsChange={syncSlots}
-                  onActiveSlotChange={syncActiveSlot}
-                  onRotationNotice={(msg) => showToast(msg, 'info')}
-                  onSelectIndex={(idx) =>
-                    setQuestionIndexBySet((prev) => ({ ...prev, [activeSet.id]: idx }))
-                  }
-                  onAnswerQuestion={handleAnswerQuestion}
-                  onSkipQuestion={handleSkipQuestion}
-                  onRateQuestion={handleRateQuestion}
-                  onFlagQuestion={handleFlagQuestion}
-                  onGenerateMoreQuestions={handleGenerateQuestions}
-                  onGenerateStudyGuide={handleGenerateStudyGuide}
-                  onDrillChecklistItem={handleDrillChecklistItem}
-                  onShuffleQuestions={handleShuffleQuestions}
-                  onRestartSmartStudy={handleRestartSmartStudy}
-                  onClearAllQuestions={handleClearAllQuestions}
-                  onClearAndRegenerateQuestions={handleClearAndRegenerateQuestions}
-                  onOpenDifficultySettings={() => setIsDifficultyModalOpen(true)}
-                  onFeedbackTutorReply={handleFeedbackTutorReply}
-                  onDismissCelebration={() => setStarCelebration(null)}
-                  onOpenGrounding={handleOpenGrounding}
-                  onOpenStudyGuideSection={handleOpenStudyGuideSection}
-                  onSaveFeynmanSession={handleSaveFeynmanSession}
-                />
-              )}
+                {activeTab === 'study_guide' && activeSet && (
+                  <StudyGuideView
+                    studySet={activeSet}
+                    uiLang={uiLang}
+                    isGenerating={isGenerating && generationTarget === 'guide'}
+                    generationProgress={guideGenerationProgress}
+                    isGeneratingMindMap={isGeneratingMindMap}
+                    slots={slots}
+                    activeSlotIndex={activeSlotIndex}
+                    selectedModel={selectedModel}
+                    slotModelOverrides={slotModelOverrides}
+                    onSlotsChange={syncSlots}
+                    onActiveSlotChange={syncActiveSlot}
+                    onRotationNotice={(msg) => showToast(msg, 'info')}
+                    onGenerateStudyGuide={handleGenerateStudyGuide}
+                    onGenerateMindMap={handleGenerateMindMap}
+                    onDrillMindMapNode={handleDrillMindMapNode}
+                    onSaveFeynmanSession={handleSaveFeynmanSession}
+                    onOpenGrounding={handleOpenGrounding}
+                    sectionFocus={studyGuideFocus}
+                    returnContext={recoveryReturn?.reason === 'study_guide' ? recoveryReturn : null}
+                    onReturnToAssessment={() => handleReturnToAssessment()}
+                    onDismissSectionFocus={() => setStudyGuideFocus(null)}
+                  />
+                )}
 
-              {activeTab === 'study_guide' && activeSet && (
-                <StudyGuideView
-                  studySet={activeSet}
-                  uiLang={uiLang}
-                  isGenerating={isGenerating && generationTarget === 'guide'}
-                  generationProgress={guideGenerationProgress}
-                  isGeneratingMindMap={isGeneratingMindMap}
-                  slots={slots}
-                  activeSlotIndex={activeSlotIndex}
-                  selectedModel={selectedModel}
-                  slotModelOverrides={slotModelOverrides}
-                  onSlotsChange={syncSlots}
-                  onActiveSlotChange={syncActiveSlot}
-                  onRotationNotice={(msg) => showToast(msg, 'info')}
-                  onGenerateStudyGuide={handleGenerateStudyGuide}
-                  onGenerateMindMap={handleGenerateMindMap}
-                  onDrillMindMapNode={handleDrillMindMapNode}
-                  onSaveFeynmanSession={handleSaveFeynmanSession}
-                  onOpenGrounding={handleOpenGrounding}
-                />
-              )}
+                {activeTab === 'flashcards' && activeSet && (
+                  <FlashcardsView
+                    studySet={activeSet}
+                    uiLang={uiLang}
+                    isGenerating={isGenerating && generationTarget === 'flashcards'}
+                    onGenerateFlashcards={handleGenerateFlashcards}
+                    onUpdateFlashcards={(cards) => updateActiveSet({ flashcards: cards })}
+                  />
+                )}
 
-              {activeTab === 'flashcards' && activeSet && (
-                <FlashcardsView
-                  studySet={activeSet}
-                  uiLang={uiLang}
-                  isGenerating={isGenerating && generationTarget === 'flashcards'}
-                  onGenerateFlashcards={handleGenerateFlashcards}
-                  onUpdateFlashcards={(cards) => updateActiveSet({ flashcards: cards })}
-                />
-              )}
+                {activeTab === 'mistakes' && activeSet && (
+                  <MistakeNotebookView
+                    studySet={activeSet}
+                    uiLang={uiLang}
+                    isAnalyzing={isAnalyzingMistakes}
+                    isGeneratingDrill={isGeneratingDrill}
+                    onAnalyzePatterns={handleAnalyzeMistakePatterns}
+                    onLaunchWeakSpotDrill={handleLaunchWeakSpotDrill}
+                    onToggleResolved={handleToggleMistakeResolved}
+                    onRemoveMistake={handleRemoveMistake}
+                    onOpenGrounding={handleOpenGrounding}
+                  />
+                )}
 
-              {activeTab === 'test' && activeSet && (
-                <TestView
-                  studySet={activeSet}
-                  uiLang={uiLang}
-                  slots={slots}
-                  activeSlotIndex={activeSlotIndex}
-                  selectedModel={selectedModel}
-                  slotModelOverrides={slotModelOverrides}
-                  availableModels={availableModels}
-                  examHistory={examHistory}
-                  feedbackLogs={feedbackLogs}
-                  onEnsureArchitect={() => {
-                    void ensureStudyGuideArchitect(activeSet, false).catch(() => {});
-                  }}
-                  onSlotsChange={syncSlots}
-                  onSlotMutate={mutateSlot}
-                  onActiveSlotChange={syncActiveSlot}
-                  onRotationNotice={(msg) => showToast(msg, 'info')}
-                  onTraceEvent={appendTraceEvent}
-                  onLiveThinking={setLiveThinkingText}
-                  onSaveExamResult={(session) =>
-                    setExamHistory((prev) => [session, ...prev])
-                  }
-                  onRecordExamMistakes={handleRecordExamMistakes}
-                  onSyncQuestionFlag={handleSyncQuestionFlagFromTest}
-                  onOpenGrounding={handleOpenGrounding}
-                />
-              )}
-
-              {activeTab === 'mistakes' && activeSet && (
-                <MistakeNotebookView
-                  studySet={activeSet}
-                  uiLang={uiLang}
-                  isAnalyzing={isAnalyzingMistakes}
-                  isGeneratingDrill={isGeneratingDrill}
-                  onAnalyzePatterns={handleAnalyzeMistakePatterns}
-                  onLaunchWeakSpotDrill={handleLaunchWeakSpotDrill}
-                  onToggleResolved={handleToggleMistakeResolved}
-                  onRemoveMistake={handleRemoveMistake}
-                  onOpenGrounding={handleOpenGrounding}
-                />
-              )}
-
-              {activeTab === 'research' && (
-                <DeepResearchView
-                  projects={researchProjects}
-                  activeProjectId={activeResearchId}
-                  slots={slots}
-                  selectedModel={selectedModel}
-                  availableModels={availableModels}
-                  slotModelOverrides={slotModelOverrides}
-                  uiLang={uiLang}
-                  onSelectProject={setActiveResearchId}
-                  onSaveProject={handleSaveResearchProject}
-                  onUpdateProject={handleUpdateResearchProject}
-                  onDeleteProject={handleDeleteResearchProject}
-                  onUpdateSlotModelOverride={handleUpdateSlotModelOverride}
-                  onSlotsChange={syncSlots}
-                  onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
-                  onConvertToStudySet={handleConvertResearchToStudySet}
-                  onToast={showToast}
-                />
-              )}
-            </motion.div>
+                {activeTab === 'research' && (
+                  <DeepResearchView
+                    projects={researchProjects}
+                    activeProjectId={activeResearchId}
+                    slots={slots}
+                    selectedModel={selectedModel}
+                    availableModels={availableModels}
+                    slotModelOverrides={slotModelOverrides}
+                    uiLang={uiLang}
+                    onSelectProject={setActiveResearchId}
+                    onSaveProject={handleSaveResearchProject}
+                    onUpdateProject={handleUpdateResearchProject}
+                    onDeleteProject={handleDeleteResearchProject}
+                    onUpdateSlotModelOverride={handleUpdateSlotModelOverride}
+                    onSlotsChange={syncSlots}
+                    onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
+                    onConvertToStudySet={handleConvertResearchToStudySet}
+                    onToast={showToast}
+                  />
+                )}
+              </motion.div>
+            )}
           </AnimatePresence>
 
           {/* Bottom Expandable AI Reasoning & Generation Trace + Floating Corner Toggle */}
@@ -3331,13 +3688,52 @@ export default function App() {
         </main>
 
         <AnimatePresence>
+          {learningContextRequest &&
+            activeSet &&
+            learningContextRequest.studySetId === activeSet.id && (
+              <QuestionLearningContextDrawer
+                key={`ctx-${activeSet.id}-${learningContextRequest.question.id}`}
+                studySet={activeSet}
+                request={{
+                  ...learningContextRequest,
+                  question:
+                    learningContextRequest.sourceMode === 'smart_study'
+                      ? activeSet.questions.find(
+                          (q) => q.id === learningContextRequest.question.id
+                        ) || learningContextRequest.question
+                      : learningContextRequest.question,
+                }}
+                uiLang={uiLang}
+                isGenerating={isGenerating}
+                isGeneratingGuide={isGenerating && generationTarget === 'guide'}
+                drillingConceptId={drillingConceptId}
+                drillError={contextualDrillError}
+                onClose={() => {
+                  setLearningContextRequest(null);
+                  setContextualDrillError(null);
+                }}
+                onOpenStudyGuideSection={handleNavigateToStudyGuideFromContext}
+                onGenerateStudyGuide={handleGenerateStudyGuide}
+                onDrillConcept={(target) => {
+                  void handleDrillConceptFromContext(target);
+                }}
+                onOpenSourceGrounding={handleOpenSourceFromContext}
+              />
+            )}
           {groundingRequest && activeSet && (
             <SourceGroundingSplitDrawer
+              key={`grounding-${activeSet.id}`}
               studySet={activeSet}
               request={groundingRequest}
               uiLang={uiLang}
               onOpenStudyGuideSection={handleOpenStudyGuideSection}
-              onClose={() => setGroundingRequest(null)}
+              onBackToContext={
+                returnToContextAfterGrounding ? handleBackToContextFromGrounding : undefined
+              }
+              onClose={() => {
+                setGroundingRequest(null);
+                setReturnToContextAfterGrounding(null);
+              }}
             />
           )}
         </AnimatePresence>

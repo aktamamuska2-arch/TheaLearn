@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  ActiveConceptDrillContext,
   ApiKeySlot,
   ChecklistItemStatus,
   FeynmanSession,
   GroundingRequest,
   QuestionItem,
+  QuestionLearningContextRequest,
   QuestionSubmissionPayload,
   QuestionUserFlag,
   SlotModelOverrides,
@@ -20,6 +22,7 @@ import { computeMaterialFingerprint } from '../utils/storage';
 import { computeOverallAuditStatus } from '../utils/questionAudit';
 import { sanitizeAndLintQuestion } from '../utils/questionLayoutLinter';
 import { resolveQuestionKnowledgeContext } from '../utils/knowledgeGraph';
+import { isRecoveryContextValidForSet, resolveStudyGuideFocus } from '../utils/learningRecovery';
 import {
   computeQuizNavStats,
   getQuestionStatus,
@@ -45,6 +48,7 @@ import { QuizNavigationPanel } from './QuizNavigationPanel';
 import { askLearnMoreTutor } from '../services/coarenaService';
 import { isAbortError } from '../utils/abort';
 import {
+  ArrowLeft,
   Award,
   BookOpen,
   BookOpenCheck,
@@ -71,6 +75,7 @@ import {
   Shuffle,
   SkipForward,
   Star,
+  Target,
   ThumbsDown,
   ThumbsUp,
   Trash2,
@@ -112,7 +117,16 @@ interface SmartStudyViewProps {
   onFeedbackTutorReply: (requestId: string, rating: 'up' | 'down') => Promise<void>;
   onDismissCelebration: () => void;
   onOpenGrounding?: (req: GroundingRequest) => void;
+  onOpenQuestionContext?: (req: QuestionLearningContextRequest) => void;
   onOpenStudyGuideSection?: (sectionIndex: number) => void;
+  onNavigateToStudyGuideFromQuestion?: (
+    question: QuestionItem,
+    sectionIndex: number,
+    questionIndex: number
+  ) => void;
+  activeDrillContext?: ActiveConceptDrillContext | null;
+  onReturnFromDrill?: () => void;
+  onDismissDrillBanner?: () => void;
   onSaveFeynmanSession?: (sessionKey: string, session: FeynmanSession) => void;
 }
 
@@ -146,7 +160,12 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   onFeedbackTutorReply,
   onDismissCelebration,
   onOpenGrounding,
+  onOpenQuestionContext,
   onOpenStudyGuideSection,
+  onNavigateToStudyGuideFromQuestion,
+  activeDrillContext,
+  onReturnFromDrill,
+  onDismissDrillBanner,
   onSaveFeynmanSession,
   onFlagQuestion,
 }) => {
@@ -781,9 +800,109 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
     })
     .slice(0, 4);
 
+  const canOpenContextPanel = Boolean(
+    onOpenQuestionContext || (studySet.materials.length > 0 && onOpenGrounding)
+  );
+
+  const handleOpenActiveQuestionContext = (includeExplanationKeyword = false) => {
+    const sourceQ = rawActiveQuestion || activeQuestion;
+    if (!sourceQ) return;
+    if (onOpenQuestionContext) {
+      onOpenQuestionContext({
+        studySetId: studySet.id,
+        question: sourceQ,
+        questionIndex: currentIndex,
+        totalQuestions: questions.length,
+        sourceMode: 'smart_study',
+      });
+      return;
+    }
+    if (studySet.materials.length > 0 && onOpenGrounding) {
+      const kgCtx = resolveQuestionKnowledgeContext(studySet, sourceQ);
+      onOpenGrounding({
+        title: sourceQ.question.slice(0, 80),
+        queryText: sourceQ.question,
+        sourceMaterialId: sourceQ.sourceMaterialId,
+        sourcePageNumber: sourceQ.sourcePageNumber,
+        sourceExcerpt: sourceQ.sourceExcerpt,
+        keywords: [
+          sourceQ.question,
+          ...(sourceQ.coveredChecklistLabels || []),
+          ...(includeExplanationKeyword ? sourceQ.explanationBullets.slice(0, 1) : []),
+        ],
+        ...kgCtx,
+      });
+    }
+  };
+
+  const hasValidDrillBanner = isRecoveryContextValidForSet(activeDrillContext, studySet.id);
+
   return (
     <div className="px-4 sm:px-8 py-6">
       {renderLevelHeader()}
+
+      {/* Active Contextual Concept Drill Banner */}
+      {hasValidDrillBanner && activeDrillContext && (
+        <div className="max-w-3xl mx-auto mb-5 rounded-xl bg-[#17191C] border border-[#E8A838]/55 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <Target className="w-4 h-4 text-[#E8A838] shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-[#F4F3EF] leading-snug">
+                {activeDrillContext.isPrerequisite
+                  ? isId
+                    ? `Sedang melatih prasyarat: ${activeDrillContext.conceptLabel}`
+                    : `Practicing prerequisite: ${activeDrillContext.conceptLabel}`
+                  : isId
+                  ? `Sedang melatih konsep: ${activeDrillContext.conceptLabel}`
+                  : `Practicing concept: ${activeDrillContext.conceptLabel}`}
+              </p>
+              <p className="text-[11px] text-[#94969C] mt-0.5">
+                {activeDrillContext.isPrerequisite && activeDrillContext.parentConceptLabel
+                  ? isId
+                    ? `Mendukung konsep ${activeDrillContext.parentConceptLabel}`
+                    : `Supporting concept ${activeDrillContext.parentConceptLabel}`
+                  : activeDrillContext.sourceReturn.questionLabel}
+                {activeDrillContext.sourceReturn.sourceMode === 'test' &&
+                activeDrillContext.sourceReturn.examStatus === 'running'
+                  ? isId
+                    ? ' · Ujian asal dijeda'
+                    : ' · Original exam paused'
+                  : ''}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onReturnFromDrill && (
+              <button
+                type="button"
+                onClick={onReturnFromDrill}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#0B0C0E] text-xs font-semibold transition-colors whitespace-nowrap"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>
+                  {activeDrillContext.sourceReturn.sourceMode === 'test'
+                    ? isId
+                      ? 'Kembali ke Ujian'
+                      : 'Return to Exam'
+                    : isId
+                    ? 'Kembali ke Soal Asal'
+                    : 'Return to Original Question'}
+                </span>
+              </button>
+            )}
+            {onDismissDrillBanner && (
+              <button
+                type="button"
+                onClick={onDismissDrillBanner}
+                aria-label={isId ? 'Tutup banner latihan' : 'Dismiss drill banner'}
+                className="p-1.5 rounded-lg text-[#94969C] hover:text-[#F4F3EF]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Star / Level-Up Celebration Banner */}
       <AnimatePresence>
@@ -1033,29 +1152,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                           </span>
                         ) : null}
 
-                        {studySet.materials.length > 0 && onOpenGrounding && (
+                        {canOpenContextPanel && (
                           <button
                             type="button"
-                            onClick={() => {
-                              const kgCtx = resolveQuestionKnowledgeContext(studySet, activeQuestion);
-                              onOpenGrounding({
-                                title: activeQuestion.question.slice(0, 80),
-                                queryText: activeQuestion.question,
-                                sourceMaterialId: activeQuestion.sourceMaterialId,
-                                sourcePageNumber: activeQuestion.sourcePageNumber,
-                                sourceExcerpt: activeQuestion.sourceExcerpt,
-                                keywords: [
-                                  activeQuestion.question,
-                                  ...(activeQuestion.coveredChecklistLabels || []),
-                                ],
-                                ...kgCtx,
-                              });
-                            }}
+                            onClick={() => handleOpenActiveQuestionContext(false)}
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[11px] font-sans font-medium text-[#E8A838] transition-colors"
                             title={
                               isId
-                                ? 'Lompat ke halaman PDF / paragraf materi asli'
-                                : 'Jump to original PDF page or source excerpt'
+                                ? 'Buka konteks belajar, catatan terkait, prasyarat & sumber materi'
+                                : 'Open learning context, related notes, prerequisites & source material'
                             }
                           >
                             <FileSearch className="w-3 h-3" />
@@ -1553,8 +1658,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                   </div>
 
                   {(() => {
-                    const kgCtx = resolveQuestionKnowledgeContext(studySet, activeQuestion);
-                    if (!kgCtx.conceptLabel && kgCtx.relatedSectionIndex === undefined && !kgCtx.prerequisiteLabels?.length) {
+                    const sourceQ = rawActiveQuestion || activeQuestion;
+                    const kgCtx = resolveQuestionKnowledgeContext(studySet, sourceQ);
+                    const validSecIdx = resolveStudyGuideFocus(
+                      studySet.studyGuide?.sections,
+                      kgCtx.relatedSectionIndex
+                    );
+                    if (!kgCtx.conceptLabel && validSecIdx === null && !kgCtx.prerequisiteLabels?.length) {
                       return null;
                     }
                     return (
@@ -1575,18 +1685,20 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                             </span>
                           )}
                         </div>
-                        {kgCtx.relatedSectionIndex !== undefined && onOpenStudyGuideSection && (
+                        {validSecIdx !== null && (onNavigateToStudyGuideFromQuestion || onOpenStudyGuideSection) && (
                           <button
                             type="button"
-                            onClick={() => onOpenStudyGuideSection(kgCtx.relatedSectionIndex!)}
+                            onClick={() => {
+                              if (onNavigateToStudyGuideFromQuestion) {
+                                onNavigateToStudyGuideFromQuestion(sourceQ, validSecIdx, currentIndex);
+                              } else {
+                                onOpenStudyGuideSection?.(validSecIdx);
+                              }
+                            }}
                             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#34D399]/50 text-[11px] font-medium text-[#34D399] transition-colors"
                           >
                             <BookOpen className="w-3 h-3" />
-                            <span>
-                              {isId
-                                ? `Study Guide #${kgCtx.relatedSectionIndex + 1}`
-                                : `Study Guide #${kgCtx.relatedSectionIndex + 1}`}
-                            </span>
+                            <span>{`Study Guide #${validSecIdx + 1}`}</span>
                           </button>
                         )}
                       </div>
@@ -1621,25 +1733,10 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                       <span>{isId ? 'Ajari AI (Mode Feynman)' : 'Teach AI (Feynman Mode)'}</span>
                     </button>
 
-                    {studySet.materials.length > 0 && onOpenGrounding && (
+                    {canOpenContextPanel && (
                       <button
                         type="button"
-                        onClick={() => {
-                          const kgCtx = resolveQuestionKnowledgeContext(studySet, activeQuestion);
-                          onOpenGrounding({
-                            title: activeQuestion.question.slice(0, 80),
-                            queryText: activeQuestion.question,
-                            sourceMaterialId: activeQuestion.sourceMaterialId,
-                            sourcePageNumber: activeQuestion.sourcePageNumber,
-                            sourceExcerpt: activeQuestion.sourceExcerpt,
-                            keywords: [
-                              activeQuestion.question,
-                              ...(activeQuestion.coveredChecklistLabels || []),
-                              ...activeQuestion.explanationBullets.slice(0, 1),
-                            ],
-                            ...kgCtx,
-                          });
-                        }}
+                        onClick={() => handleOpenActiveQuestionContext(true)}
                         className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[#E8A838] text-xs font-semibold transition-colors"
                       >
                         <FileSearch className="w-3.5 h-3.5" />

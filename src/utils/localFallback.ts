@@ -1,5 +1,7 @@
 import {
+  ConceptMappingSource,
   FlashcardItem,
+  KnowledgeNode,
   LikertLevel,
   QuestionItem,
   StudyGuideChecklistItem,
@@ -9,7 +11,7 @@ import {
   VariabilityIndicatorId,
 } from '../types';
 import { computeMaterialFingerprint } from './storage';
-import { bindStudyGuideSectionsToGraph } from './knowledgeGraph';
+import { bindStudyGuideSectionsToGraph, findPrerequisiteAncestors } from './knowledgeGraph';
 import { shuffleStringArrayDeterministic } from './questionHelpers';
 import { applyDeterministicEnglishSpec } from './englishEngine';
 import {
@@ -615,9 +617,86 @@ export function buildLocalQuestionsFallback(params: {
   likertLevel: LikertLevel;
   activeIndicators: VariabilityIndicatorId[];
   targetChecklistItems?: StudyGuideChecklistItem[];
+  targetConceptIds?: string[];
+  mappingSourceHint?: ConceptMappingSource;
 }): QuestionItem[] {
-  const { studySet, count, likertLevel, activeIndicators, targetChecklistItems } = params;
+  const {
+    studySet,
+    count,
+    likertLevel,
+    activeIndicators,
+    targetChecklistItems,
+    targetConceptIds,
+    mappingSourceHint,
+  } = params;
   const desiredOptionCount: 4 | 5 = studySet.optionCount === 5 ? 5 : 4;
+  const kg = studySet.knowledgeGraph;
+  const sections = studySet.studyGuide?.sections || [];
+  const cleanTargetIds = Array.from(
+    new Set((targetConceptIds || []).map((id) => String(id || '').trim()).filter(Boolean))
+  );
+  const targetNodes: KnowledgeNode[] =
+    kg?.nodes && cleanTargetIds.length > 0
+      ? cleanTargetIds
+          .map((id) => kg.nodes.find((n) => n.id === id))
+          .filter((n): n is KnowledgeNode => Boolean(n))
+      : [];
+
+  const stampedPrereqIds =
+    kg && targetNodes.length > 0
+      ? Array.from(
+          new Set(
+            targetNodes.flatMap((n) => [
+              ...(n.prerequisiteConceptIds || []),
+              ...findPrerequisiteAncestors(kg, n.id, 2).map((p) => p.id),
+            ])
+          )
+        ).filter((pid) => !cleanTargetIds.includes(pid))
+      : undefined;
+
+  const stampedSectionIndices =
+    targetNodes.length > 0 && sections.length > 0
+      ? Array.from(
+          new Set(
+            targetNodes.flatMap((n) => {
+              const idxs: number[] = [];
+              if (
+                typeof n.relatedStudyGuideSectionIndex === 'number' &&
+                Number.isInteger(n.relatedStudyGuideSectionIndex) &&
+                n.relatedStudyGuideSectionIndex >= 0 &&
+                n.relatedStudyGuideSectionIndex < sections.length
+              ) {
+                idxs.push(n.relatedStudyGuideSectionIndex);
+              }
+              sections.forEach((sec, sIdx) => {
+                if (sec.conceptIds?.includes(n.id)) idxs.push(sIdx);
+              });
+              return idxs;
+            })
+          )
+        )
+      : undefined;
+
+  const stampTargetConcepts = (q: QuestionItem): QuestionItem => {
+    if (cleanTargetIds.length === 0) return q;
+    const idsToStamp =
+      targetNodes.length > 0 ? targetNodes.slice(0, 3).map((n) => n.id) : cleanTargetIds.slice(0, 3);
+    return {
+      ...q,
+      targetConceptIds: idsToStamp,
+      conceptMappingStatus: 'explicit',
+      conceptMappingConfidence: 1,
+      conceptMappingSource: mappingSourceHint || 'canonical_id',
+      prerequisiteConceptIds:
+        stampedPrereqIds && stampedPrereqIds.length > 0 ? stampedPrereqIds : q.prerequisiteConceptIds,
+      relatedSectionIndices:
+        stampedSectionIndices && stampedSectionIndices.length > 0
+          ? stampedSectionIndices
+          : q.relatedSectionIndices,
+      isLocalFallback: true,
+    };
+  };
+
   if (studySet.subjectFocus === 'english') {
     return buildEnglishLocalFallback({
       studySet,
@@ -625,10 +704,61 @@ export function buildLocalQuestionsFallback(params: {
       likertLevel,
       activeIndicators,
       desiredOptionCount,
-    });
+    }).map(stampTargetConcepts);
   }
   const isEn = studySet.language === 'en';
-  const facts = collectFactsForQuestions(studySet);
+  const targetedFacts: ExtractedFact[] = [];
+  if (targetNodes.length > 0) {
+    const evidenceById = new Map((kg?.evidence || []).map((e) => [e.id, e]));
+    const pushTargetFact = (node: KnowledgeNode, rawSentence?: string) => {
+      const cleaned = stripMarkdownAndPromptNoise(rawSentence || '');
+      if (cleaned.length < 18) return;
+      if (targetedFacts.some((f) => f.sentence.toLowerCase() === cleaned.toLowerCase())) return;
+      const kws = Array.from(
+        new Set([
+          node.label,
+          ...(node.keywords || []).slice(0, 3),
+          ...extractKeywordsFromText(cleaned, 3),
+        ])
+      ).filter(Boolean);
+      targetedFacts.push({
+        title: node.label,
+        sentence: cleaned.slice(0, 220),
+        keywords: kws,
+        sourceLabel: node.label,
+      });
+    };
+
+    for (const node of targetNodes) {
+      pushTargetFact(node, node.definition);
+      pushTargetFact(node, node.summary);
+      if (node.detailedDescription) {
+        const parts = node.detailedDescription
+          .split(/(?<=[.!?])\s+/)
+          .map((s) => s.trim())
+          .filter((s) => s.length >= 24);
+        parts.slice(0, 3).forEach((p) => pushTargetFact(node, p));
+      }
+      const secIdx =
+        typeof node.relatedStudyGuideSectionIndex === 'number' &&
+        node.relatedStudyGuideSectionIndex >= 0 &&
+        node.relatedStudyGuideSectionIndex < sections.length
+          ? node.relatedStudyGuideSectionIndex
+          : sections.findIndex((sec) => sec.conceptIds?.includes(node.id));
+      if (secIdx >= 0) {
+        const sec = sections[secIdx];
+        pushTargetFact(node, sec.summary);
+        (sec.keyPoints || []).slice(0, 3).forEach((kp) => pushTargetFact(node, kp));
+      }
+      for (const eid of (node.evidenceIds || []).slice(0, 3)) {
+        const ev = evidenceById.get(eid);
+        if (ev && ev.verified && ev.verificationStatus === 'verified') {
+          pushTargetFact(node, ev.quotedText || ev.sourceExcerpt || ev.content);
+        }
+      }
+    }
+  }
+  const facts = [...targetedFacts, ...collectFactsForQuestions(studySet)];
   const safeIndicators =
     activeIndicators.length > 0
       ? activeIndicators.slice(0, 4)
@@ -1096,7 +1226,7 @@ export function buildLocalQuestionsFallback(params: {
     });
   }
 
-  return questions;
+  return questions.map(stampTargetConcepts);
 }
 
 /**

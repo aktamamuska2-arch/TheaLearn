@@ -232,6 +232,7 @@ Berikut adalah evaluasi objektif berdasarkan pemeriksaan langsung kode saat ini:
 
 | Tanggal | Versi / Tahap | Ringkasan Perubahan Utama |
 |---|---|---|
+| **18 Des 2026** | **v1.7 — P1: Sistem Pemulihan Belajar Kontekstual (Learning Recovery System)** | (1) Pemetaan soal-ke-pengetahuan deterministik ber-provenance (`src/utils/learningRecovery.ts`) dengan prioritas `targetConceptIds` eksplisit → `relatedSectionIndices` tervalidasi → `section.conceptIds` → `evidenceIds` → prasyarat kedalaman 1 & 2, tanpa mengarang bagian atau menaikkan status `inferred` ke `explicit`/`explicit_page_verified`. (2) Evolusi tombol `Cek Materi` / `Source` (tanpa duplikasi tombol) menjadi panel kontekstual 5 bagian (`QuestionLearningContextDrawer.tsx`: A. Konsep yang Diuji, B. Catatan Terkait, C. Prasyarat Konsep, D. Sumber Materi Asli, E. Tindakan Belajar kondisional) di Smart Study, Test Mode berjalan (tanpa membocorkan kunci jawaban), dan Review Ujian, termasuk untuk Study Set tanpa file unggahan. (3) Navigasi Study Guide deterministik berbasis `studyGuideFocus` (`nonce`) yang otomatis membuka sub-tab `guide`, menyorot konsep penghubung, serta menampilkan bilah sticky `Kembali ke Soal` / `Kembali ke Ujian`. (4) Latihan konsep kontekstual (`launchConceptDrill`) yang menggunakan ulang `generateAdaptiveQuestions` (orkestrasi 6 slot, zero-wait `onBatchReady`, audit 6 agen, dan cadangan lokal), menjaga target kanonik ketat (termasuk prasyarat) tanpa tertimpa `selectDynamicChecklistTargets` atau `targetConceptIds` halusinasi LLM, serta aman terhadap abort/pergantian Study Set/epoch. (5) Preservasi sesi Smart Study & Test Mode dengan menjaga komponen tetap ter-mount per `activeSet.id` (`hidden` saat tidak aktif) dan menjeda timer hitung mundur ujian saat pengguna sementara membuka Study Guide atau latihan konsep. (6) Penambahan 26 uji regresi deterministik P1 (`tests/p1LearningRecovery.test.ts`). |
 | **18 Des 2026** | **v1.6 — Integritas P0: Ingesti Penuh, Readiness Graf, Rekonsiliasi Zero-Wait & Grounding Deterministik** | (1) Penambahan `sourceSegmentation.ts` (segmentasi kanonik tanpa batas 6/8 segmen + `ProcessingManifest` + penanda parsial). (2) Pemisahan status readiness Knowledge Graph, sidik jari menyertakan `pageNotes` & preferensi mapel, serta dekupel dari `studyGuide.checklist`. (3) Pipeline rekonsiliasi soal pasca-generasi yang idempoten dengan `appliedMasteryLedger` dan pemetaan ber-provenance + gerbang keyakinan (`canProjectConceptMastery`). (4) Subgraph retrieval kontekstual & Mind Map drill berbasis canonical `targetConceptIds`. (5) Verifikasi bukti & source grounding deterministik multi-tingkat (`evidenceVerification.ts`, `sourceGrounding.ts`). (6) Perluasan audit konsistensi lintas artefak + 7 skenario uji regresi P0 (`tests/p0IntegrityAndReconciliation.test.ts`). |
 | **1 Des 2026** | **v1.5 — Study Guide Mendalam & Dewan 4 Agen Check & Balance** | (1) **Anti-Oversimplification Textbook Mode**: Penulis Study Guide (`architect`, Slot 1) kini menghasilkan `deepExplanation` multi-paragraf dengan rumus LaTeX `$$...$$`, tabel perbandingan, alur mekanisme/derivasi (`mechanismOrDerivation`), contoh kasus bertahap (`workedExamples`), jebakan miskonsepsi (`commonPitfalls`), catatan sintesis, jembatan konsep lintas bagian, serta glosarium bab. (2) **Dewan Check & Balance Study Guide (`src/utils/studyGuideAudit.ts`)**: setiap Study Guide diaudit paralel oleh **Agen 2 Kritikus Kedalaman & Sumber** (Slot 3) dan **Agen 3 Kritikus Kejelasan & Pedagogi** (Slot 5); bagian yang dangkal otomatis diperdalam oleh **Agen 4 Editor Utama & Rekonsiliator** (Slot 6) dengan status **fail-closed** (`pass` / `reconciled` / `unverified`). (3) **UI Study Guide Baru (`StudyGuideView.tsx`)**: Daftar Isi lompat cepat, panel transparan Detail Dewan 4 Agen, toggle pembahasan contoh kasus, kartu komparasi Miskonsepsi vs Aturan Tepat, glosarium bab interaktif, serta ekspor `Copy Markdown` penuh. |
 | **30 Nov 2026** | **v1.4 — Zero-Wait Streaming, Cek Buta Pasca-Rekonsiliasi & Profil Adaptif** | (1) **Zero-Wait & Streaming Progresif**: pembuatan soal dipecah menjadi sub-batch cepat dengan callback `onBatchReady` (batch 1 = 2 soal langsung muncul untuk dijawab seketika); ujian (TestView) langsung mulai pada batch 1; Study Guide Architect berjalan paralel tanpa memblokir soal. (2) **Prefetch Agresif & Auto-Reauditor Senyap**: prefetch otomatis saat soal belum terjawab $< 5$, serta re-audit di latar belakang saat idle untuk soal `unverified`. (3) **Integritas Fail-Closed & Cek Buta**: sanitasi total kunci jawaban (zero leak pada semua 7 tipe soal & visual), status fail-closed (`pass`, `revise`, `reject`, `unverified`), dan verifikasi buta ulang (*blind post-check*) oleh Kritikus Ilmu untuk setiap rekonsiliasi Arbitrator. (4) **Rekonsiliasi Non-MCQ**: Arbitrator mendukung koreksi pilihan ganda kompleks, isian singkat, matriks klasifikasi, dan pencocokan. (5) **Siklus Tertutup Profil Adaptif**: integrasi tag miskonsepsi, sesi Feynman belum tuntas, flashcard bermasalah, anti-pattern rating jempol ke bawah, dan meso auto-pacing (`stretch_challenge` vs `reinforce_scaffold`). (6) **Reputasi Audit Builder di Model Health** + Weak-Spot Drill diaudit 6 agen. (7) **16 Unit Tests (11 Test Suites) 100% Lulus**. |
@@ -266,5 +267,71 @@ Pembaruan P0 berfokus pada keandalan data pengetahuan, akurasi sitasi sumber, da
    - Data lama dimigrasi aman melalui `migrateKnowledgeGraphSchema()` tanpa menghapus riwayat belajar pengguna.
 6. **Batasan yang Masih Ada:**
    - Pembandingan bukti bersifat deterministik berbasis teks & normalisasi simbol dasar; isi di dalam gambar/tulisan tangan yang tidak memiliki transkrip teks/`pageNotes` belum dapat diverifikasi secara visual di klien, dan uji integrasi langsung ke API LLM jarak jauh tidak dijalankan pada rangkaian uji luring.
+
+---
+
+## 11. Sistem Pemulihan Belajar Kontekstual (Implementasi P1)
+
+Pembaruan P1 menghubungkan soal asesmen (Smart Study dan Test Mode) secara langsung ke konsep Knowledge Graph, bagian Study Guide yang relevan, prasyarat konsep, bukti sumber asli, dan latihan konsep terarah tanpa menambah tab baru, tanpa mengubah skema persisten `StudySet`, dan tanpa menduplikasi mesin P0 yang sudah ada.
+
+### 11.1 Arsitektur & Alur Data
+
+```
+Soal Aktif (Smart Study / Test Berjalan / Review Ujian)
+  └─ Tombol "Cek Materi" / "Source" / "Lihat Asal Soal"
+       └─ App.tsx (learningContextRequest)
+            └─ QuestionLearningContextDrawer.tsx
+                 └─ resolveQuestionLearningContext() [src/utils/learningRecovery.ts]
+                      ├─ resolveQuestionConceptMapping() [P0 questionReconciliation.ts]
+                      ├─ verifyEvidenceItemAgainstMaterials() [P0 evidenceVerification.ts]
+                      ├─ resolveSourceGrounding() [P0 sourceGrounding.ts]
+                      ├─ Peringkat bagian Study Guide + validasi batas indeks (resolveStudyGuideFocus)
+                      └─ Prasyarat kedalaman 1 & 2 (tahan siklus) + relasi KG langsung
+                           ├─ "Buka Penjelasan Lengkap" / "Pelajari Konsep Prasyarat"
+                           │    └─ StudyGuideView (studyGuideFocus + sticky returnContext banner)
+                           ├─ "Latihan Konsep Ini" / "Latih Prasyarat"
+                           │    └─ launchConceptDrill() -> generateAdaptiveQuestions() (6-slot, zero-wait, 6-agent audit, localFallback)
+                           │         └─ SmartStudyView (activeDrillContext banner + "Kembali ke Soal Asal / Ujian")
+                           └─ "Buka Sumber Asli"
+                                └─ SourceGroundingSplitDrawer (tombol "Konteks" kembali ke panel P1)
+```
+
+### 11.2 Prioritas Pemetaan & Kejujuran Provenance (`src/utils/learningRecovery.ts`)
+
+1. **Prioritas bagian Study Guide:** `targetConceptIds` eksplisit (`node.relatedStudyGuideSectionIndex` & `section.conceptIds`) → `question.relatedSectionIndices` yang valid secara batas integer → konsep `resolved`/`inferred` dan konsep tambahan → irisan `evidenceIds`. Indeks negatif, `NaN`, pecahan, atau di luar batas ditolak ke `rejectedSectionIndices`.
+2. **Pemetaan tanpa fabrikasi:** Jika tidak ada hubungan kanonik/bukti yang valid, `primarySection` bernilai `null`. Bagian prasyarat tidak pernah disamarkan sebagai bagian konsep utama (`condition: 'mapped_prereq_only'`).
+3. **Pelestarian provenance:** Status `explicit`, `resolved`, `inferred`, dan `unmapped` dijaga ketat. Bukti terverifikasi dari simpul konsep **hanya** boleh mengisi `sourcePageNumber`/`sourceExcerpt` yang kosong jika bukti tersebut terpasang langsung pada `question.evidenceIds` atau pemetaan konsepnya `explicit`, sehingga pemetaan `inferred` tidak pernah menaikkan soal tanpa halaman menjadi `explicit_page_verified`.
+4. **Kepatuhan tingkat grounding P0:** Panel menampilkan tingkatan `explicit_page_verified`, `explicit_page_unverified`, `excerpt_page_matched`, `document_only` (nama dokumen tanpa nomor halaman palsu), dan `unresolved` (tidak mengklaim dokumen pertama sebagai sumber soal).
+
+### 11.3 Interaksi Pengguna Baru & Diperbarui
+
+- **Panel Konteks Belajar 5 Bagian (`QuestionLearningContextDrawer.tsx`):** Responsif (`w-full` mobile, `sm:w-[460px]`, `lg:w-[42vw] xl:w-[40vw] max-w-[600px]`), mendukung aksesibilitas (`role="complementary"`, `aria-label`, `aria-expanded`, fokus awal tombol tutup, dan tutup via `Escape`), serta **tidak pernah** menampilkan opsi jawaban, kunci jawaban, atau `solutionSteps`. Empat tombol aksi pada Bagian E (`Buka Penjelasan Lengkap`, `Pelajari Konsep Prasyarat`, `Latihan Konsep Ini`, `Buka Sumber Asli`) hanya dirender ketika targetnya valid dan tersedia.
+- **Smart Study (`SmartStudyView.tsx`):** Tombol `Cek Materi` dan `Lihat Asal Soal & Materi` kini tetap tersedia meskipun `materials.length === 0` (Study Set berbasis topik/Study Guide). Banner `ActiveConceptDrillContext` menampilkan konsep atau prasyarat yang sedang dilatih beserta tombol kembali ke soal asal/ujian.
+- **Test Mode (`TestView.tsx`):** Tombol `Cek Materi` / `Source` ditambahkan pada header ujian berjalan, dan tombol `Lihat Asal Soal` pada review ujian dibuka tanpa syarat `materials.length > 0`. Timer hitung mundur otomatis dijeda ketika `isActiveTab === false`. Saat kembali, posisi soal aktif (mode berjalan) atau kartu pembahasan `exam-review-q-<id>` beserta sorotan sementara (mode selesai) dipulihkan.
+- **Study Guide (`StudyGuideView.tsx`):** Fokus bagian menggunakan `studyGuideFocus` bernonce yang berpindah ke sub-tab `guide` dan melakukan scroll melalui `requestAnimationFrame` + timer cadangan (`240ms`) agar tidak berlomba dengan animasi transisi. Bilah sticky `Pemulihan Belajar` memudahkan pengguna kembali ke Smart Study atau Test Mode (dengan indikator `Timer ujian dijeda` saat ujian aktif).
+- **Source Grounding (`SourceGroundingSplitDrawer.tsx`):** Menambahkan tombol `Konteks` untuk kembali ke panel P1, memvalidasi `relatedSectionIndex` terhadap jumlah bagian Study Guide, serta menampilkan label `verificationStatus` pada bukti KG.
+
+### 11.4 Keputusan Teknis Utama
+
+- **Preservasi sesi tanpa remount (`src/App.tsx`):** `SmartStudyView` dan `TestView` (dimount secara malas per `activeSet.id`) dipindahkan keluar dari `<AnimatePresence mode="wait">` dan disembunyikan dengan kelas CSS `hidden` saat tab tidak aktif. Seluruh state lokal ujian (sesi, jawaban, status selesai, timer, `activeIdx`, `examGenAbortRef`) dan state lokal Smart Study (riwayat tutor AI, Feynman, bukti terbuka, panel navigasi) tetap utuh lintas navigasi pemulihan, namun tetap di-reset bersih saat `activeSet.id` berganti.
+- **Integritas target latihan konsep (`src/services/coarenaService.ts` & `src/utils/localFallback.ts`):**
+  - `generateAdaptiveQuestions` tidak lagi memanggil `selectDynamicChecklistTargets` ketika `targetConceptIds` diberikan tanpa `targetChecklistItems`.
+  - `conceptFocusBlock` (diperkaya definisi, ringkasan, detail, prasyarat langsung, dan bukti terverifikasi) kini tetap disisipkan ke `chunkContext` meskipun `batchChecklist` tidak kosong.
+  - Saat `mappingSourceHint` adalah `'contextual_drill'` atau `'mindmap_drill'` dengan `preferredTargetConceptIds`, `raw.targetConceptIds` dari output LLM tidak digabungkan agar latihan prasyarat tidak tercampur kembali dengan konsep utama.
+  - `buildLocalQuestionsFallback` menerima `targetConceptIds` dan `mappingSourceHint`, memprioritaskan fakta dari simpul target (termasuk jalur `subjectFocus: 'english'`), dan menyematkan metadata pemetaan kanonik sembari menjaga `isLocalFallback: true`.
+- **Keamanan asinkron & idempotensi (`launchConceptDrill`):** Menggunakan kunci idempotensi `${setId}::${conceptId}`, mendaftarkan `AbortController` ke `abortSetOwnerRef`, memeriksa `shouldAcceptAsyncRecoveryResult` (abort, `activeSetIdRef`, dan `questionResetEpochRef`), serta menggabungkan soal melalui `mergeDrillQuestionsSafely` tanpa menimpa atau menduplikasi soal lama.
+
+### 11.5 Hasil Verifikasi Otomatis
+
+- `npm test` (`tsx --test tests/*.test.ts`): **154/154 lulus** (35 suite, 0 gagal), termasuk **26 pengujian baru** pada `tests/p1LearningRecovery.test.ts` (pemetaan, kejujuran grounding, latihan konsep kontekstual termasuk mock `fetch` untuk `generateAdaptiveQuestions`, preservasi sesi, dan rendering SSR `QuestionLearningContextDrawer` & `StudyGuideView`).
+- `tsc --noEmit`: lulus tanpa error.
+- `vite build`: lulus tanpa error.
+
+### 11.6 Batasan yang Masih Ada
+
+- State pemulihan (`learningContextRequest`, `recoveryReturn`, `studyGuideFocus`, `activeDrillContext`) dan sesi ujian berjalan pada `TestView` bersifat in-memory sehingga tidak bertahan setelah *hard reload* browser penuh.
+- Pengujian UI P1 dijalankan secara deterministik melalui `react-dom/server` (`renderToStaticMarkup`) pada lingkungan Node tanpa *headless browser* (sehingga perilaku *smooth scroll* DOM aktual, klik interaktif penuh, dan *timer tick* nyata di browser diverifikasi melalui inspeksi kode dan *smoke check* HTTP server).
+- Verifikasi bukti tetap berbasis pencocokan teks deterministik; isi visual di dalam gambar tanpa transkrip/`pageNotes` belum dapat diverifikasi otomatis di klien.
+
 
 

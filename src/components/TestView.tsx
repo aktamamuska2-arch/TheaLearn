@@ -9,10 +9,12 @@ import {
   LikertLevel,
   MistakeRecord,
   QuestionItem,
+  QuestionLearningContextRequest,
   QuestionSubmissionPayload,
   QuestionUserFlag,
   SlotModelOverrides,
   StudySet,
+  TestRestoreFocus,
   UiLanguage,
   VariabilityIndicatorId,
 } from '../types';
@@ -33,6 +35,7 @@ import {
 import { sanitizeAndLintQuestion } from '../utils/questionLayoutLinter';
 import { computeOverallAuditStatus } from '../utils/questionAudit';
 import { resolveQuestionKnowledgeContext } from '../utils/knowledgeGraph';
+import { resolveReturnQuestionIndex } from '../utils/learningRecovery';
 import { generateAdaptiveQuestions } from '../services/coarenaService';
 import { isAbortError } from '../utils/abort';
 import { SlotMutateFn } from '../utils/slotState';
@@ -81,6 +84,10 @@ interface TestViewProps {
   onRecordExamMistakes?: (mistakes: MistakeRecord[]) => void;
   onSyncQuestionFlag?: (questionId: string, flag: QuestionUserFlag | null) => void;
   onOpenGrounding?: (req: GroundingRequest) => void;
+  isActiveTab?: boolean;
+  onOpenQuestionContext?: (req: QuestionLearningContextRequest) => void;
+  restoreFocus?: TestRestoreFocus | null;
+  onConsumedRestoreFocus?: () => void;
 }
 
 export const TestView: React.FC<TestViewProps> = ({
@@ -104,6 +111,10 @@ export const TestView: React.FC<TestViewProps> = ({
   onRecordExamMistakes,
   onSyncQuestionFlag,
   onOpenGrounding,
+  isActiveTab = true,
+  onOpenQuestionContext,
+  restoreFocus,
+  onConsumedRestoreFocus,
 }) => {
   const isId = uiLang === 'id';
 
@@ -123,6 +134,7 @@ export const TestView: React.FC<TestViewProps> = ({
   const [expectedTotalCount, setExpectedTotalCount] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showFlagModal, setShowFlagModal] = useState(false);
+  const [highlightedReviewQId, setHighlightedReviewQId] = useState<string | null>(null);
   const finalizedSessionsRef = useRef<Set<string>>(new Set());
   const examGenAbortRef = useRef<AbortController | null>(null);
 
@@ -176,9 +188,9 @@ export const TestView: React.FC<TestViewProps> = ({
     }
   };
 
-  // Countdown timer
+  // Countdown timer (automatically pauses while user temporarily visits Study Guide or a drill)
   useEffect(() => {
-    if (!session || session.status !== 'running') return;
+    if (!session || session.status !== 'running' || !isActiveTab) return;
     const timer = window.setInterval(() => {
       setSession((prev) => {
         if (!prev || prev.status !== 'running') return prev;
@@ -194,7 +206,41 @@ export const TestView: React.FC<TestViewProps> = ({
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [session?.status]);
+  }, [session?.status, isActiveTab]);
+
+  // Restore exact exam question or completed review card after returning from learning recovery
+  useEffect(() => {
+    if (!restoreFocus || !session || !isActiveTab) return;
+    if (restoreFocus.examSessionId && session.id !== restoreFocus.examSessionId) {
+      onConsumedRestoreFocus?.();
+      return;
+    }
+    let rafId = 0;
+    let scrollTimer = 0;
+    let clearHighlightTimer = 0;
+    if (session.status === 'running') {
+      const nextIdx = resolveReturnQuestionIndex(session.questions, restoreFocus);
+      setActiveIdx(nextIdx);
+    } else if (session.status === 'completed') {
+      setHighlightedReviewQId(restoreFocus.questionId);
+      const scrollToCard = () => {
+        const el = document.getElementById(`exam-review-q-${restoreFocus.questionId}`);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      };
+      rafId = window.requestAnimationFrame(scrollToCard);
+      scrollTimer = window.setTimeout(scrollToCard, 120);
+      clearHighlightTimer = window.setTimeout(() => {
+        setHighlightedReviewQId((prev) => (prev === restoreFocus.questionId ? null : prev));
+      }, 2800);
+    }
+    onConsumedRestoreFocus?.();
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (scrollTimer) window.clearTimeout(scrollTimer);
+      if (clearHighlightTimer) window.clearTimeout(clearHighlightTimer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [restoreFocus?.nonce, isActiveTab, session?.id, session?.status]);
 
   useEffect(() => {
     if (session && session.status === 'completed') {
@@ -690,6 +736,31 @@ export const TestView: React.FC<TestViewProps> = ({
                 })()}
               </span>
               <div className="flex items-center gap-2">
+                {onOpenQuestionContext && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenQuestionContext({
+                        studySetId: studySet.id,
+                        question: session.questions[activeIdx] || q,
+                        questionIndex: activeIdx,
+                        totalQuestions: session.questions.length,
+                        sourceMode: 'test',
+                        examSessionId: session.id,
+                        examStatus: 'running',
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-xs font-medium text-[#E8A838] transition-colors"
+                    title={
+                      isId
+                        ? 'Buka konteks belajar, catatan terkait & prasyarat (tanpa kunci jawaban)'
+                        : 'Open learning context, related notes & prerequisites (no answer key)'
+                    }
+                  >
+                    <FileSearch className="w-3.5 h-3.5" />
+                    <span>{isId ? 'Cek Materi' : 'Source'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowFlagModal(true)}
@@ -1041,12 +1112,13 @@ export const TestView: React.FC<TestViewProps> = ({
 
             return (
               <div
+                id={`exam-review-q-${q.id}`}
                 key={q.id}
-                className={`rounded-xl border p-5 space-y-3 ${
+                className={`rounded-xl border p-5 space-y-3 scroll-mt-6 transition-shadow ${
                   isCorrect
                     ? 'bg-[#0F211B]/60 border-[#34D399]/40'
                     : 'bg-[#261214]/60 border-[#F87171]/40'
-                }`}
+                } ${highlightedReviewQId === q.id ? 'ring-2 ring-[#E8A838]/75' : ''}`}
               >
                 <div className="flex items-center justify-between text-xs font-mono">
                   <span className="text-[#94969C] flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -1084,23 +1156,38 @@ export const TestView: React.FC<TestViewProps> = ({
                     })()}
                   </span>
                   <div className="flex items-center gap-3">
-                    {studySet.materials.length > 0 && onOpenGrounding && (
+                    {(onOpenQuestionContext || (studySet.materials.length > 0 && onOpenGrounding)) && (
                       <button
                         type="button"
                         onClick={() => {
-                          const kgCtx = resolveQuestionKnowledgeContext(studySet, q);
-                          onOpenGrounding({
-                            title: q.question.slice(0, 80),
-                            queryText: q.question,
-                            sourceMaterialId: q.sourceMaterialId,
-                            sourcePageNumber: q.sourcePageNumber,
-                            sourceExcerpt: q.sourceExcerpt,
-                            keywords: [
-                              q.question,
-                              ...(q.coveredChecklistLabels || []),
-                            ],
-                            ...kgCtx,
-                          });
+                          const rawQ = session.questions[idx] || q;
+                          if (onOpenQuestionContext) {
+                            onOpenQuestionContext({
+                              studySetId: studySet.id,
+                              question: rawQ,
+                              questionIndex: idx,
+                              totalQuestions: session.questions.length,
+                              sourceMode: 'test',
+                              examSessionId: session.id,
+                              examStatus: 'completed',
+                            });
+                            return;
+                          }
+                          if (onOpenGrounding) {
+                            const kgCtx = resolveQuestionKnowledgeContext(studySet, rawQ);
+                            onOpenGrounding({
+                              title: rawQ.question.slice(0, 80),
+                              queryText: rawQ.question,
+                              sourceMaterialId: rawQ.sourceMaterialId,
+                              sourcePageNumber: rawQ.sourcePageNumber,
+                              sourceExcerpt: rawQ.sourceExcerpt,
+                              keywords: [
+                                rawQ.question,
+                                ...(rawQ.coveredChecklistLabels || []),
+                              ],
+                              ...kgCtx,
+                            });
+                          }
                         }}
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[11px] font-sans font-medium text-[#E8A838] transition-colors"
                       >

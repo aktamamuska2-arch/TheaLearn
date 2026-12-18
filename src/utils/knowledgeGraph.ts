@@ -1914,18 +1914,31 @@ export function resolveQuestionKnowledgeContext(
   evidenceIds?: string[];
   prerequisiteLabels?: string[];
 } {
+  const sections = studySet.studyGuide?.sections;
+  const isValidSectionIdx = (idx: unknown): idx is number => {
+    if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0) return false;
+    if (Array.isArray(sections) && sections.length > 0) {
+      return idx < sections.length;
+    }
+    return true;
+  };
+  const findFirstValidExplicitSection = (): number | undefined =>
+    (question.relatedSectionIndices || []).find((idx) => isValidSectionIdx(idx));
+
   const kg = studySet.knowledgeGraph;
   if (!kg || !Array.isArray(kg.nodes) || kg.nodes.length === 0) {
     return {
-      relatedSectionIndex: question.relatedSectionIndices?.[0],
+      relatedSectionIndex: findFirstValidExplicitSection(),
       evidenceIds: question.evidenceIds,
     };
   }
 
   let targetNodes: KnowledgeNode[] = [];
   if (question.targetConceptIds && question.targetConceptIds.length > 0) {
-    const idSet = new Set(question.targetConceptIds);
-    targetNodes = kg.nodes.filter((n) => idSet.has(n.id));
+    const nodeById = new Map(kg.nodes.map((n) => [n.id, n]));
+    targetNodes = question.targetConceptIds
+      .map((id) => nodeById.get(id))
+      .filter((n): n is KnowledgeNode => Boolean(n));
   }
 
   if (targetNodes.length === 0) {
@@ -1942,18 +1955,32 @@ export function resolveQuestionKnowledgeContext(
   const primary = targetNodes[0];
   if (!primary) {
     return {
-      relatedSectionIndex: question.relatedSectionIndices?.[0],
+      relatedSectionIndex: findFirstValidExplicitSection(),
       evidenceIds: question.evidenceIds,
     };
   }
 
   const prereqs = findPrerequisiteAncestors(kg, primary.id, 2);
   const prerequisiteLabels = prereqs.map((p) => p.label);
-  const evidenceIds = Array.from(
-    new Set([...(question.evidenceIds || []), ...targetNodes.flatMap((n) => n.evidenceIds)])
+  const validEvidenceSet = new Set((kg.evidence || []).map((e) => e.id));
+  const rawEvidenceIds = Array.from(
+    new Set([...(question.evidenceIds || []), ...targetNodes.flatMap((n) => n.evidenceIds || [])])
   );
+  const evidenceIds =
+    validEvidenceSet.size > 0
+      ? rawEvidenceIds.filter((eid) => validEvidenceSet.has(eid))
+      : rawEvidenceIds;
+
+  const conceptMatchedSectionIdx =
+    Array.isArray(sections) && sections.length > 0
+      ? sections.findIndex((sec) => sec.conceptIds?.includes(primary.id))
+      : -1;
   const relatedSectionIndex =
-    question.relatedSectionIndices?.[0] ?? primary.relatedStudyGuideSectionIndex;
+    findFirstValidExplicitSection() ??
+    (isValidSectionIdx(primary.relatedStudyGuideSectionIndex)
+      ? primary.relatedStudyGuideSectionIndex
+      : undefined) ??
+    (conceptMatchedSectionIdx >= 0 ? conceptMatchedSectionIdx : undefined);
 
   return {
     conceptId: primary.id,

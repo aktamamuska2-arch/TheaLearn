@@ -756,6 +756,7 @@ export type ConceptMappingSource =
   | 'label_match'
   | 'lexical_heuristic'
   | 'mindmap_drill'
+  | 'contextual_drill'
   | 'post_gen_reconciliation'
   | 'none';
 
@@ -1589,6 +1590,67 @@ export interface GroundingRequest {
   relatedSectionIndex?: number;
   evidenceIds?: string[];
   prerequisiteLabels?: string[];
+}
+
+export type RecoverySourceMode = 'smart_study' | 'test';
+
+export interface QuestionLearningContextRequest {
+  studySetId: string;
+  question: QuestionItem;
+  questionIndex: number;
+  totalQuestions?: number;
+  sourceMode: RecoverySourceMode;
+  examSessionId?: string;
+  examStatus?: ExamSession['status'];
+}
+
+export interface RecoveryReturnContext {
+  studySetId: string;
+  sourceMode: RecoverySourceMode;
+  questionId: string;
+  questionIndex: number;
+  questionLabel: string;
+  conceptLabel?: string;
+  examSessionId?: string;
+  examStatus?: ExamSession['status'];
+  reason: 'study_guide' | 'concept_drill';
+}
+
+export type StudyGuideSectionMatchReason =
+  | 'explicit_section_index'
+  | 'node_section_link'
+  | 'concept_id_match'
+  | 'evidence_id_match';
+
+export interface StudyGuideSectionFocus {
+  studySetId: string;
+  sectionIndex: number;
+  conceptId?: string;
+  conceptLabel?: string;
+  mappingStatus?: ConceptMappingConfidence;
+  matchReason?: StudyGuideSectionMatchReason;
+  isConceptualOnly?: boolean;
+  sourceQuestionLabel?: string;
+  highlightedPassage?: string;
+  nonce: number;
+}
+
+export interface ActiveConceptDrillContext {
+  studySetId: string;
+  conceptId: string;
+  conceptLabel: string;
+  isPrerequisite: boolean;
+  parentConceptLabel?: string;
+  insertedQuestionIds: string[];
+  sourceReturn: RecoveryReturnContext;
+  startedAt: number;
+}
+
+export interface TestRestoreFocus {
+  examSessionId?: string;
+  questionId: string;
+  questionIndex: number;
+  nonce: number;
 }
 
 export interface ConceptMasteryRecord {
