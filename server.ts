@@ -114,16 +114,14 @@ const COARENA_OPENAI_BASE = 'https://coarena.ai/api/v1';
 const GROQ_OPENAI_BASE = 'https://api.groq.com/openai/v1';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com';
 const GROQ_DEFAULT_MODEL = 'openai/gpt-oss-120b';
-const GEMINI_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+const GEMINI_DEFAULT_MODEL = 'gemini-helium';
 const GROQ_NON_CHAT_MODEL_RE = /whisper|tts|orpheus|guard|safeguard/i;
-const GEMINI_NON_CHAT_MODEL_RE = /embedding|imagen|veo|lyria|tts|transcribe|live|robotics|computer-use|aqa/i;
+const GEMINI_NON_CHAT_MODEL_RE = /embedding|imagen|veo|lyria|tts|transcribe|live|robotics|computer-use|aqa|gemma/i;
 
 const GEMINI_CURATED_MODELS = [
-  'gemini-3.5-flash-lite',
+  'gemini-helium',
   'gemini-4-hydrogen',
-  'gemini-4-neon',
-  'gemini-4-argon',
-  'gemini-4-carbon',
+  'gemini-3.5-flash-lite',
 ];
 
 type UpstreamProvider = 'coarena' | 'groq' | 'gemini' | 'custom';
@@ -237,18 +235,37 @@ function resolveGeminiModelId(requestedModel: string): string {
   const clean = requestedModel.trim().replace(/^models\//i, '');
   if (!clean) return GEMINI_DEFAULT_MODEL;
   const lower = clean.toLowerCase();
-  // Map Coarena/Groq-specific IDs safely to gemini-3.5-flash-lite
+  // Map Coarena/Groq-specific IDs or retired Gemma IDs safely to GEMINI_DEFAULT_MODEL
   if (
     lower === 'gemini-3-8-flash' ||
     lower === 'gpt-6-luna' ||
     lower.includes('deepseek') ||
     lower.includes('gpt-oss') ||
     lower.includes('qwen') ||
-    lower.includes('llama')
+    lower.includes('llama') ||
+    lower.includes('gemma')
   ) {
     return GEMINI_DEFAULT_MODEL;
   }
   return clean;
+}
+
+function resolveGeminiThinkingLevel(
+  modelId: string,
+  reasoningMode: 'disabled' | 'low' | 'default' | undefined
+): 'minimal' | 'low' | 'medium' | 'high' | undefined {
+  const lower = modelId.toLowerCase();
+  if (!reasoningMode || reasoningMode === 'default') {
+    return undefined;
+  }
+  if (lower === 'gemini-helium' || lower === 'gemini-3.5-flash-lite') {
+    return reasoningMode === 'disabled' ? 'minimal' : 'low';
+  }
+  // gemini-4-hydrogen does NOT accept "minimal" (returns 400); lowest safe level is "low"
+  if (lower === 'gemini-4-hydrogen') {
+    return 'low';
+  }
+  return undefined;
 }
 
 type GeminiInputPart =
@@ -1643,7 +1660,7 @@ async function startServer() {
     const reasoningMode = normalizeReasoningMode(body.reasoning_mode);
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 105000);
+    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), cfg.provider === 'gemini' ? 120000 : 105000);
     const onResClose = () => {
       if (!res.writableEnded) {
         controller.abort(new Error('client_closed'));
@@ -1657,6 +1674,7 @@ async function startServer() {
       const safeInput = input === '' ? ' ' : input;
       const rfType = (responseFormat as { type?: unknown } | undefined)?.type;
       const wantsJson = rfType === 'json_object' || rfType === 'json_schema';
+      const thinkingLevel = resolveGeminiThinkingLevel(resolvedModel, reasoningMode);
       const ai = createGeminiClient(cfg.apiKey);
 
       const runInteraction = async (useJsonFormat: boolean) => {
@@ -1665,12 +1683,15 @@ async function startServer() {
             model: resolvedModel,
             input: safeInput as Parameters<typeof ai.interactions.create>[0]['input'],
             ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
+            ...(thinkingLevel
+              ? { generation_config: { thinking_level: thinkingLevel } }
+              : {}),
             ...(useJsonFormat
               ? { response_format: { type: 'text' as const, mime_type: 'application/json' } }
               : {}),
             store: false,
           },
-          { signal: controller.signal, timeout: 85000 }
+          { signal: controller.signal, timeout: 110000 }
         );
       };
 
@@ -1961,6 +1982,7 @@ async function startServer() {
       const safeInput = input === '' ? ' ' : input;
       const rfType = (responseFormat as { type?: unknown } | undefined)?.type;
       const wantsJson = rfType === 'json_object' || rfType === 'json_schema';
+      const thinkingLevel = resolveGeminiThinkingLevel(resolvedModel, reasoningMode);
       const ai = createGeminiClient(cfg.apiKey);
 
       try {
@@ -1970,13 +1992,16 @@ async function startServer() {
               model: resolvedModel,
               input: safeInput as Parameters<typeof ai.interactions.create>[0]['input'],
               ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
+              ...(thinkingLevel
+                ? { generation_config: { thinking_level: thinkingLevel } }
+                : {}),
               ...(useJsonFormat
                 ? { response_format: { type: 'text' as const, mime_type: 'application/json' } }
                 : {}),
               stream: true,
               store: false,
             },
-            { signal: controller.signal, timeout: 95000 }
+            { signal: controller.signal, timeout: 110000 }
           );
 
         let stream;

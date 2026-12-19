@@ -932,16 +932,19 @@ export default function App() {
       setAvailableModels(models);
       if (models.length > 0 && !selectedModel.trim()) {
         const firstCustom = models.find((m) => m.provider === 'custom');
-        const defaultFlashLite = models.find((m) => m.id === 'gemini-3.5-flash-lite');
+        const defaultHelium = models.find((m) => m.id === 'gemini-helium');
         const defaultHydrogen = models.find((m) => m.id === 'gemini-4-hydrogen');
+        const defaultFlashLite = models.find((m) => m.id === 'gemini-3.5-flash-lite');
         const defaultLuna = models.find((m) => m.id === 'gpt-6-luna');
         setSelectedModel(
           firstCustom
             ? firstCustom.id
-            : defaultFlashLite
-            ? defaultFlashLite.id
+            : defaultHelium
+            ? defaultHelium.id
             : defaultHydrogen
             ? defaultHydrogen.id
+            : defaultFlashLite
+            ? defaultFlashLite.id
             : defaultLuna
             ? defaultLuna.id
             : models[0].id

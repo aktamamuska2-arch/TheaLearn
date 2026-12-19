@@ -541,9 +541,9 @@ export function saveActiveSlotIndex(slotIndex: number): void {
 }
 
 export function loadSelectedModel(): string {
-  const saved = safeRead<string>(KEYS.SELECTED_MODEL, 'gemini-3.5-flash-lite');
+  const saved = safeRead<string>(KEYS.SELECTED_MODEL, 'gemini-helium');
   if (!saved || saved === 'ministral-3-3b') {
-    return 'gemini-3.5-flash-lite';
+    return 'gemini-helium';
   }
   return saved;
 }

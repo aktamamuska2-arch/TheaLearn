@@ -6,9 +6,9 @@ export const GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
 export const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
 
 /**
- * Default Google AI Studio model requested for fast, lightweight text & multimodal tasks.
+ * Top-priority Google AI Studio model (smart role routing picks Helium / Hydrogen / Flash Lite per role).
  */
-export const GEMINI_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+export const GEMINI_DEFAULT_MODEL = 'gemini-helium';
 
 /**
  * Primary Groq default for long-output/burst workloads (no 1,000 OTPM bottleneck on free tier).
@@ -34,15 +34,18 @@ export const GROQ_SLOT_MODEL_OVERRIDES: SlotModelOverrides = {
 };
 
 /**
- * Google AI Studio 6-slot formation defaulting to gemini-3.5-flash-lite across all roles.
+ * Heterogeneous Google AI Studio 6-slot formation across 3 independent model quota buckets:
+ * - High precision (Builder, Substance Critic, Arbitrator): gemini-helium (5 RPM / 250K TPM / 20 RPD)
+ * - Balanced (Architect, Psychometric Critic): gemini-4-hydrogen (5 RPM / 250K TPM / 20 RPD)
+ * - Fast / editorial checks (Editorial Critic): gemini-3.5-flash-lite (15 RPM / 250K TPM / 500 RPD)
  */
 export const GEMINI_SLOT_MODEL_OVERRIDES: SlotModelOverrides = {
-  1: GEMINI_DEFAULT_MODEL,
-  2: GEMINI_DEFAULT_MODEL,
-  3: GEMINI_DEFAULT_MODEL,
-  4: GEMINI_DEFAULT_MODEL,
-  5: GEMINI_DEFAULT_MODEL,
-  6: GEMINI_DEFAULT_MODEL,
+  1: 'gemini-4-hydrogen',
+  2: 'gemini-helium',
+  3: 'gemini-helium',
+  4: 'gemini-4-hydrogen',
+  5: 'gemini-3.5-flash-lite',
+  6: 'gemini-helium',
 };
 
 /**
@@ -55,11 +58,13 @@ export const GROQ_FALLBACK_MODELS: readonly string[] = [
 ];
 
 /**
- * Ordered Google AI Studio fallback chain starting with gemini-3.5-flash-lite.
+ * Ordered Google AI Studio priority chain (highest quality first; Gemma excluded):
+ * gemini-helium → gemini-4-hydrogen → gemini-3.5-flash-lite.
  */
 export const GEMINI_FALLBACK_MODELS: readonly string[] = [
-  'gemini-3.5-flash-lite',
+  'gemini-helium',
   'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
 ];
 
 export interface GroqRecommendedModelMeta {
@@ -94,22 +99,40 @@ export interface GeminiRecommendedModelMeta {
   id: string;
   label: string;
   paidOnly?: boolean;
+  rpm?: number;
+  tpm?: number;
+  rpd?: number;
   noteId: string;
   noteEn: string;
 }
 
 export const GEMINI_RECOMMENDED_MODELS: readonly GeminiRecommendedModelMeta[] = [
   {
-    id: 'gemini-3.5-flash-lite',
-    label: 'gemini-3.5-flash-lite (Default · Ringan & Latensi Terendah)',
-    noteId: 'Default Google AI Studio · super cepat & hemat kuota untuk tugas ringkas',
-    noteEn: 'Google AI Studio default · ultra-fast & lightweight for quick tasks',
+    id: 'gemini-helium',
+    label: 'gemini-helium (Prioritas 1 · Ketelitian Tinggi · 5 RPM / 20 RPD)',
+    rpm: 5,
+    tpm: 250_000,
+    rpd: 20,
+    noteId: 'Model utama untuk tugas sulit (Builder, Kritikus Ilmu, Arbitrator) · 5 RPM / 250K TPM / 20 RPD per key',
+    noteEn: 'Top-priority model for hard roles (Builder, Substance Critic, Arbitrator) · 5 RPM / 250K TPM / 20 RPD per key',
   },
   {
     id: 'gemini-4-hydrogen',
-    label: 'gemini-4-hydrogen (Cepat & Seimbang)',
-    noteId: 'Mendukung teks, JSON terstruktur & multimodal dengan penalaran seimbang',
-    noteEn: 'Supports text, structured JSON & multimodal with balanced reasoning',
+    label: 'gemini-4-hydrogen (Prioritas 2 · Seimbang · 5 RPM / 20 RPD)',
+    rpm: 5,
+    tpm: 250_000,
+    rpd: 20,
+    noteId: 'Penalaran seimbang (Arsitek, Psikometrik, Study Guide) · 5 RPM / 250K TPM / 20 RPD per key',
+    noteEn: 'Balanced reasoning (Architect, Psychometrics, Study Guide) · 5 RPM / 250K TPM / 20 RPD per key',
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'gemini-3.5-flash-lite (Prioritas 3 · Cepat & Hemat · 15 RPM / 500 RPD)',
+    rpm: 15,
+    tpm: 250_000,
+    rpd: 500,
+    noteId: 'Kuota besar untuk cek format, lint, JSON repair & flashcard · 15 RPM / 250K TPM / 500 RPD per key',
+    noteEn: 'High-quota lightweight tier for formatting, linting, JSON repair & flashcards · 15 RPM / 250K TPM / 500 RPD per key',
   },
   {
     id: 'gemini-4-neon',
@@ -149,6 +172,7 @@ const GROQ_MODEL_PREFIXES = [
 ];
 
 const GEMINI_STUDIO_MODEL_EXACT = new Set([
+  'gemini-helium',
   'gemini-4-hydrogen',
   'gemini-4-neon',
   'gemini-4-argon',
@@ -160,6 +184,7 @@ const GEMINI_STUDIO_MODEL_EXACT = new Set([
 ]);
 
 const GEMINI_STUDIO_MODEL_PREFIXES = [
+  'gemini-helium',
   'gemini-4-',
   'gemini-3.5-',
   'gemini-3.1-',
@@ -167,9 +192,7 @@ const GEMINI_STUDIO_MODEL_PREFIXES = [
   'gemini-2.5-',
   'gemini-flash-',
   'gemini-pro-',
-  'gemma-4-',
   'models/gemini-',
-  'models/gemma-',
 ];
 
 export function detectProviderFromApiKey(apiKey: string): AiProvider {
@@ -214,6 +237,8 @@ export function isLikelyGroqModel(modelId: string): boolean {
 export function isLikelyGeminiModel(modelId: string): boolean {
   const lower = (modelId || '').trim().toLowerCase();
   if (!lower) return false;
+  // Ignore Gemma models (no longer used for Google AI Studio routing)
+  if (/\bgemma/i.test(lower)) return false;
   // Coarena uses gemini-3-8-flash; keep it distinct from Google AI Studio models
   if (lower === 'gemini-3-8-flash') return false;
   if (GEMINI_STUDIO_MODEL_EXACT.has(lower)) return true;

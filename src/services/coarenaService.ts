@@ -1,5 +1,6 @@
 import {
   ActivePassiveRewriteConfig,
+  AgentRoleId6,
   ApiKeySlot,
   Calculus3DSpec,
   CanonicalSourceSegment,
@@ -165,6 +166,18 @@ import {
   resolveEffectiveModelForProvider,
   resolveSlotProvider,
 } from '../utils/aiProvider';
+import {
+  classifyGeminiRateLimit,
+  estimateMessageTokens,
+  GEMINI_MODEL_QUOTAS,
+  GEMINI_PRIORITY_MODELS,
+  GeminiTaskTier,
+  getGeminiBucketSnapshot,
+  planGeminiAttempts,
+  recordGeminiBucketFailure,
+  recordGeminiBucketSuccess,
+  reserveGeminiBucket,
+} from '../utils/geminiSmartRouter';
 import { detectCustomApiFormat, normalizeCustomBaseUrl } from '../utils/customProvider';
 import {
   createAbortError,
@@ -313,6 +326,8 @@ interface FailoverCallOptions {
   availableModels?: CoarenaModel[];
   allowModelFallback?: boolean;
   preferLightweightFallback?: boolean;
+  agentRole?: AgentRoleId6;
+  taskTier?: GeminiTaskTier;
   messages: ChatMessagePayload[];
   temperature?: number;
   maxTokens?: number;
@@ -632,6 +647,8 @@ export async function callCoarenaWithFailover({
   availableModels,
   allowModelFallback = false,
   preferLightweightFallback = false,
+  agentRole,
+  taskTier,
   messages,
   temperature = 0.7,
   maxTokens = 2600,
@@ -720,6 +737,8 @@ export async function callCoarenaWithFailover({
 
   const allCustomSlots = ordered.every((s) => resolveSlotProvider(s) === 'custom');
   const hasGeminiSlot = ordered.some((s) => resolveSlotProvider(s) === 'gemini');
+  const allGeminiSlots = ordered.every((s) => resolveSlotProvider(s) === 'gemini');
+  const estimatedGeminiTokens = hasGeminiSlot ? estimateMessageTokens(messages, maxTokens) : 0;
   let modelChain = allCustomSlots ? [model] : baseChain;
   if (hasGroqSlot && modelChain.length < eligibleGroqModels.length) {
     modelChain = [...modelChain, ...eligibleGroqModels.slice(modelChain.length)];
@@ -735,12 +754,13 @@ export async function callCoarenaWithFailover({
   let lastErrorMessage = 'Permintaan gagal pada penyedia AI.';
   let anyUpstreamAttempt = false;
   let lastRoundDailyBlocked = false;
+  let geminiAllDailyExhausted = false;
 
   const hasCustomRateLimitedSlot = ordered.some(
     (s) => resolveSlotProvider(s) === 'custom' && hasActiveCustomRateLimits(s.customRateLimits)
   );
-  // Up to 2 brief auto-wait rounds for Groq TPM, or up to 6 pacing rounds when Custom rate limits are configured
-  const maxWaitRounds = hasCustomRateLimitedSlot ? 6 : hasGroqSlot ? 2 : 0;
+  // Up to 2 brief auto-wait rounds for Groq TPM or Gemini RPM/TPM, or up to 6 pacing rounds for Custom limits
+  const maxWaitRounds = hasCustomRateLimitedSlot ? 6 : hasGroqSlot || hasGeminiSlot ? 2 : 0;
 
   for (let waitRound = 0; waitRound <= maxWaitRounds; waitRound++) {
     throwIfAborted(signal);
@@ -748,13 +768,146 @@ export async function callCoarenaWithFailover({
     const attemptedIdentities = new Set<string>();
     const consideredGroqPairs: Array<{ slotIndex: number; modelId: string }> = [];
     const customRateBlocks: CustomRateBlock[] = [];
+    let geminiRetryWaitMs: number | null = null;
+    geminiAllDailyExhausted = false;
 
-    for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
+    type AttemptPlanItem = {
+      candidate: ApiKeySlot;
+      effectiveModel: string;
+      isFallbackModelPass: boolean;
+      isGeminiProbe: boolean;
+      mIdx: number;
+      i: number;
+      totalInPass: number;
+      reason?: string;
+    };
+
+    const plannedAttempts: AttemptPlanItem[] = [];
+
+    if (allGeminiSlots) {
+      const explicitUserGemini =
+        activeSlotIndex && slotModelOverrides?.[activeSlotIndex]
+          ? slotModelOverrides[activeSlotIndex]
+          : undefined;
+      // Only honor explicit per-slot model override when the caller didn't explicitly pick a different role tier
+      const plan = planGeminiAttempts({
+        geminiSlots: ordered,
+        preferredSlotIndex: activeSlotIndex,
+        agentRole,
+        taskTier,
+        preferLightweight: preferLightweightFallback,
+        explicitModelOverride: !agentRole && !taskTier && explicitUserGemini ? explicitUserGemini : undefined,
+        estimatedTokens: estimatedGeminiTokens,
+      });
+      geminiRetryWaitMs = plan.soonestRetryMs;
+      geminiAllDailyExhausted = plan.allDailyExhausted;
+
+      plan.attempts.forEach((a, idx) => {
+        plannedAttempts.push({
+          candidate: a.slot,
+          effectiveModel: a.modelId,
+          isFallbackModelPass: a.isDowngrade,
+          isGeminiProbe: a.isProbe,
+          mIdx: a.isDowngrade ? 1 : 0,
+          i: idx,
+          totalInPass: plan.attempts.length,
+          reason: a.reason,
+        });
+      });
+    } else {
+      for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
+        const currentBaseModel = modelChain[mIdx];
+        const isFallbackModelPass = mIdx > 0;
+
+        for (let i = 0; i < ordered.length; i++) {
+          const candidate = ordered[i];
+          const provider = resolveSlotProvider(candidate);
+
+          if (isFallbackModelPass && provider === 'custom') continue;
+          if (isFallbackModelPass && !allowModelFallback && provider !== 'groq' && provider !== 'gemini') {
+            continue;
+          }
+
+          const requestedForProvider =
+            provider === 'custom'
+              ? candidate.customModel?.trim() || slotModelOverrides?.[candidate.slotIndex]?.trim() || ''
+              : provider === 'groq' && isFallbackModelPass
+              ? eligibleGroqModels[mIdx % eligibleGroqModels.length]
+              : provider === 'gemini' && isFallbackModelPass
+              ? GEMINI_FALLBACK_MODELS[mIdx % GEMINI_FALLBACK_MODELS.length]
+              : isFallbackModelPass
+              ? currentBaseModel
+              : resolveModelForSlot(candidate.slotIndex, currentBaseModel, slotModelOverrides);
+
+          let effectiveModel = resolveEffectiveModelForProvider(
+            provider,
+            requestedForProvider,
+            isFallbackModelPass ? undefined : slotModelOverrides?.[candidate.slotIndex],
+            undefined,
+            { slotIndex: candidate.slotIndex, hasVision: hasVisionContent, customModel: candidate.customModel }
+          );
+
+          if (
+            provider === 'groq' &&
+            isHeavyNonVisionOutput &&
+            effectiveModel.toLowerCase().startsWith('qwen/qwen3')
+          ) {
+            effectiveModel = eligibleGroqModels[mIdx % eligibleGroqModels.length];
+          }
+
+          plannedAttempts.push({
+            candidate,
+            effectiveModel,
+            isFallbackModelPass,
+            isGeminiProbe: false,
+            mIdx,
+            i,
+            totalInPass: ordered.length,
+          });
+        }
+      }
+    }
+
+    let announcedFallbackStage = -1;
+    let lastGeminiDowngradeModel = '';
+
+    for (let pIdx = 0; pIdx < plannedAttempts.length; pIdx++) {
       throwIfAborted(signal);
-      const currentBaseModel = modelChain[mIdx];
-      const isFallbackModelPass = mIdx > 0;
+      const item = plannedAttempts[pIdx];
+      const { candidate, isFallbackModelPass, isGeminiProbe, mIdx, i } = item;
+      let effectiveModel = item.effectiveModel;
+      const provider = resolveSlotProvider(candidate);
+      const providerName = getProviderDisplayName(provider);
 
-      if (isFallbackModelPass && allowModelFallback) {
+      if (provider === 'gemini' && isGeminiProbe) {
+        onRotationNotice?.(
+          `Cooldown selesai — menguji ulang ${effectiveModel} di Slot ${candidate.slotIndex}...`
+        );
+        onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'model_fallback',
+          slotIndex: candidate.slotIndex,
+          modelId: effectiveModel,
+          title: `Uji pemulihan ${effectiveModel} (Slot ${candidate.slotIndex})`,
+          detail: 'Masa limit selesai; melakukan 1 request probe untuk memastikan model kembali sehat.',
+        });
+      } else if (provider === 'gemini' && isFallbackModelPass && effectiveModel !== lastGeminiDowngradeModel) {
+        lastGeminiDowngradeModel = effectiveModel;
+        onRotationNotice?.(
+          `Semua key pada prioritas atas sedang limit — beralih otomatis ke ${effectiveModel} (Slot ${candidate.slotIndex})`
+        );
+        onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'model_fallback',
+          slotIndex: candidate.slotIndex,
+          modelId: effectiveModel,
+          title: `Switch model Gemini → ${effectiveModel}`,
+          detail: item.reason || 'Semua akun pada model prioritas lebih tinggi sedang cooldown/habis kuota.',
+        });
+      } else if (!allGeminiSlots && isFallbackModelPass && allowModelFallback && mIdx !== announcedFallbackStage) {
+        announcedFallbackStage = mIdx;
         onRotationNotice?.(
           `Model utama gagal merespons — beralih ke model cadangan (tahap ${mIdx + 1})`
         );
@@ -762,110 +915,84 @@ export async function callCoarenaWithFailover({
           id: makeTraceId(),
           timestamp: Date.now(),
           phase: 'model_fallback',
-          modelId: currentBaseModel,
-          title: `Fallback lintas model → ${currentBaseModel}`,
+          modelId: effectiveModel,
+          title: `Fallback lintas model → ${effectiveModel}`,
           detail: `Model sebelumnya gagal/timeout di slot yang dicoba; beralih ke model cadangan.`,
         });
       }
 
-      for (let i = 0; i < ordered.length; i++) {
-        const candidate = ordered[i];
-        const provider = resolveSlotProvider(candidate);
-        const providerName = getProviderDisplayName(provider);
+      if (provider === 'custom' && (!effectiveModel || !(candidate.customBaseUrl || '').trim())) {
+        lastErrorMessage = !candidate.customBaseUrl?.trim()
+          ? `Slot ${candidate.slotIndex} (Custom AI) belum memiliki Base URL.`
+          : `Slot ${candidate.slotIndex} (Custom AI) belum memiliki nama model.`;
+        continue;
+      }
 
-        // Never swap a user's custom endpoint onto standard provider fallback models
-        if (isFallbackModelPass && provider === 'custom') {
+      const attemptKey = `${candidate.slotIndex}:${provider}:${effectiveModel}`;
+      if (attemptedPairs.has(attemptKey)) continue;
+      attemptedPairs.add(attemptKey);
+
+      // Avoid redundant retries against the exact same upstream credential + endpoint + model
+      const normalizedCustomBase =
+        provider === 'custom'
+          ? normalizeCustomBaseUrl(
+              candidate.customBaseUrl || '',
+              candidate.customApiFormat ||
+                detectCustomApiFormat(candidate.customBaseUrl, effectiveModel, candidate.apiKey)
+            )
+          : provider;
+      const identityKey = `${provider}::${normalizedCustomBase}::${candidate.apiKey.trim()}::${effectiveModel}`;
+      if (attemptedIdentities.has(identityKey)) {
+        continue;
+      }
+      attemptedIdentities.add(identityKey);
+
+      if (provider === 'groq') {
+        consideredGroqPairs.push({ slotIndex: candidate.slotIndex, modelId: effectiveModel });
+        if (isSlotModelCoolingDown(candidate.slotIndex, effectiveModel)) {
           continue;
         }
-        // If allowModelFallback is false, only expand cross-model passes for Groq/Gemini resilient model buckets
-        if (isFallbackModelPass && !allowModelFallback && provider !== 'groq' && provider !== 'gemini') {
-          continue;
-        }
+      }
 
-        const requestedForProvider =
-          provider === 'custom'
-            ? candidate.customModel?.trim() || slotModelOverrides?.[candidate.slotIndex]?.trim() || ''
-            : provider === 'groq' && isFallbackModelPass
-            ? eligibleGroqModels[mIdx % eligibleGroqModels.length]
-            : provider === 'gemini' && isFallbackModelPass
-            ? GEMINI_FALLBACK_MODELS[mIdx % GEMINI_FALLBACK_MODELS.length]
-            : isFallbackModelPass
-            ? currentBaseModel
-            : resolveModelForSlot(candidate.slotIndex, currentBaseModel, slotModelOverrides);
+      throwIfAborted(signal);
+      // Skip if this slot was just marked invalid earlier in loop (or custom slot is still cooling down)
+      const latestSlotState = coordinator.getSlot(candidate.slotIndex);
+      if (latestSlotState?.status === 'invalid') continue;
+      if (
+        provider === 'custom' &&
+        latestSlotState?.status === 'exhausted' &&
+        latestSlotState.cooldownUntil &&
+        latestSlotState.cooldownUntil > Date.now()
+      ) {
+        continue;
+      }
 
-        let effectiveModel = resolveEffectiveModelForProvider(
-          provider,
-          requestedForProvider,
-          isFallbackModelPass ? undefined : slotModelOverrides?.[candidate.slotIndex],
-          undefined,
-          { slotIndex: candidate.slotIndex, hasVision: hasVisionContent, customModel: candidate.customModel }
-        );
+      const rateLease =
+        provider === 'custom'
+          ? tryAcquireCustomSlotLimit(candidate)
+          : { ok: true as const, release: () => {}, enforced: false };
+      if (!rateLease.ok) {
+        customRateBlocks.push(rateLease.block);
+        lastErrorMessage = formatCustomRateBlockMessage(rateLease.block, 'id');
+        continue;
+      }
 
-        if (provider === 'custom' && (!effectiveModel || !(candidate.customBaseUrl || '').trim())) {
-          lastErrorMessage = !candidate.customBaseUrl?.trim()
-            ? `Slot ${candidate.slotIndex} (Custom AI) belum memiliki Base URL.`
-            : `Slot ${candidate.slotIndex} (Custom AI) belum memiliki nama model.`;
-          continue;
-        }
-
-        // Protect qwen/qwen3.8-27b's 1,000 OTPM free cap from long Study Guide / Question Builder payloads
+      // Synchronous Gemini per-(slot, model) RPM/TPM/RPD lease + single-flight half-open probe guard
+      const geminiLease =
+        provider === 'gemini'
+          ? reserveGeminiBucket(candidate, effectiveModel, estimatedGeminiTokens)
+          : { ok: true as const, isProbe: false, release: () => {} };
+      if (!geminiLease.ok) {
+        rateLease.release();
         if (
-          provider === 'groq' &&
-          isHeavyNonVisionOutput &&
-          effectiveModel.toLowerCase().startsWith('qwen/qwen3')
+          geminiLease.retryAfterMs < Infinity &&
+          (geminiRetryWaitMs === null || geminiLease.retryAfterMs < geminiRetryWaitMs)
         ) {
-          effectiveModel = eligibleGroqModels[mIdx % eligibleGroqModels.length];
+          geminiRetryWaitMs = geminiLease.retryAfterMs;
         }
-
-        const attemptKey = `${candidate.slotIndex}:${provider}:${effectiveModel}`;
-        if (attemptedPairs.has(attemptKey)) continue;
-        attemptedPairs.add(attemptKey);
-
-        // Avoid redundant retries against the exact same upstream credential + endpoint + model
-        const normalizedCustomBase =
-          provider === 'custom'
-            ? normalizeCustomBaseUrl(
-                candidate.customBaseUrl || '',
-                candidate.customApiFormat ||
-                  detectCustomApiFormat(candidate.customBaseUrl, effectiveModel, candidate.apiKey)
-              )
-            : provider;
-        const identityKey = `${provider}::${normalizedCustomBase}::${candidate.apiKey.trim()}::${effectiveModel}`;
-        if (attemptedIdentities.has(identityKey)) {
-          continue;
-        }
-        attemptedIdentities.add(identityKey);
-
-        if (provider === 'groq') {
-          consideredGroqPairs.push({ slotIndex: candidate.slotIndex, modelId: effectiveModel });
-          if (isSlotModelCoolingDown(candidate.slotIndex, effectiveModel)) {
-            continue;
-          }
-        }
-
-        throwIfAborted(signal);
-        // Skip if this slot was just marked invalid earlier in loop (or custom slot is still cooling down)
-        const latestSlotState = coordinator.getSlot(candidate.slotIndex);
-        if (latestSlotState?.status === 'invalid') continue;
-        if (
-          provider === 'custom' &&
-          latestSlotState?.status === 'exhausted' &&
-          latestSlotState.cooldownUntil &&
-          latestSlotState.cooldownUntil > Date.now()
-        ) {
-          continue;
-        }
-
-        const rateLease =
-          provider === 'custom'
-            ? tryAcquireCustomSlotLimit(candidate)
-            : { ok: true as const, release: () => {}, enforced: false };
-        if (!rateLease.ok) {
-          customRateBlocks.push(rateLease.block);
-          lastErrorMessage = formatCustomRateBlockMessage(rateLease.block, 'id');
-          continue;
-        }
-        anyUpstreamAttempt = true;
+        continue;
+      }
+      anyUpstreamAttempt = true;
 
       coordinator.acquireSlot(candidate.slotIndex);
       onActiveSlotChange(candidate.slotIndex);
@@ -989,6 +1116,9 @@ export async function callCoarenaWithFailover({
             ok: true,
             latencyMs: totalLatency,
           });
+          if (provider === 'gemini') {
+            recordGeminiBucketSuccess(candidate, effectiveModel);
+          }
 
           coordinator.mutateSlot(candidate.slotIndex, (s) => ({
             ...s,
@@ -1084,14 +1214,14 @@ export async function callCoarenaWithFailover({
               latencyMs: finalLatency,
             });
             coordinator.releaseSlot(candidate.slotIndex);
-            if (i < ordered.length - 1) {
-              const nextCandidate = ordered[i + 1];
+            if (pIdx < plannedAttempts.length - 1) {
+              const nextItem = plannedAttempts[pIdx + 1];
               onRotationNotice?.(
-                `Slot ${candidate.slotIndex} mengembalikan respons kosong -> beralih ke Slot ${nextCandidate.slotIndex}`
+                `Slot ${candidate.slotIndex} mengembalikan respons kosong -> beralih ke Slot ${nextItem.candidate.slotIndex}`
               );
               continue;
             }
-            break; // Try next fallback model if available
+            break; // Try next wait round if available
           }
 
           const thinking = extractThinkingFromRaw(content, extraReasoning);
@@ -1110,6 +1240,9 @@ export async function callCoarenaWithFailover({
             ok: true,
             latencyMs: finalLatency,
           });
+          if (provider === 'gemini') {
+            recordGeminiBucketSuccess(candidate, effectiveModel);
+          }
 
           const requestId = data?.coarenaRequestId || data?.id || '';
 
@@ -1187,6 +1320,36 @@ export async function callCoarenaWithFailover({
             );
             markEntireSlotExhausted = !hasFreshModelOnSameAccount;
             slotCooldownUntil = hasFreshModelOnSameAccount ? undefined : until;
+          } else if (provider === 'gemini' && failureKind === 'exhausted') {
+            const gemKind = classifyGeminiRateLimit(response.status, errMsg) ?? 'rpm_tpm';
+            const gemRes = recordGeminiBucketFailure({
+              slot: candidate,
+              modelId: effectiveModel,
+              kind: gemKind,
+              errorMsg: errMsg,
+              retryAfterSec:
+                typeof data?.retryAfterSec === 'number' && data.retryAfterSec > 0
+                  ? data.retryAfterSec
+                  : Number.isFinite(headerRetryAfter) && headerRetryAfter > 0
+                  ? headerRetryAfter
+                  : undefined,
+            });
+            if (gemRes.cooldownMs > 0 && gemRes.cooldownMs < Infinity) {
+              setSlotModelCooldown(candidate.slotIndex, effectiveModel, gemRes.cooldownMs);
+              if (geminiRetryWaitMs === null || gemRes.cooldownMs < geminiRetryWaitMs) {
+                geminiRetryWaitMs = gemRes.cooldownMs;
+              }
+            }
+            // Only lock out the entire Gemini account when ALL 3 independent model buckets are cooling/daily-exhausted
+            const hasFreshGeminiModelOnSameAccount = GEMINI_PRIORITY_MODELS.some((mId) => {
+              const snap = getGeminiBucketSnapshot(candidate, mId);
+              return snap.state === 'closed' || snap.state === 'half_open';
+            });
+            markEntireSlotExhausted = !hasFreshGeminiModelOnSameAccount;
+            slotCooldownUntil =
+              markEntireSlotExhausted && gemRes.cooldownMs < Infinity
+                ? Date.now() + gemRes.cooldownMs
+                : undefined;
           }
 
           coordinator.mutateSlot(candidate.slotIndex, (s) => ({
@@ -1205,13 +1368,17 @@ export async function callCoarenaWithFailover({
           }));
           coordinator.releaseSlot(candidate.slotIndex);
 
-          const nextCandidate = ordered[i + 1];
-          if (nextCandidate && onRotationNotice) {
-            const nextProviderName = getProviderDisplayName(resolveSlotProvider(nextCandidate));
+          const nextItem = plannedAttempts[pIdx + 1];
+          if (nextItem && onRotationNotice) {
+            const nextProviderName = getProviderDisplayName(resolveSlotProvider(nextItem.candidate));
+            const nextLabel =
+              resolveSlotProvider(nextItem.candidate) === 'gemini'
+                ? `${nextProviderName} · ${GEMINI_MODEL_QUOTAS[nextItem.effectiveModel as keyof typeof GEMINI_MODEL_QUOTAS]?.shortName || nextItem.effectiveModel}`
+                : nextProviderName;
             onRotationNotice(
               `Slot ${candidate.slotIndex} (${resolvedProviderLabel}) ${
-                failureKind === 'invalid' ? 'tidak valid' : 'limit sementara'
-              } -> beralih ke Slot ${nextCandidate.slotIndex} (${nextProviderName})`
+                failureKind === 'invalid' ? 'tidak valid' : 'limit tercapai'
+              } -> beralih ke Slot ${nextItem.candidate.slotIndex} (${nextLabel})`
             );
           }
           continue;
@@ -1219,11 +1386,11 @@ export async function callCoarenaWithFailover({
 
         coordinator.releaseSlot(candidate.slotIndex);
 
-        // Model-specific 400/404/422 error -> rotate slot
-        if (i < ordered.length - 1) {
-          const nextCandidate = ordered[i + 1];
+        // Model-specific 400/404/422 error -> rotate slot / next planned model
+        if (pIdx < plannedAttempts.length - 1) {
+          const nextItem = plannedAttempts[pIdx + 1];
           onRotationNotice?.(
-            `Slot ${candidate.slotIndex} (${effectiveModel}) error: ${errMsg} -> mencoba Slot ${nextCandidate.slotIndex}`
+            `Slot ${candidate.slotIndex} (${effectiveModel}) error: ${errMsg} -> mencoba Slot ${nextItem.candidate.slotIndex}`
           );
           continue;
         }
@@ -1249,34 +1416,53 @@ export async function callCoarenaWithFailover({
           throw err instanceof Error ? err : new Error(msg);
         }
 
-        const nextCooldownUntil = Date.now() + SLOT_COOLDOWN_MS;
+        let markEntireSlotExhausted = true;
+        let nextCooldownUntil: number | undefined = Date.now() + SLOT_COOLDOWN_MS;
+        if (provider === 'gemini') {
+          const gemRes = recordGeminiBucketFailure({
+            slot: candidate,
+            modelId: effectiveModel,
+            kind: 'transient',
+            errorMsg: msg,
+          });
+          const hasFreshGeminiModel = GEMINI_PRIORITY_MODELS.some((mId) => {
+            const snap = getGeminiBucketSnapshot(candidate, mId);
+            return snap.state === 'closed' || snap.state === 'half_open';
+          });
+          markEntireSlotExhausted = !hasFreshGeminiModel;
+          nextCooldownUntil = markEntireSlotExhausted ? Date.now() + gemRes.cooldownMs : undefined;
+        }
+
         coordinator.mutateSlot(candidate.slotIndex, (s) => ({
           ...s,
-          status: 'exhausted',
-          lastError: msg,
+          status: markEntireSlotExhausted ? 'exhausted' : 'ready',
+          lastError: markEntireSlotExhausted ? msg : undefined,
           lastUsedAt: Date.now(),
-          cooldownUntil: Math.max(s.cooldownUntil ?? 0, nextCooldownUntil),
+          cooldownUntil: nextCooldownUntil
+            ? Math.max(s.cooldownUntil ?? 0, nextCooldownUntil)
+            : undefined,
         }));
         coordinator.releaseSlot(candidate.slotIndex);
 
-        if (i < ordered.length - 1) {
-          const nextCandidate = ordered[i + 1];
+        if (pIdx < plannedAttempts.length - 1) {
+          const nextItem = plannedAttempts[pIdx + 1];
           if (onRotationNotice) {
             onRotationNotice(
-              `Slot ${candidate.slotIndex} gagal (${msg}) -> beralih ke Slot ${nextCandidate.slotIndex}`
+              `Slot ${candidate.slotIndex} gagal (${msg}) -> beralih ke Slot ${nextItem.candidate.slotIndex}`
             );
           }
           continue;
         }
         } finally {
           endpointPermitRelease?.();
+          geminiLease.release();
           rateLease.release();
         }
-      }
     }
 
     lastRoundDailyBlocked =
-      customRateBlocks.length > 0 && customRateBlocks.every((b) => b.reason === 'rpd');
+      (customRateBlocks.length > 0 && customRateBlocks.every((b) => b.reason === 'rpd')) ||
+      geminiAllDailyExhausted;
 
     if (waitRound < maxWaitRounds && customRateBlocks.length > 0) {
       const primaryBlock = pickPrimaryWaitableBlock(customRateBlocks);
@@ -1307,9 +1493,23 @@ export async function callCoarenaWithFailover({
         continue;
       }
     }
+
+    if (waitRound < maxWaitRounds && hasGeminiSlot && !geminiAllDailyExhausted && geminiRetryWaitMs !== null && geminiRetryWaitMs <= 65_000) {
+      const pauseMs = Math.min(65_000, geminiRetryWaitMs + 500);
+      onRotationNotice?.(
+        `Semua bucket RPM/TPM Gemini sementara penuh — menunggu ${Math.ceil(pauseMs / 1000)} detik lalu menguji ulang otomatis...`
+      );
+      await sleepWithAbort(pauseMs, signal);
+      continue;
+    }
     break;
   }
 
+  if (!anyUpstreamAttempt && geminiAllDailyExhausted) {
+    throw new Error(
+      'Semua kuota harian (RPD) Google AI Studio di seluruh key & model sudah habis hari ini. Tambahkan key baru atau coba lagi setelah reset harian.'
+    );
+  }
   if (!anyUpstreamAttempt && lastRoundDailyBlocked) {
     throw new Error(lastErrorMessage);
   }
@@ -1405,6 +1605,7 @@ async function repairJsonWithAi<T>(params: {
       activeSlotIndex: standby.slotIndex,
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
+      taskTier: 'low',
       temperature: 0.1,
       maxTokens: Math.max(params.maxTokens ?? 6144, 6144),
       useJsonMode: true,
@@ -2649,6 +2850,7 @@ ${
     availableModels: params.availableModels,
     allowModelFallback: false,
     preferLightweightFallback: false,
+    agentRole: 'builder',
     temperature: likertLevel >= 4 ? 0.6 : 0.5,
     maxTokens: leanMode ? 6000 : 9000,
     useJsonMode: true,
@@ -2828,6 +3030,7 @@ async function auditQuestionsWithSixAgentCouncil(params: {
       slotModelOverrides: params.slotModelOverrides,
       availableModels: params.availableModels,
       allowModelFallback: false,
+      agentRole: 'substance_critic',
       temperature: 0.12,
       maxTokens: isPostReconcile ? 3600 : 4500,
       useJsonMode: true,
@@ -2914,6 +3117,7 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${substancePay
         slotModelOverrides: params.slotModelOverrides,
         availableModels: params.availableModels,
         allowModelFallback: false,
+        agentRole: 'psychometric_critic',
         temperature: 0.2,
         maxTokens: 4500,
         useJsonMode: true,
@@ -2968,6 +3172,7 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
         slotModelOverrides: params.slotModelOverrides,
         availableModels: params.availableModels,
         allowModelFallback: false,
+        agentRole: 'editorial_critic',
         temperature: 0.2,
         maxTokens: 4800,
         useJsonMode: true,
@@ -3022,6 +3227,7 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
         slotModelOverrides: params.slotModelOverrides,
         availableModels: params.availableModels,
         allowModelFallback: false,
+        agentRole: 'arbitrator',
         temperature: 0.15,
         maxTokens: 6144,
         useJsonMode: true,
@@ -4266,6 +4472,7 @@ export async function gradeActivePassiveRewriteWithAi(params: {
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
       allowModelFallback: false,
+      taskTier: 'low',
       temperature: 0.1,
       maxTokens: 700,
       useJsonMode: true,
@@ -4402,6 +4609,7 @@ Explanation: ${originalQuestion.explanationBullets.join(' ')}${kgConceptHint}`;
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
+    taskTier: 'high',
     temperature: 0.55,
     maxTokens: 2100,
     useJsonMode: true,
@@ -4824,6 +5032,7 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
     availableModels: params.availableModels,
     allowModelFallback: false,
     preferLightweightFallback: false,
+    agentRole: 'architect',
     temperature: 0.3,
     maxTokens: params.leanMode ? 6500 : 10000,
     useJsonMode: true,
@@ -5283,6 +5492,7 @@ export async function generateStudyGuide(params: {
         availableModels: params.availableModels,
         allowModelFallback: false,
         preferLightweightFallback: true,
+        taskTier: role === 'chief_editor' || role === 'depth_critic' ? 'high' : 'medium',
         temperature,
         maxTokens: Math.max(maxTokens, 4800),
         useJsonMode: true,
@@ -5406,6 +5616,7 @@ export async function generateFlashcards(params: {
       activeSlotIndex: params.activeSlotIndex,
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
+      taskTier: 'low',
       temperature: 0.6,
       maxTokens: 5200,
       useJsonMode: true,
@@ -5574,6 +5785,7 @@ If the student asks for a 3D Calculus visualization (3D surface z=f(x,y), tangen
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
+    taskTier: 'medium',
     temperature: 0.6,
     maxTokens: 4800,
     reasoningMode: 'low',
@@ -5653,6 +5865,7 @@ export async function generateGraphFromPrompt(params: {
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
+    taskTier: 'high',
     temperature: 0.35,
     maxTokens: 1800,
     useJsonMode: true,
@@ -5735,6 +5948,7 @@ export async function generateCalculus3DFromPrompt(params: {
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
+    taskTier: 'high',
     temperature: 0.35,
     maxTokens: 1800,
     useJsonMode: true,
@@ -5960,6 +6174,7 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           activeSlotIndex: (builderSlot + chunkIndex) % Math.max(1, coordinator.getSlots().length),
           model: params.model,
           slotModelOverrides: params.slotModelOverrides,
+          taskTier: 'medium',
           temperature: 0.3,
           maxTokens: segments.length > 1 ? 6500 : 8000,
           useJsonMode: true,
@@ -6077,6 +6292,7 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           activeSlotIndex: auditorSlot,
           model: params.model,
           slotModelOverrides: params.slotModelOverrides,
+          taskTier: 'medium',
           temperature: 0.25,
           maxTokens: 4800,
           useJsonMode: true,
@@ -6283,6 +6499,7 @@ export async function analyzeMistakePatterns(params: {
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
+    taskTier: 'high',
     temperature: 0.4,
     maxTokens: 2200,
     useJsonMode: true,
@@ -6413,6 +6630,7 @@ export async function generateWeakSpotDrillQuestions(params: {
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
+    taskTier: 'high',
     temperature: 0.55,
     maxTokens: 6144,
     useJsonMode: true,
@@ -6544,6 +6762,7 @@ export async function extractImageTextWithVision(params: {
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
+    taskTier: 'medium',
     temperature: 0.2,
     maxTokens: 2000,
     signal: params.signal,
@@ -6609,6 +6828,7 @@ export async function analyzePdfPageWithVision(params: {
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
+    taskTier: 'medium',
     temperature: 0.2,
     maxTokens: 2200,
     useJsonMode: true,
@@ -6716,6 +6936,7 @@ export async function summarizeDigitalPdfPagesBatch(params: {
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
+    taskTier: 'low',
     temperature: 0.25,
     maxTokens: 2200,
     useJsonMode: true,
@@ -6808,6 +7029,7 @@ export async function startFeynmanChallenge(params: {
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
+    taskTier: 'medium',
     temperature: 0.65,
     maxTokens: 1200,
     reasoningMode: 'disabled',
@@ -6871,6 +7093,7 @@ export async function evaluateFeynmanExplanation(params: {
     activeSlotIndex: params.activeSlotIndex,
     model: params.model,
     slotModelOverrides: params.slotModelOverrides,
+    taskTier: 'high',
     temperature: 0.4,
     maxTokens: 3200,
     useJsonMode: true,

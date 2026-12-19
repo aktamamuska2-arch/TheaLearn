@@ -20,6 +20,7 @@ import {
   detectProviderFromApiKey,
   GEMINI_DEFAULT_MODEL,
   GEMINI_RECOMMENDED_MODELS,
+  GEMINI_SLOT_MODEL_OVERRIDES,
   getDefaultGeminiModelForSlot,
   getDefaultGroqModelForSlot,
   getProviderDisplayName,
@@ -50,6 +51,7 @@ import {
   CustomRateLimitsSection,
   SlotCustomRateLimitsToggle,
 } from './CustomRateLimitsPanel';
+import { GeminiSmartRoutingPanel } from './GeminiSmartRoutingPanel';
 import {
   AlertTriangle,
   Check,
@@ -1562,7 +1564,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     let count = 0;
                     for (const s of slots) {
                       if (resolveSlotProvider(s) === 'gemini') {
-                        onUpdateSlotModelOverride(s.slotIndex, GEMINI_DEFAULT_MODEL);
+                        onUpdateSlotModelOverride(
+                          s.slotIndex,
+                          GEMINI_SLOT_MODEL_OVERRIDES[s.slotIndex] || GEMINI_DEFAULT_MODEL
+                        );
                         count++;
                       }
                     }
@@ -1570,14 +1575,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     setBatchNotice({
                       type: 'success',
                       text: isId
-                        ? `Default ${GEMINI_DEFAULT_MODEL} diterapkan ke ${count} slot Google AI Studio.`
-                        : `Applied default ${GEMINI_DEFAULT_MODEL} to ${count} Google AI Studio slot(s).`,
+                        ? `Formasi smart routing Gemini (Helium → Hydrogen → Flash Lite) diterapkan ke ${count} slot.`
+                        : `Applied Gemini smart routing formation (Helium → Hydrogen → Flash Lite) to ${count} slot(s).`,
                     });
                   }}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0E1E2B] hover:bg-[#13293A] border border-[#38BDF8]/40 text-[11px] font-mono text-[#38BDF8] transition-colors"
                 >
                   <Sparkles className="w-3 h-3" />
-                  {`Gemini (${GEMINI_DEFAULT_MODEL})`}
+                  {isId ? 'Smart Routing Gemini' : 'Gemini Smart Routing'}
                 </button>
               )}
               {!isCustomMode && onUpdateSlotModelOverride && slots.some((s) => resolveSlotProvider(s) === 'groq') && (
@@ -1651,7 +1656,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 new Set([
                   ...GEMINI_RECOMMENDED_MODELS.map((m) => m.id),
                   ...availableModels
-                    .filter((m) => m.provider === 'gemini' || (m.provider !== 'custom' && isLikelyGeminiModel(m.id)))
+                    .filter(
+                      (m) =>
+                        !/\bgemma/i.test(m.id) &&
+                        (m.provider === 'gemini' || (m.provider !== 'custom' && isLikelyGeminiModel(m.id)))
+                    )
                     .map((m) => m.id.replace(/^models\//i, '')),
                 ])
               );
@@ -2216,6 +2225,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               );
             })}
           </div>
+
+          {!isCustomMode && slots.some((s) => resolveSlotProvider(s) === 'gemini' && s.apiKey.trim()) && (
+            <GeminiSmartRoutingPanel slots={slots} isId={isId} />
+          )}
 
           {/* Live Model Selection */}
           <div className="pt-5 border-t border-[#272A30] space-y-3">
