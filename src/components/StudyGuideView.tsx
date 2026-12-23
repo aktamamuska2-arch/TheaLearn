@@ -765,9 +765,13 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
                   ? isId
                     ? 'Perbarui dengan Dewan Agen'
                     : 'Regenerate with Agent Council'
+                  : studySet.knowledgeGraph && studySet.knowledgeGraph.nodes.length > 0
+                  ? isId
+                    ? 'Buat Study Guide Mendalam'
+                    : 'Generate Deep Study Guide'
                   : isId
-                  ? 'Buat Study Guide Mendalam'
-                  : 'Generate Deep Study Guide'}
+                  ? 'Bangun KG & Study Guide'
+                  : 'Build KG & Study Guide'}
               </button>
             </div>
           </div>
@@ -782,8 +786,8 @@ export const StudyGuideView: React.FC<StudyGuideViewProps> = ({
               </h3>
               <p className="text-sm text-[#94969C] prose-measure mx-auto leading-relaxed">
                 {isId
-                  ? 'Dewan 4 Agen (Penulis Buku Ajar, Kritikus Kedalaman, Kritikus Pedagogi, dan Editor Utama) akan menyusun penjelasan mendalam tanpa penyederhanaan berlebih, contoh kasus bertahap, jebakan miskonsepsi, dan glosarium.'
-                  : 'A 4-Agent Council (Textbook Author, Depth Critic, Pedagogy Critic, and Chief Editor) will craft deep, rigorous explanations, worked examples, misconception warnings, and chapter glossaries.'}
+                  ? 'Tahap 1 mengeksplorasi seluruh materi menjadi Knowledge Graph + Verifikasi 2 Agen Independen terlebih dahulu, lalu Tahap 2 menugaskan Dewan 4 Agen menyusun Study Guide mendalam.'
+                  : 'Stage 1 maps all materials into a Multi-Agent Verified Knowledge Graph first, then Stage 2 tasks the 4-Agent Council to craft your deep Study Guide.'}
               </p>
             </div>
           ) : (

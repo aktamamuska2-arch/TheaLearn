@@ -8,6 +8,10 @@ import {
 } from '../utils/exportImport';
 import { buildReviewQueue, selectInterleavedConcepts } from '../utils/knowledgeRetention';
 import {
+  evaluateStudyFoundation,
+  getFoundationBlockingMessage,
+} from '../utils/studyFoundationGate';
+import {
   ArrowLeft,
   ArrowRight,
   Brain,
@@ -18,6 +22,7 @@ import {
   Layers,
   Lightbulb,
   Loader2,
+  Lock,
   Plus,
   RotateCw,
   Shuffle,
@@ -30,6 +35,7 @@ interface FlashcardsViewProps {
   uiLang: UiLanguage;
   isGenerating: boolean;
   onGenerateFlashcards: () => Promise<void>;
+  onBuildFoundation?: () => void;
   onUpdateFlashcards: (cards: FlashcardItem[]) => void;
   onFlashcardReviewed?: (card: FlashcardItem, outcome: 'learning' | 'known') => void;
   onLaunchConceptReviewDrill?: (conceptIds: string[], label: string) => void;
@@ -42,6 +48,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
   uiLang,
   isGenerating,
   onGenerateFlashcards,
+  onBuildFoundation,
   onUpdateFlashcards,
   onFlashcardReviewed,
   onLaunchConceptReviewDrill,
@@ -138,6 +145,7 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
   };
 
   const knownCount = cards.filter((c) => c.mastery === 'known').length;
+  const foundation = useMemo(() => evaluateStudyFoundation(studySet), [studySet]);
   const reviewQueue = useMemo(() => buildReviewQueue(studySet), [studySet]);
   const dueCount = useMemo(() => reviewQueue.filter((r) => r.isDue).length, [reviewQueue]);
   const kgNodes = studySet.knowledgeGraph?.nodes || [];
@@ -202,19 +210,43 @@ export const FlashcardsView: React.FC<FlashcardsViewProps> = ({
           </button>
           <button
             type="button"
-            disabled={isGenerating}
+            disabled={isGenerating || !foundation.canGenerateQuestions}
             onClick={onGenerateFlashcards}
-            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+            title={
+              foundation.canGenerateQuestions
+                ? undefined
+                : getFoundationBlockingMessage(foundation, uiLang)
+            }
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
           >
             {isGenerating ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
+            ) : foundation.canGenerateQuestions ? (
               <Layers className="w-3.5 h-3.5" />
+            ) : (
+              <Lock className="w-3.5 h-3.5" />
             )}
             {isId ? 'Buat Flashcard AI' : 'Generate AI Cards'}
           </button>
         </div>
       </div>
+
+      {!foundation.canGenerateQuestions && (
+        <div className="rounded-xl bg-[#17191C] border border-[#E8A838]/35 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <p className="text-[#94969C]">
+            {getFoundationBlockingMessage(foundation, uiLang)}
+          </p>
+          {onBuildFoundation && foundation.hasSource && (
+            <button
+              type="button"
+              onClick={onBuildFoundation}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold shrink-0 whitespace-nowrap"
+            >
+              {isId ? 'Susun KG & Study Guide' : 'Build KG & Study Guide'}
+            </button>
+          )}
+        </div>
+      )}
 
       {importFeedback && (
         <div className="rounded-xl bg-[#17191C] border border-[#E8A838]/45 px-4 py-2.5 text-xs text-[#F4F3EF]">

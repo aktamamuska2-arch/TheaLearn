@@ -1,4 +1,5 @@
 import express from 'express';
+import http from 'http';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
@@ -19,6 +20,12 @@ import {
   normalizeCustomApiFormat,
   validateCustomBaseUrlSyntax,
 } from './src/utils/customProvider.ts';
+import {
+  GEMINI_DEFAULT_MODEL,
+  GEMINI_PRIORITY_MODELS,
+  resolveGeminiModelId,
+  resolveGeminiThinkingLevel,
+} from './src/utils/geminiSmartRouter.ts';
 import { isPrivateIpAddress, toSafeHttpUrl } from './src/utils/safeUrl.ts';
 import type { CustomApiFormat } from './src/types.ts';
 
@@ -114,15 +121,10 @@ const COARENA_OPENAI_BASE = 'https://coarena.ai/api/v1';
 const GROQ_OPENAI_BASE = 'https://api.groq.com/openai/v1';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com';
 const GROQ_DEFAULT_MODEL = 'openai/gpt-oss-120b';
-const GEMINI_DEFAULT_MODEL = 'gemini-helium';
 const GROQ_NON_CHAT_MODEL_RE = /whisper|tts|orpheus|guard|safeguard/i;
 const GEMINI_NON_CHAT_MODEL_RE = /embedding|imagen|veo|lyria|tts|transcribe|live|robotics|computer-use|aqa|gemma/i;
 
-const GEMINI_CURATED_MODELS = [
-  'gemini-helium',
-  'gemini-4-hydrogen',
-  'gemini-3.5-flash-lite',
-];
+const GEMINI_CURATED_MODELS = [...GEMINI_PRIORITY_MODELS];
 
 type UpstreamProvider = 'coarena' | 'groq' | 'gemini' | 'custom';
 
@@ -223,49 +225,13 @@ function createGeminiClient(apiKey: string): GoogleGenAI {
     httpOptions: {
       headers: { 'User-Agent': 'aistudio-build' },
       retryOptions: {
-        attempts: 2,
-        initialDelay: 0.8,
-        maxDelay: 2.5,
+        // Fail fast so our multi-account & 7-model smart router handles 429/503 failover immediately
+        attempts: 1,
+        initialDelay: 0.4,
+        maxDelay: 1.0,
       },
     },
   });
-}
-
-function resolveGeminiModelId(requestedModel: string): string {
-  const clean = requestedModel.trim().replace(/^models\//i, '');
-  if (!clean) return GEMINI_DEFAULT_MODEL;
-  const lower = clean.toLowerCase();
-  // Map Coarena/Groq-specific IDs or retired Gemma IDs safely to GEMINI_DEFAULT_MODEL
-  if (
-    lower === 'gemini-3-8-flash' ||
-    lower === 'gpt-6-luna' ||
-    lower.includes('deepseek') ||
-    lower.includes('gpt-oss') ||
-    lower.includes('qwen') ||
-    lower.includes('llama') ||
-    lower.includes('gemma')
-  ) {
-    return GEMINI_DEFAULT_MODEL;
-  }
-  return clean;
-}
-
-function resolveGeminiThinkingLevel(
-  modelId: string,
-  reasoningMode: 'disabled' | 'low' | 'default' | undefined
-): 'minimal' | 'low' | 'medium' | 'high' | undefined {
-  const lower = modelId.toLowerCase();
-  if (!reasoningMode || reasoningMode === 'default') {
-    return undefined;
-  }
-  if (lower === 'gemini-helium' || lower === 'gemini-3.5-flash-lite') {
-    return reasoningMode === 'disabled' ? 'minimal' : 'low';
-  }
-  // gemini-4-hydrogen does NOT accept "minimal" (returns 400); lowest safe level is "low"
-  if (lower === 'gemini-4-hydrogen') {
-    return 'low';
-  }
-  return undefined;
 }
 
 type GeminiInputPart =
@@ -1659,8 +1625,12 @@ async function startServer() {
         : undefined;
     const reasoningMode = normalizeReasoningMode(body.reasoning_mode);
 
+    const geminiSdkTimeoutMs = maxTokens <= 1500 ? 75000 : 100000;
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), cfg.provider === 'gemini' ? 120000 : 105000);
+    const timeoutId = setTimeout(
+      () => controller.abort(new Error('timeout')),
+      cfg.provider === 'gemini' ? geminiSdkTimeoutMs + 5000 : 105000
+    );
     const onResClose = () => {
       if (!res.writableEnded) {
         controller.abort(new Error('client_closed'));
@@ -1677,13 +1647,13 @@ async function startServer() {
       const thinkingLevel = resolveGeminiThinkingLevel(resolvedModel, reasoningMode);
       const ai = createGeminiClient(cfg.apiKey);
 
-      const runInteraction = async (useJsonFormat: boolean) => {
+      const runInteraction = async (useJsonFormat: boolean, useThinkingLevel: boolean) => {
         return ai.interactions.create(
           {
             model: resolvedModel,
             input: safeInput as Parameters<typeof ai.interactions.create>[0]['input'],
             ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
-            ...(thinkingLevel
+            ...(useThinkingLevel && thinkingLevel
               ? { generation_config: { thinking_level: thinkingLevel } }
               : {}),
             ...(useJsonFormat
@@ -1691,18 +1661,29 @@ async function startServer() {
               : {}),
             store: false,
           },
-          { signal: controller.signal, timeout: 110000 }
+          { signal: controller.signal, timeout: geminiSdkTimeoutMs }
         );
       };
 
       try {
         let interaction;
+        let useJson = wantsJson;
+        let useThinking = Boolean(thinkingLevel);
         try {
-          interaction = await runInteraction(wantsJson);
+          interaction = await runInteraction(useJson, useThinking);
         } catch (err) {
           const parsedErr = parseGeminiSdkError(err);
-          if (wantsJson && parsedErr.status === 400 && parsedErr.message.toLowerCase().includes('response_format')) {
-            interaction = await runInteraction(false);
+          const lowerMsg = parsedErr.message.toLowerCase();
+          if (parsedErr.status === 400) {
+            if (useThinking && (lowerMsg.includes('thinking') || lowerMsg.includes('generation_config'))) {
+              useThinking = false;
+              interaction = await runInteraction(useJson, false);
+            } else if (useJson && (lowerMsg.includes('response_format') || lowerMsg.includes('mime_type'))) {
+              useJson = false;
+              interaction = await runInteraction(false, useThinking);
+            } else {
+              throw err;
+            }
           } else {
             throw err;
           }
@@ -1967,8 +1948,12 @@ async function startServer() {
         : undefined;
     const reasoningMode = normalizeReasoningMode(body.reasoning_mode);
 
+    const geminiStreamTimeoutMs = maxTokens <= 1500 ? 75000 : 100000;
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 120000);
+    const timeoutId = setTimeout(
+      () => controller.abort(new Error('timeout')),
+      cfg.provider === 'gemini' ? geminiStreamTimeoutMs + 5000 : 120000
+    );
     const onResClose = () => {
       if (!res.writableEnded) {
         controller.abort(new Error('client_closed'));
@@ -1986,13 +1971,13 @@ async function startServer() {
       const ai = createGeminiClient(cfg.apiKey);
 
       try {
-        const openGeminiStream = (useJsonFormat: boolean) =>
+        const openGeminiStream = (useJsonFormat: boolean, useThinkingLevel: boolean) =>
           ai.interactions.create(
             {
               model: resolvedModel,
               input: safeInput as Parameters<typeof ai.interactions.create>[0]['input'],
               ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
-              ...(thinkingLevel
+              ...(useThinkingLevel && thinkingLevel
                 ? { generation_config: { thinking_level: thinkingLevel } }
                 : {}),
               ...(useJsonFormat
@@ -2001,16 +1986,27 @@ async function startServer() {
               stream: true,
               store: false,
             },
-            { signal: controller.signal, timeout: 110000 }
+            { signal: controller.signal, timeout: geminiStreamTimeoutMs }
           );
 
         let stream;
+        let useJson = wantsJson;
+        let useThinking = Boolean(thinkingLevel);
         try {
-          stream = await openGeminiStream(wantsJson);
+          stream = await openGeminiStream(useJson, useThinking);
         } catch (err) {
           const parsedErr = parseGeminiSdkError(err);
-          if (wantsJson && parsedErr.status === 400 && parsedErr.message.toLowerCase().includes('response_format')) {
-            stream = await openGeminiStream(false);
+          const lowerMsg = parsedErr.message.toLowerCase();
+          if (parsedErr.status === 400) {
+            if (useThinking && (lowerMsg.includes('thinking') || lowerMsg.includes('generation_config'))) {
+              useThinking = false;
+              stream = await openGeminiStream(useJson, false);
+            } else if (useJson && (lowerMsg.includes('response_format') || lowerMsg.includes('mime_type'))) {
+              useJson = false;
+              stream = await openGeminiStream(false, useThinking);
+            } else {
+              throw err;
+            }
           } else {
             throw err;
           }
@@ -2857,6 +2853,7 @@ async function startServer() {
     res.status(status).json({ error: message, code: status >= 500 ? undefined : anyErr?.code });
   });
 
+  const httpServer = http.createServer(app);
   const isExplicitDev = process.env.NODE_ENV === 'development';
   const distPath = path.resolve(__dirname, 'dist');
   const distIndex = path.join(distPath, 'index.html');
@@ -2864,20 +2861,18 @@ async function startServer() {
   const useViteDev = isExplicitDev || !hasDist;
 
   if (useViteDev) {
-    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
-      createViteServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
-      })
-    );
-    app.use(async (req, res, next) => {
-      try {
-        const vite = await vitePromise;
-        vite.middlewares(req, res, next);
-      } catch (err) {
-        next(err);
-      }
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        // Attach Vite's WebSocket upgrade handler directly to port 3000 HTTP server so reverse proxies
+        // connect cleanly without hitting blocked standalone port 24678 or throwing Unhandled Rejection.
+        ws: { server: httpServer },
+        ...(process.env.DISABLE_HMR === 'true' ? { hmr: false, watch: null } : {}),
+      },
+      appType: 'spa',
     });
+    app.use(vite.middlewares);
   } else {
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
@@ -2885,11 +2880,11 @@ async function startServer() {
     });
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`TheaLearn server successfully listening on 0.0.0.0:${PORT} (mode: ${useViteDev ? 'development' : 'production'})`);
   });
 
-  server.on('error', (err) => {
+  httpServer.on('error', (err) => {
     console.error(`FATAL: Server failed to bind on port ${PORT}:`, err);
   });
 }

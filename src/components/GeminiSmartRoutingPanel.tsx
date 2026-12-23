@@ -13,15 +13,23 @@ interface GeminiSmartRoutingPanelProps {
 }
 
 const ROLE_TIER_SUMMARY_ID: Record<string, string> = {
-  'gemini-helium': 'Sulit: Arbitrator, Kritikus Ilmu, Builder, Feynman Eval',
-  'gemini-4-hydrogen': 'Seimbang: Arsitek, Psikometrik, Study Guide, Knowledge Graph',
-  'gemini-3.5-flash-lite': 'Ringan: Editor Visual, Lint Format, JSON Repair, Flashcard',
+  'gemini-helium': 'P1 · Tugas Sulit: Builder, Kritikus Ilmu, Arbitrator, Feynman',
+  'gemini-4-hydrogen': 'P2 · Gen 4 Seimbang: Arsitek, Study Guide, Knowledge Graph',
+  'gemini-3.8-flash': 'P3 · Flash Terkuat: Psikometrik, Study Guide, Fallback Sulit',
+  'gemini-3.6-flash': 'P4 · Menengah Stabil: Study Guide, KG, Cadangan Flash',
+  'gemini-3.5-flash': 'P5 · Flash Cadangan: Penyangga sebelum Flash Lite',
+  'gemini-3.5-flash-lite': 'P6 · Perawatan Harian: Editor Visual, Lint, JSON, Flashcard',
+  'gemini-3.1-flash-lite': 'P7 · Paling Ringan: Maintenance Harian & Fallback Akhir',
 };
 
 const ROLE_TIER_SUMMARY_EN: Record<string, string> = {
-  'gemini-helium': 'Hard: Arbitrator, Substance Critic, Builder, Feynman Eval',
-  'gemini-4-hydrogen': 'Balanced: Architect, Psychometrics, Study Guide, Knowledge Graph',
-  'gemini-3.5-flash-lite': 'Light: Editorial Critic, Format Lint, JSON Repair, Flashcards',
+  'gemini-helium': 'P1 · Hard: Builder, Substance Critic, Arbitrator, Feynman',
+  'gemini-4-hydrogen': 'P2 · Gen 4 Balanced: Architect, Study Guide, Knowledge Graph',
+  'gemini-3.8-flash': 'P3 · Top Flash: Psychometrics, Study Guide, Hard Fallback',
+  'gemini-3.6-flash': 'P4 · Mid Stable: Study Guide, KG, Mid-Tier Reserve',
+  'gemini-3.5-flash': 'P5 · Reserve Flash: Final Flash buffer before Flash Lite',
+  'gemini-3.5-flash-lite': 'P6 · Daily Maint: Editorial Critic, Lint, JSON, Flashcards',
+  'gemini-3.1-flash-lite': 'P7 · Lightest: Daily Maintenance & Final Fallback',
 };
 
 function formatCompact(n: number): string {
@@ -81,7 +89,7 @@ export const GeminiSmartRoutingPanel: React.FC<GeminiSmartRoutingPanelProps> = (
                   : 'Google AI Studio Smart Routing'}
               </span>
               <span className="text-[11px] font-mono text-[#38BDF8]">
-                {snapshot.activeAccounts} key × 3 model
+                {snapshot.activeAccounts} key × {snapshot.models.length} model
               </span>
             </div>
             <div className="text-[11px] font-mono text-[#94969C] tabular-nums">
@@ -116,7 +124,7 @@ export const GeminiSmartRoutingPanel: React.FC<GeminiSmartRoutingPanelProps> = (
         {snapshot.models.map((m) => {
           const rpdPct = m.totalRpdLimit > 0 ? Math.min(100, Math.round((m.totalRpdUsed / m.totalRpdLimit) * 100)) : 0;
           const barColor =
-            rpdPct >= 95 ? 'bg-[#F87171]' : rpdPct >= 75 ? 'bg-[#E8A838]' : 'bg-[#38BDF8]';
+            rpdPct >= 95 ? 'bg-[#F87171]' : rpdPct >= 75 ? 'bg-[#E8A838]' : m.spec.dailyMaintenanceFit === 'optimal' ? 'bg-[#34D399]' : 'bg-[#38BDF8]';
           const roleNote = isId
             ? ROLE_TIER_SUMMARY_ID[m.spec.id]
             : ROLE_TIER_SUMMARY_EN[m.spec.id];
@@ -137,6 +145,11 @@ export const GeminiSmartRoutingPanel: React.FC<GeminiSmartRoutingPanelProps> = (
                   <span className="text-[11px] font-mono text-[#686B73] tabular-nums">
                     {m.spec.rpm}/mnt · {formatCompact(m.spec.tpm)} · {m.spec.rpd}/hari
                   </span>
+                  {m.spec.dailyMaintenanceFit === 'optimal' && (
+                    <span className="text-[10px] font-mono text-[#34D399] px-1.5 py-0.5 rounded bg-[#0D231C] border border-[#34D399]/30">
+                      {isId ? 'Perawatan Harian' : 'Daily Maint'}
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">

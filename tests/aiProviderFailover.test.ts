@@ -175,14 +175,23 @@ test('detectProviderFromApiKey & resolveSlotProvider identify Google AI Studio A
   assert.equal(resolveSlotProvider({ apiKey: '', provider: 'gemini' }), 'gemini');
 });
 
-test('resolveEffectiveModelForProvider defaults Google AI Studio slots to heterogeneous Helium/Hydrogen/Flash Lite formation and excludes Gemma', () => {
+test('resolveEffectiveModelForProvider defaults Google AI Studio slots to 7-model heterogeneous formation and excludes Gemma', () => {
   assert.equal(GEMINI_DEFAULT_MODEL, 'gemini-helium');
   assert.deepEqual(
     [...GEMINI_FALLBACK_MODELS],
-    ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']
+    [
+      'gemini-helium',
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
+      'gemini-3.6-flash',
+      'gemini-3.5-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+    ]
   );
   assert.equal(getDefaultGeminiModelForSlot(1), 'gemini-4-hydrogen');
   assert.equal(getDefaultGeminiModelForSlot(2), 'gemini-helium');
+  assert.equal(getDefaultGeminiModelForSlot(4), 'gemini-3.8-flash');
   assert.equal(getDefaultGeminiModelForSlot(5), 'gemini-3.5-flash-lite');
 
   // Coarena's gemini-3-8-flash and retired Gemma models must NOT be treated as Google AI Studio models
@@ -191,7 +200,11 @@ test('resolveEffectiveModelForProvider defaults Google AI Studio slots to hetero
   assert.equal(isLikelyGeminiModel('models/gemma-3-12b'), false);
   assert.equal(isLikelyGeminiModel('gemini-helium'), true);
   assert.equal(isLikelyGeminiModel('gemini-4-hydrogen'), true);
+  assert.equal(isLikelyGeminiModel('gemini-3.8-flash'), true);
+  assert.equal(isLikelyGeminiModel('gemini-3.6-flash'), true);
+  assert.equal(isLikelyGeminiModel('gemini-3.5-flash'), true);
   assert.equal(isLikelyGeminiModel('gemini-3.5-flash-lite'), true);
+  assert.equal(isLikelyGeminiModel('gemini-3.1-flash-lite'), true);
   assert.equal(isLikelyGeminiModel('models/gemini-4-neon'), true);
 
   // Translates Coarena / Groq model IDs onto the slot's role-appropriate Gemini model

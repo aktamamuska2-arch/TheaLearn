@@ -110,6 +110,20 @@ export function getHealthMetricsList(): SlotModelHealthMetric[] {
   });
 }
 
+export function clearHealthMetrics(options?: { includeCooldowns?: boolean }): void {
+  memoryCache = {};
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(HEALTH_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore localStorage errors
+  }
+  if (options?.includeCooldowns) {
+    clearSlotModelCooldowns();
+  }
+}
+
 export function recordSlotModelCall(params: {
   slotIndex: number;
   modelId: string;

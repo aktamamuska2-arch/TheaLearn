@@ -47,6 +47,10 @@ import { FeynmanCoachPanel } from './FeynmanCoachPanel';
 import { QuestionFlagModal } from './QuestionFlagModal';
 import { QuizNavigationPanel } from './QuizNavigationPanel';
 import { askLearnMoreTutor } from '../services/coarenaService';
+import {
+  evaluateStudyFoundation,
+  getFoundationBlockingMessage,
+} from '../utils/studyFoundationGate';
 import { isAbortError } from '../utils/abort';
 import {
   ArrowLeft,
@@ -54,6 +58,7 @@ import {
   BookOpen,
   BookOpenCheck,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   ClipboardList,
@@ -66,6 +71,7 @@ import {
   Languages,
   Lightbulb,
   Loader2,
+  Lock,
   Network,
   Play,
   Plus,
@@ -90,6 +96,7 @@ interface SmartStudyViewProps {
   isGenerating: boolean;
   isBackgroundPrefetching: boolean;
   pendingRemedialCount: number;
+  isSideDrawerOpen?: boolean;
   starCelebration: {
     stars: number;
     level: number;
@@ -144,6 +151,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
   isGenerating,
   isBackgroundPrefetching,
   pendingRemedialCount,
+  isSideDrawerOpen = false,
   starCelebration,
   slots,
   activeSlotIndex,
@@ -233,10 +241,19 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
     studySet.studyGuide?.materialFingerprint !== currentFingerprint;
   const activeBarStatuses = studySet.barChecklistStatuses || {};
   const completedStarRecords = studySet.completedStarChecklists || [];
+  const foundation = useMemo(() => evaluateStudyFoundation(studySet), [studySet]);
+  const effectiveShowDesktopNav = showDesktopNav && !isSideDrawerOpen;
+  const hasConfiguredSlotKey = slots.some((s) => s.apiKey.trim().length > 0);
+  const canRequestMoreAtEnd =
+    currentIndex >= questions.length - 1 &&
+    foundation.canGenerateQuestions &&
+    hasConfiguredSlotKey;
 
   const handleNext = async () => {
     if (questions.length === 0) {
-      await onGenerateMoreQuestions(4);
+      if (foundation.canGenerateQuestions) {
+        await onGenerateMoreQuestions(4);
+      }
       return;
     }
     if (currentIndex < questions.length - 1) {
@@ -245,12 +262,11 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
       return;
     }
 
-    const hasKey = slots.some((s) => s.apiKey.trim().length > 0);
-    if (hasKey) {
+    if (canRequestMoreAtEnd) {
       await onGenerateMoreQuestions(4);
       setShowTutorDrawer(false);
     } else {
-      // Loop smoothly if offline/no key
+      // Loop smoothly if foundation isn't ready yet or offline/no key
       onSelectIndex(0);
     }
   };
@@ -481,14 +497,21 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
 
             <button
               type="button"
-              disabled={isGenerating}
+              disabled={isGenerating || !foundation.canGenerateQuestions}
               onClick={() => onGenerateMoreQuestions(4)}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+              title={
+                foundation.canGenerateQuestions
+                  ? undefined
+                  : getFoundationBlockingMessage(foundation, uiLang)
+              }
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs font-medium text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
             >
               {isGenerating ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E8A838]" />
-              ) : (
+              ) : foundation.canGenerateQuestions ? (
                 <Plus className="w-3.5 h-3.5 text-[#E8A838]" />
+              ) : (
+                <Lock className="w-3.5 h-3.5 text-[#686B73]" />
               )}
               {isId ? 'Soal AI Baru' : 'New AI Questions'}
             </button>
@@ -573,8 +596,8 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                 ) : (
                   <span className="text-[11px] text-[#FBBF24]">
                     {isId
-                      ? 'Acuan belum disusun (berjalan paralel saat buat soal)'
-                      : 'Checklist not built yet (runs in parallel during generation)'}
+                      ? 'Acuan belum disusun — bangun Knowledge Graph & Study Guide terlebih dahulu'
+                      : 'Checklist not built yet — build Knowledge Graph & Study Guide first'}
                   </span>
                 )}
                 {isGuideStale && (
@@ -729,13 +752,15 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                             {selectedChecklistTab === 'active' && (
                               <button
                                 type="button"
-                                disabled={isGenerating}
+                                disabled={isGenerating || !foundation.canGenerateQuestions}
                                 onClick={() => onDrillChecklistItem(item)}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#111214] hover:bg-[#1E2025] border border-[#272A30] text-[11px] font-medium text-[#D4D3CE] hover:text-[#F4F3EF] shrink-0 transition-colors disabled:opacity-50"
                                 title={
-                                  isId
-                                    ? 'Buat soal khusus untuk topik checklist ini'
-                                    : 'Generate targeted questions for this checklist item'
+                                  foundation.canGenerateQuestions
+                                    ? isId
+                                      ? 'Buat soal khusus untuk topik checklist ini'
+                                      : 'Generate targeted questions for this checklist item'
+                                    : getFoundationBlockingMessage(foundation, uiLang)
                                 }
                               >
                                 <Play className="w-3 h-3 text-[#E8A838]" />
@@ -764,35 +789,113 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.16 }}
-          className="max-w-2xl mx-auto rounded-xl bg-[#17191C] border border-[#272A30] p-10 text-center space-y-4"
+          className="max-w-2xl mx-auto rounded-xl bg-[#17191C] border border-[#272A30] p-10 text-center space-y-5"
         >
           <h3 className="text-xl font-display font-semibold text-[#F4F3EF]">
             {isId ? 'Belum Ada Soal pada Study Set Ini' : 'No Questions Yet in This Study Set'}
           </h3>
-          <p className="text-sm text-[#94969C] prose-measure mx-auto leading-relaxed">
-            {isId
-              ? `Klik tombol di bawah untuk membuat soal otomatis menggunakan Coarena AI dengan tingkat kesulitan Likert ${studySet.likertLevel}/6 dan ${studySet.enabledIndicators.length} indikator kebervariasian.`
-              : `Click below to generate adaptive questions via Coarena AI at Likert ${studySet.likertLevel}/6 with ${studySet.enabledIndicators.length} variability indicators.`}
-          </p>
-          <button
-            type="button"
-            disabled={isGenerating}
-            onClick={() => onGenerateMoreQuestions(4)}
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-sm font-semibold transition-colors disabled:opacity-60"
-          >
-            {isGenerating ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Play className="w-4 h-4 fill-current" />
-            )}
-            {isGenerating
-              ? isId
-                ? 'AI Sedang Membuat Soal Baru...'
-                : 'AI Is Generating Questions...'
-              : isId
-              ? 'Generate Soal AI Sekarang'
-              : 'Generate AI Questions Now'}
-          </button>
+
+          {!foundation.canGenerateQuestions ? (
+            <>
+              <p className="text-sm text-[#94969C] prose-measure mx-auto leading-relaxed">
+                {getFoundationBlockingMessage(foundation, uiLang)}
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-left max-w-lg mx-auto text-xs">
+                <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] px-3.5 py-2.5 flex items-center gap-2">
+                  {foundation.kgStatus === 'ready' ? (
+                    <CheckCircle2 className="w-4 h-4 text-[#34D399] shrink-0" />
+                  ) : (
+                    <Network className="w-4 h-4 text-[#E8A838] shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <p className="font-semibold text-[#F4F3EF]">
+                      {isId ? '1. Knowledge Graph' : '1. Knowledge Graph'}
+                    </p>
+                    <p className="text-[11px] text-[#94969C] truncate">
+                      {foundation.kgStatus === 'ready'
+                        ? `${foundation.kgNodeCount} konsep`
+                        : isId
+                        ? 'Belum dibuat / perlu disegarkan'
+                        : 'Pending'}
+                    </p>
+                  </div>
+                </div>
+                <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] px-3.5 py-2.5 flex items-center gap-2">
+                  {foundation.guideStatus === 'ready' ? (
+                    <CheckCircle2 className="w-4 h-4 text-[#34D399] shrink-0" />
+                  ) : (
+                    <BookOpenCheck className="w-4 h-4 text-[#E8A838] shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <p className="font-semibold text-[#F4F3EF]">
+                      {isId ? '2. Study Guide' : '2. Study Guide'}
+                    </p>
+                    <p className="text-[11px] text-[#94969C] truncate">
+                      {foundation.guideStatus === 'ready'
+                        ? `${foundation.guideSectionCount} bab`
+                        : isId
+                        ? 'Belum dibuat / perlu disegarkan'
+                        : 'Pending'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                {foundation.hasSource && (
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => void onGenerateStudyGuide()}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-sm font-semibold transition-colors disabled:opacity-60"
+                  >
+                    {isGenerating ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <BookOpenCheck className="w-4 h-4" />
+                    )}
+                    {isId
+                      ? 'Susun Knowledge Graph & Study Guide'
+                      : 'Build Knowledge Graph & Study Guide'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#0E0F11] border border-[#272A30] text-[#686B73] text-sm font-medium cursor-not-allowed"
+                >
+                  <Lock className="w-4 h-4" />
+                  {isId ? 'Generate Soal AI (Terkunci)' : 'Generate AI Questions (Locked)'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="text-sm text-[#94969C] prose-measure mx-auto leading-relaxed">
+                {isId
+                  ? `Knowledge Graph & Study Guide sudah siap. Klik tombol di bawah untuk membuat soal dengan tingkat kesulitan Likert ${studySet.likertLevel}/6 dan ${studySet.enabledIndicators.length} indikator kebervariasian.`
+                  : `Knowledge Graph & Study Guide are ready. Click below to generate questions at Likert ${studySet.likertLevel}/6 with ${studySet.enabledIndicators.length} variability indicators.`}
+              </p>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => onGenerateMoreQuestions(4)}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-sm font-semibold transition-colors disabled:opacity-60"
+              >
+                {isGenerating ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Play className="w-4 h-4 fill-current" />
+                )}
+                {isGenerating
+                  ? isId
+                    ? 'AI Sedang Membuat Soal Baru...'
+                    : 'AI Is Generating Questions...'
+                  : isId
+                  ? 'Generate Soal AI Sekarang'
+                  : 'Generate AI Questions Now'}
+              </button>
+            </>
+          )}
         </motion.div>
       </div>
     );
@@ -962,12 +1065,16 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
       </AnimatePresence>
 
       <div className="max-w-6xl mx-auto">
-        {/* Compact Responsive Navigasi Quiz Toggle Bar */}
-        <div className={`mb-4 ${showDesktopNav ? 'lg:hidden' : 'flex justify-end'}`}>
+        {/* Compact Responsive Navigasi Quiz Toggle Bar (auto-collapses desktop sidebar when side drawer opens) */}
+        <div
+          className={`mb-4 ${
+            effectiveShowDesktopNav ? 'lg:hidden' : 'flex flex-col items-end gap-2.5'
+          }`}
+        >
           <button
             type="button"
             onClick={() => {
-              if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+              if (!isSideDrawerOpen && typeof window !== 'undefined' && window.innerWidth >= 1024) {
                 setShowDesktopNav(true);
               } else {
                 setShowMobileNav((v) => !v);
@@ -985,14 +1092,14 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
               <span className="text-[#F87171]">{navStats.wrong}✕</span>
               <span className="text-[#E8A838]">{navStats.skipped}↷</span>
               <span className="text-[#94969C]">{navStats.unanswered}○</span>
-              <span className="lg:hidden text-[#94969C]">
+              <span className={isSideDrawerOpen ? 'text-[#94969C]' : 'lg:hidden text-[#94969C]'}>
                 {showMobileNav ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
               </span>
             </span>
           </button>
 
           {showMobileNav && (
-            <div className="mt-2.5 lg:hidden">
+            <div className={isSideDrawerOpen ? 'w-full' : 'w-full lg:hidden'}>
               <QuizNavigationPanel
                 questions={questions}
                 currentIndex={currentIndex}
@@ -1004,6 +1111,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                 barRemedial={barRemedial}
                 uiLang={uiLang}
                 isGenerating={isGenerating}
+                canGenerateQuestions={foundation.canGenerateQuestions}
                 onSelectIndex={(idx) => {
                   setShowTutorDrawer(false);
                   onSelectIndex(idx);
@@ -1018,7 +1126,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
 
         <div
           className={
-            showDesktopNav
+            effectiveShowDesktopNav
               ? 'lg:grid lg:grid-cols-[minmax(0,1fr)_300px] lg:items-start lg:gap-6'
               : 'max-w-4xl mx-auto'
           }
@@ -1599,7 +1707,13 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                 className="px-6 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-sm font-semibold transition-colors disabled:opacity-60 inline-flex items-center gap-2"
               >
                 {isGenerating && <Loader2 className="w-4 h-4 animate-spin" />}
-                {isId ? 'Soal Berikutnya' : 'Next question'}
+                {canRequestMoreAtEnd
+                  ? isId
+                    ? 'Buat 4 Soal Berikutnya (AI)'
+                    : 'Generate Next 4 Questions (AI)'
+                  : isId
+                  ? 'Soal Berikutnya'
+                  : 'Next question'}
               </button>
             </div>
 
@@ -1860,7 +1974,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
             </AnimatePresence>
           </div>
 
-          {showDesktopNav && (
+          {effectiveShowDesktopNav && (
             <div className="hidden lg:block lg:sticky lg:top-6">
               <QuizNavigationPanel
                 questions={questions}
@@ -1873,6 +1987,7 @@ export const SmartStudyView: React.FC<SmartStudyViewProps> = ({
                 barRemedial={barRemedial}
                 uiLang={uiLang}
                 isGenerating={isGenerating}
+                canGenerateQuestions={foundation.canGenerateQuestions}
                 onSelectIndex={(idx) => {
                   setShowTutorDrawer(false);
                   onSelectIndex(idx);

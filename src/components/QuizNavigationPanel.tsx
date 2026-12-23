@@ -34,6 +34,7 @@ interface QuizNavigationPanelProps {
   barRemedial: number;
   uiLang: UiLanguage;
   isGenerating: boolean;
+  canGenerateQuestions?: boolean;
   onSelectIndex: (idx: number) => void;
   onGenerateMoreQuestions: (count?: number) => Promise<void>;
   onClose?: () => void;
@@ -52,6 +53,7 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
   barRemedial,
   uiLang,
   isGenerating,
+  canGenerateQuestions = true,
   onSelectIndex,
   onGenerateMoreQuestions,
   onClose,
@@ -293,13 +295,13 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
                     disabled
                     aria-label={
                       isId
-                        ? `Soal ${slotNum}: Menunggu antrean AI`
-                        : `Question ${slotNum}: Queued for AI generation`
+                        ? `Soal ${slotNum}: Slot bar belum diisi`
+                        : `Question ${slotNum}: Open bar slot`
                     }
                     title={
                       isId
-                        ? `#${slotNum} · Menunggu antrean AI (dibuat bertahap 5 soal ke depan)`
-                        : `#${slotNum} · Queued (auto-generated 5 ahead)`
+                        ? `#${slotNum} · Slot bar tersisa (klik "Soal AI Baru" saat ingin membuat soal)`
+                        : `#${slotNum} · Remaining bar slot (click "New AI Questions" on demand)`
                     }
                     className="h-11 rounded-lg border border-dashed border-[#24272E] bg-[#0F1114]/70 text-[#5D616B] flex flex-col items-center justify-center gap-0.5 cursor-default select-none opacity-75"
                   >
@@ -369,8 +371,8 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
           {filter === 'all' && barProjection.queuedCount > 0 && (
             <p className="text-[11px] font-mono tabular-nums text-[#7D828C] px-0.5">
               {isId
-                ? `${questions.length} siap · ${barProjection.queuedCount} antrean AI dibuat otomatis`
-                : `${questions.length} ready · ${barProjection.queuedCount} queued ahead`}
+                ? `${questions.length} siap · ${barProjection.queuedCount} slot bar tersisa (on-demand)`
+                : `${questions.length} ready · ${barProjection.queuedCount} bar slots left (on-demand)`}
             </p>
           )}
         </div>
@@ -404,9 +406,9 @@ export const QuizNavigationPanel: React.FC<QuizNavigationPanelProps> = ({
         ) : (
           <button
             type="button"
-            disabled={isGenerating}
+            disabled={isGenerating || !canGenerateQuestions}
             onClick={() => onGenerateMoreQuestions(4)}
-            className="w-full py-2 px-3 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+            className="w-full py-2 px-3 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>

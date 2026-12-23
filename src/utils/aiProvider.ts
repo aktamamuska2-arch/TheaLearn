@@ -34,16 +34,16 @@ export const GROQ_SLOT_MODEL_OVERRIDES: SlotModelOverrides = {
 };
 
 /**
- * Heterogeneous Google AI Studio 6-slot formation across 3 independent model quota buckets:
+ * Heterogeneous Google AI Studio 6-slot formation across independent model quota buckets:
  * - High precision (Builder, Substance Critic, Arbitrator): gemini-helium (5 RPM / 250K TPM / 20 RPD)
- * - Balanced (Architect, Psychometric Critic): gemini-4-hydrogen (5 RPM / 250K TPM / 20 RPD)
- * - Fast / editorial checks (Editorial Critic): gemini-3.5-flash-lite (15 RPM / 250K TPM / 500 RPD)
+ * - Balanced (Architect, Psychometric Critic): gemini-4-hydrogen & gemini-3.8-flash (5 RPM / 250K TPM / 20 RPD)
+ * - Daily Maintenance / Editorial Checks (Editorial Critic): gemini-3.5-flash-lite (15 RPM / 250K TPM / 500 RPD)
  */
 export const GEMINI_SLOT_MODEL_OVERRIDES: SlotModelOverrides = {
   1: 'gemini-4-hydrogen',
   2: 'gemini-helium',
   3: 'gemini-helium',
-  4: 'gemini-4-hydrogen',
+  4: 'gemini-3.8-flash',
   5: 'gemini-3.5-flash-lite',
   6: 'gemini-helium',
 };
@@ -59,12 +59,16 @@ export const GROQ_FALLBACK_MODELS: readonly string[] = [
 
 /**
  * Ordered Google AI Studio priority chain (highest quality first; Gemma excluded):
- * gemini-helium → gemini-4-hydrogen → gemini-3.5-flash-lite.
+ * gemini-helium → gemini-4-hydrogen → gemini-3.8-flash → gemini-3.6-flash → gemini-3.5-flash → gemini-3.5-flash-lite → gemini-3.1-flash-lite.
  */
 export const GEMINI_FALLBACK_MODELS: readonly string[] = [
   'gemini-helium',
   'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
   'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
 ];
 
 export interface GroqRecommendedModelMeta {
@@ -109,30 +113,66 @@ export interface GeminiRecommendedModelMeta {
 export const GEMINI_RECOMMENDED_MODELS: readonly GeminiRecommendedModelMeta[] = [
   {
     id: 'gemini-helium',
-    label: 'gemini-helium (Prioritas 1 · Ketelitian Tinggi · 5 RPM / 20 RPD)',
+    label: 'gemini-helium (P1 · Terbaik · 5 RPM / 20 RPD)',
     rpm: 5,
     tpm: 250_000,
     rpd: 20,
-    noteId: 'Model utama untuk tugas sulit (Builder, Kritikus Ilmu, Arbitrator) · 5 RPM / 250K TPM / 20 RPD per key',
-    noteEn: 'Top-priority model for hard roles (Builder, Substance Critic, Arbitrator) · 5 RPM / 250K TPM / 20 RPD per key',
+    noteId: 'Terbaik untuk tugas sulit (Builder, Kritikus Ilmu, Arbitrator, Feynman Eval) · jangan dipakai untuk maintenance harian',
+    noteEn: 'Best for hard roles (Builder, Substance Critic, Arbitrator, Feynman Eval) · avoid for daily maintenance',
   },
   {
     id: 'gemini-4-hydrogen',
-    label: 'gemini-4-hydrogen (Prioritas 2 · Seimbang · 5 RPM / 20 RPD)',
+    label: 'gemini-4-hydrogen (P2 · Gen 4 Seimbang · 5 RPM / 20 RPD)',
     rpm: 5,
     tpm: 250_000,
     rpd: 20,
-    noteId: 'Penalaran seimbang (Arsitek, Psikometrik, Study Guide) · 5 RPM / 250K TPM / 20 RPD per key',
-    noteEn: 'Balanced reasoning (Architect, Psychometrics, Study Guide) · 5 RPM / 250K TPM / 20 RPD per key',
+    noteId: 'Gen 4 seimbang (Arsitek, Psikometrik, KG, Study Guide) · 5 RPM / 250K TPM / 20 RPD per key',
+    noteEn: 'Balanced Gen 4 (Architect, Psychometrics, KG, Study Guide) · 5 RPM / 250K TPM / 20 RPD per key',
+  },
+  {
+    id: 'gemini-3.8-flash',
+    label: 'gemini-3.8-flash (P3 · Flash Gen 3 Terkuat · 5 RPM / 20 RPD)',
+    rpm: 5,
+    tpm: 250_000,
+    rpd: 20,
+    noteId: 'Flash terkuat untuk Psikometrik, Study Guide, KG & fallback #2 peran sulit · kuota Flash 5 RPM / 20 RPD',
+    noteEn: 'Strongest Gen 3 Flash for Psychometrics, Study Guide, KG & #2 hard-role fallback · 5 RPM / 20 RPD',
+  },
+  {
+    id: 'gemini-3.6-flash',
+    label: 'gemini-3.6-flash (P4 · Flash Menengah Stabil · 5 RPM / 20 RPD)',
+    rpm: 5,
+    tpm: 250_000,
+    rpd: 20,
+    noteId: 'Stabil untuk Study Guide & Knowledge Graph saat Hydrogen/3.8 Flash limit · 5 RPM / 20 RPD per key',
+    noteEn: 'Stable workhorse for Study Guide & KG when Hydrogen/3.8 Flash cool down · 5 RPM / 20 RPD per key',
+  },
+  {
+    id: 'gemini-3.5-flash',
+    label: 'gemini-3.5-flash (P5 · Flash Cadangan · 5 RPM / 20 RPD)',
+    rpm: 5,
+    tpm: 250_000,
+    rpd: 20,
+    noteId: 'Penyangga Flash terakhir sebelum turun ke Flash Lite · 5 RPM / 250K TPM / 20 RPD per key',
+    noteEn: 'Final standard Flash buffer before stepping down to Flash Lite · 5 RPM / 250K TPM / 20 RPD per key',
   },
   {
     id: 'gemini-3.5-flash-lite',
-    label: 'gemini-3.5-flash-lite (Prioritas 3 · Cepat & Hemat · 15 RPM / 500 RPD)',
+    label: 'gemini-3.5-flash-lite (P6 · Perawatan Harian · 15 RPM / 500 RPD)',
     rpm: 15,
     tpm: 250_000,
     rpd: 500,
-    noteId: 'Kuota besar untuk cek format, lint, JSON repair & flashcard · 15 RPM / 250K TPM / 500 RPD per key',
-    noteEn: 'High-quota lightweight tier for formatting, linting, JSON repair & flashcards · 15 RPM / 250K TPM / 500 RPD per key',
+    noteId: 'Juara perawatan harian (25× RPD!): Editor Visual, Lint Format, JSON repair, Flashcards · 15 RPM / 500 RPD',
+    noteEn: 'Daily maintenance champion (25× RPD!): Editorial Critic, Format Lint, JSON repair, Flashcards · 15 RPM / 500 RPD',
+  },
+  {
+    id: 'gemini-3.1-flash-lite',
+    label: 'gemini-3.1-flash-lite (P7 · Paling Ringan · 15 RPM / 500 RPD)',
+    rpm: 15,
+    tpm: 250_000,
+    rpd: 500,
+    noteId: 'Fallback perawatan harian & cek kilat bervolume tinggi · 15 RPM / 250K TPM / 500 RPD per key',
+    noteEn: 'High-volume daily maintenance & fast format fallback · 15 RPM / 250K TPM / 500 RPD per key',
   },
   {
     id: 'gemini-4-neon',
@@ -173,11 +213,16 @@ const GROQ_MODEL_PREFIXES = [
 
 const GEMINI_STUDIO_MODEL_EXACT = new Set([
   'gemini-helium',
+  'gemini-4-helium',
   'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
   'gemini-4-neon',
   'gemini-4-argon',
   'gemini-4-carbon',
-  'gemini-3.5-flash-lite',
   'gemini-flash-latest',
   'gemini-flash-lite-latest',
   'gemini-pro-latest',
@@ -186,6 +231,8 @@ const GEMINI_STUDIO_MODEL_EXACT = new Set([
 const GEMINI_STUDIO_MODEL_PREFIXES = [
   'gemini-helium',
   'gemini-4-',
+  'gemini-3.8-',
+  'gemini-3.6-',
   'gemini-3.5-',
   'gemini-3.1-',
   'gemini-3-pro',

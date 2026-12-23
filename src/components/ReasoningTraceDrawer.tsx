@@ -8,7 +8,7 @@ import {
   UiLanguage,
 } from '../types';
 import { resolveSixRoleAssignments, SIX_AGENT_ROLES } from '../constants/agentRoles';
-import { getHealthMetricsList } from '../utils/modelHealth';
+import { clearHealthMetrics, getHealthMetricsList } from '../utils/modelHealth';
 import { computeOverallAuditStatus } from '../utils/questionAudit';
 import {
   Activity,
@@ -18,6 +18,7 @@ import {
   Cpu,
   GitBranch,
   Loader2,
+  RotateCcw,
   Scale,
   ShieldCheck,
   Trash2,
@@ -74,12 +75,18 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
     }
   }, [isOpen, traceEvents.length, isGenerating]);
 
+  const handleResetHealthMetrics = () => {
+    clearHealthMetrics();
+    setHealthMetrics([]);
+  };
+
   const roleAssignments = useMemo(
     () => resolveSixRoleAssignments(slots, activeSlotIndex, selectedModel, slotModelOverrides),
     [slots, activeSlotIndex, selectedModel, slotModelOverrides]
   );
 
   const isStreamingActive = isGenerating || isBackgroundPrefetching;
+  const hasClearableSessionLog = traceEvents.length > 0 || liveThinkingText.length > 0;
 
   const hasQuestionReasoning = Boolean(
     activeQuestion &&
@@ -275,11 +282,16 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
-                {traceEvents.length > 0 && (
+                {hasClearableSessionLog && (
                   <button
                     type="button"
                     onClick={onClearTrace}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-xs text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
+                    title={
+                      isId
+                        ? 'Bersihkan langkah pipeline & stream berpikir sesi ini (data soal tetap tersimpan)'
+                        : 'Clear session pipeline steps & thinking stream (saved question data is preserved)'
+                    }
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     {isId ? 'Bersihkan Log' : 'Clear Log'}
@@ -326,16 +338,25 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
             {(filter === 'all' || filter === 'question') && (
               <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-sm font-display font-semibold text-[#F4F3EF] flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-[#E8A838]" />
-                    {activeQuestionNumber
-                      ? isId
-                        ? `Reasoning Soal #${activeQuestionNumber}`
-                        : `Question #${activeQuestionNumber} Reasoning`
-                      : isId
-                      ? 'Reasoning Soal Terakhir'
-                      : 'Latest Question Reasoning'}
-                  </h3>
+                  <div className="space-y-0.5">
+                    <h3 className="text-sm font-display font-semibold text-[#F4F3EF] flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-[#E8A838]" />
+                      {activeQuestionNumber
+                        ? isId
+                          ? `Reasoning Soal #${activeQuestionNumber}`
+                          : `Question #${activeQuestionNumber} Reasoning`
+                        : isId
+                        ? 'Reasoning Soal Terakhir'
+                        : 'Latest Question Reasoning'}
+                    </h3>
+                    {hasQuestionReasoning && (
+                      <p className="text-[11px] text-[#94969C]">
+                        {isId
+                          ? 'Melekat pada data soal tersimpan · tidak ikut terhapus saat membersihkan log sesi.'
+                          : 'Stored with the question · preserved when clearing session logs.'}
+                      </p>
+                    )}
+                  </div>
                   {activeQuestion && (
                     <div className="flex flex-wrap items-center gap-2 text-xs text-[#94969C] font-mono tabular-nums">
                       <span>Likert {activeQuestion.difficultyLikert}/6</span>
@@ -722,16 +743,33 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
             {/* 3. Slot & Model Health Telemetry */}
             {(filter === 'all' || filter === 'health') && (
               <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-display font-semibold text-[#F4F3EF] flex items-center gap-2">
                     <Activity className="w-4 h-4 text-[#E8A838]" />
                     {isId
                       ? 'Skor Kesehatan & Latensi (Slot, Model)'
                       : 'Per-(Slot, Model) Health & Latency'}
                   </h3>
-                  <span className="text-xs font-mono tabular-nums text-[#94969C]">
-                    {healthMetrics.length} {isId ? 'kombinasi' : 'pairs'}
-                  </span>
+                  <div className="flex items-center gap-2.5">
+                    <span className="text-xs font-mono tabular-nums text-[#94969C]">
+                      {healthMetrics.length} {isId ? 'kombinasi' : 'pairs'}
+                    </span>
+                    {healthMetrics.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleResetHealthMetrics}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0E0F11] hover:bg-[#1E2025] border border-[#272A30] text-[11px] text-[#D4D3CE] hover:text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
+                        title={
+                          isId
+                            ? 'Hapus seluruh riwayat skor kesehatan & latensi dari penyimpanan lokal'
+                            : 'Clear all saved health & latency metrics from local storage'
+                        }
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        {isId ? 'Reset Metrik' : 'Reset Metrics'}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {healthMetrics.length === 0 ? (

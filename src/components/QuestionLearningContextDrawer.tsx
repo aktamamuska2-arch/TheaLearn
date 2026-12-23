@@ -239,6 +239,7 @@ export const QuestionLearningContextDrawer: React.FC<QuestionLearningContextDraw
     : `${request.questionIndex + 1}`;
 
   const previewQuestionText = (request.question.question || '')
+    .replace(/\$\$([^$]+)\$\$/g, (_, expr) => `$${String(expr).trim()}$`)
     .replace(/\*\*/g, '')
     .replace(/`/g, '')
     .replace(/\s+/g, ' ')
@@ -381,9 +382,13 @@ export const QuestionLearningContextDrawer: React.FC<QuestionLearningContextDraw
         </div>
 
         {previewQuestionText && (
-          <p className="text-xs text-[#94969C] leading-relaxed line-clamp-2 border-l-2 border-[#272A30] pl-2.5">
-            {previewQuestionText}
-          </p>
+          <div className="border-l-2 border-[#272A30] pl-2.5 line-clamp-2 text-xs text-[#94969C] leading-relaxed">
+            <RichStudyText
+              text={previewQuestionText}
+              inlineOnly
+              className="text-xs text-[#94969C] leading-relaxed"
+            />
+          </div>
         )}
       </div>
 

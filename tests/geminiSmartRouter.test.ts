@@ -11,10 +11,13 @@ import {
   getGeminiPoolSnapshot,
   hashKeyFingerprint,
   isGemmaModel,
+  normalizeGeminiCoreModel,
   planGeminiAttempts,
   recordGeminiBucketFailure,
   recordGeminiBucketSuccess,
   reserveGeminiBucket,
+  resolveGeminiModelId,
+  resolveGeminiThinkingLevel,
 } from '../src/utils/geminiSmartRouter';
 
 function makeSixGeminiSlots(): ApiKeySlot[] {
@@ -32,84 +35,163 @@ beforeEach(() => {
   clearAllGeminiRouterState();
 });
 
-test('Gemini quota specs match dashboard screenshot and combine accurately across 6 accounts', () => {
+test('Gemini 7-model quota specs match free-tier ranking and combine accurately across 6 accounts', () => {
   assert.deepEqual([...GEMINI_PRIORITY_MODELS], [
     'gemini-helium',
     'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
   ]);
   assert.equal(GEMINI_MODEL_QUOTAS['gemini-helium'].rpm, 5);
-  assert.equal(GEMINI_MODEL_QUOTAS['gemini-helium'].tpm, 250_000);
   assert.equal(GEMINI_MODEL_QUOTAS['gemini-helium'].rpd, 20);
+  assert.equal(GEMINI_MODEL_QUOTAS['gemini-helium'].dailyMaintenanceFit, 'avoid');
 
   assert.equal(GEMINI_MODEL_QUOTAS['gemini-4-hydrogen'].rpm, 5);
-  assert.equal(GEMINI_MODEL_QUOTAS['gemini-4-hydrogen'].tpm, 250_000);
   assert.equal(GEMINI_MODEL_QUOTAS['gemini-4-hydrogen'].rpd, 20);
 
+  assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.8-flash'].rpm, 5);
+  assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.8-flash'].rpd, 20);
+
+  assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.6-flash'].rpm, 5);
+  assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.6-flash'].rpd, 20);
+
+  assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.5-flash'].rpm, 5);
+  assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.5-flash'].rpd, 20);
+
   assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.5-flash-lite'].rpm, 15);
-  assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.5-flash-lite'].tpm, 250_000);
   assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.5-flash-lite'].rpd, 500);
+  assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.5-flash-lite'].dailyMaintenanceFit, 'optimal');
+
+  assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.1-flash-lite'].rpm, 15);
+  assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.1-flash-lite'].rpd, 500);
+  assert.equal(GEMINI_MODEL_QUOTAS['gemini-3.1-flash-lite'].dailyMaintenanceFit, 'optimal');
 
   const pool = getGeminiPoolSnapshot(makeSixGeminiSlots());
   assert.equal(pool.activeAccounts, 6);
-  assert.equal(pool.combinedRpmLimit, 6 * (5 + 5 + 15)); // 150 RPM
-  assert.equal(pool.combinedTpmLimit, 6 * 750_000); // 4.5M TPM
-  assert.equal(pool.combinedRpdLimit, 6 * (20 + 20 + 500)); // 3,240 RPD
+  assert.equal(pool.models.length, 7);
+  assert.equal(pool.combinedRpmLimit, 6 * (5 * 5 + 15 * 2)); // 330 RPM
+  assert.equal(pool.combinedTpmLimit, 6 * 7 * 250_000); // 10.5M TPM
+  assert.equal(pool.combinedRpdLimit, 6 * (20 * 5 + 500 * 2)); // 6,600 RPD
 });
 
-test('Role-based heterogeneous priority chains protect Helium RPD and exclude Gemma', () => {
+test('Role-based heterogeneous 7-model priority chains protect Helium RPD and exclude Gemma', () => {
   assert.equal(isGemmaModel('gemma-4-27b-it'), true);
   assert.equal(isGemmaModel('models/gemma-3-12b'), true);
   assert.equal(isGemmaModel('gemini-helium'), false);
 
-  // Hard roles start at gemini-helium
+  assert.equal(normalizeGeminiCoreModel('gemini-4-helium'), 'gemini-helium');
+  assert.equal(normalizeGeminiCoreModel('models/gemini-3.8-flash-preview'), 'gemini-3.8-flash');
+  assert.equal(normalizeGeminiCoreModel('gemini-3.1-flash-lite-preview'), 'gemini-3.1-flash-lite');
+
+  // Hard roles start at gemini-helium and descend strictly P1 -> P7
   assert.deepEqual(getGeminiModelChainForRole({ agentRole: 'arbitrator' }), [
     'gemini-helium',
     'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
   ]);
   assert.deepEqual(getGeminiModelChainForRole({ agentRole: 'substance_critic' }), [
     'gemini-helium',
     'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
   ]);
   assert.deepEqual(getGeminiModelChainForRole({ agentRole: 'builder' }), [
     'gemini-helium',
     'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
   ]);
 
-  // Balanced roles start at gemini-4-hydrogen, fall back to flash-lite before scarce helium
+  // Balanced roles start at Hydrogen -> 3.8 -> 3.6 -> 3.5 -> Flash Lite, protecting Helium for last
   assert.deepEqual(getGeminiModelChainForRole({ agentRole: 'architect' }), [
     'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
     'gemini-helium',
   ]);
   assert.deepEqual(getGeminiModelChainForRole({ agentRole: 'psychometric_critic' }), [
     'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
     'gemini-helium',
   ]);
 
-  // Easy/format roles start directly at gemini-3.5-flash-lite and NEVER waste Helium's 20 RPD
+  // Daily maintenance / format roles start on 500 RPD Flash Lite tiers and NEVER waste Helium's 20 RPD
   assert.deepEqual(getGeminiModelChainForRole({ agentRole: 'editorial_critic' }), [
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
     'gemini-4-hydrogen',
   ]);
   assert.deepEqual(getGeminiModelChainForRole({ agentRole: 'layout_linter' }), [
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
     'gemini-4-hydrogen',
   ]);
   assert.deepEqual(getGeminiModelChainForRole({ taskTier: 'low' }), [
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
     'gemini-4-hydrogen',
   ]);
 
   // Passing a retired Gemma override is ignored and never injected into the chain
   assert.deepEqual(
     getGeminiModelChainForRole({ agentRole: 'builder', explicitOverride: 'gemma-4-27b-it' }),
-    ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']
+    [
+      'gemini-helium',
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
+      'gemini-3.6-flash',
+      'gemini-3.5-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+    ]
   );
+});
+
+test('resolveGeminiModelId and resolveGeminiThinkingLevel prevent 400 errors on Hydrogen & 3.8 Flash', () => {
+  assert.equal(resolveGeminiModelId('gemini-3-8-flash'), 'gemini-helium');
+  assert.equal(resolveGeminiModelId('gemma-4-27b-it'), 'gemini-helium');
+  assert.equal(resolveGeminiModelId('gemini-3.8-flash'), 'gemini-3.8-flash');
+  assert.equal(resolveGeminiModelId('models/gemini-4-helium'), 'gemini-helium');
+
+  assert.equal(resolveGeminiThinkingLevel('gemini-helium', 'disabled'), 'minimal');
+  assert.equal(resolveGeminiThinkingLevel('gemini-3.6-flash', 'disabled'), 'minimal');
+  assert.equal(resolveGeminiThinkingLevel('gemini-3.5-flash', 'disabled'), 'minimal');
+  assert.equal(resolveGeminiThinkingLevel('gemini-3.5-flash-lite', 'disabled'), 'minimal');
+  assert.equal(resolveGeminiThinkingLevel('gemini-3.1-flash-lite', 'disabled'), 'minimal');
+
+  // Hydrogen and 3.8 Flash reject 'minimal' with 400, so floor must be 'low'
+  assert.equal(resolveGeminiThinkingLevel('gemini-4-hydrogen', 'disabled'), 'low');
+  assert.equal(resolveGeminiThinkingLevel('gemini-3.8-flash', 'disabled'), 'low');
+  assert.equal(resolveGeminiThinkingLevel('gemini-3.8-flash', 'default'), undefined);
 });
 
 test('Exhausting one model on Slot 1 keeps other models on Slot 1 healthy (independent buckets)', () => {
@@ -125,16 +207,14 @@ test('Exhausting one model on Slot 1 keeps other models on Slot 1 healthy (indep
     nowMs: now,
   });
 
-  const heliumSnap = getGeminiBucketSnapshot(slot1, 'gemini-helium', now);
-  const hydrogenSnap = getGeminiBucketSnapshot(slot1, 'gemini-4-hydrogen', now);
-  const flashLiteSnap = getGeminiBucketSnapshot(slot1, 'gemini-3.5-flash-lite', now);
-
-  assert.equal(heliumSnap.state, 'daily_exhausted');
-  assert.equal(hydrogenSnap.state, 'closed');
-  assert.equal(flashLiteSnap.state, 'closed');
+  assert.equal(getGeminiBucketSnapshot(slot1, 'gemini-helium', now).state, 'daily_exhausted');
+  assert.equal(getGeminiBucketSnapshot(slot1, 'gemini-4-hydrogen', now).state, 'closed');
+  assert.equal(getGeminiBucketSnapshot(slot1, 'gemini-3.8-flash', now).state, 'closed');
+  assert.equal(getGeminiBucketSnapshot(slot1, 'gemini-3.5-flash-lite', now).state, 'closed');
+  assert.equal(getGeminiBucketSnapshot(slot1, 'gemini-3.1-flash-lite', now).state, 'closed');
 });
 
-test('Hard role rotates across all 6 accounts on Helium BEFORE downgrading to Hydrogen', () => {
+test('Hard role rotates across all 6 accounts on Helium BEFORE downgrading to Hydrogen and 3.8 Flash', () => {
   const slots = makeSixGeminiSlots();
   const now = 1_766_100_000_000;
 
@@ -160,7 +240,8 @@ test('Hard role rotates across all 6 accounts on Helium BEFORE downgrading to Hy
   assert.equal(plan.attempts[0].modelId, 'gemini-helium');
   assert.equal(plan.attempts[0].isDowngrade, false);
 
-  // Now exhaust Slot 6 Helium too -> plan must downgrade to Hydrogen across all 6 slots first
+  // Now exhaust Slot 6 Helium too -> plan must downgrade to Hydrogen across all 6 slots first,
+  // followed by the remaining 5 fallback models (6 models × 6 slots = 36 attempts)
   recordGeminiBucketFailure({
     slot: slots[5],
     modelId: 'gemini-helium',
@@ -176,7 +257,7 @@ test('Hard role rotates across all 6 accounts on Helium BEFORE downgrading to Hy
   });
   assert.equal(downgraded.attempts[0].modelId, 'gemini-4-hydrogen');
   assert.equal(downgraded.attempts[0].isDowngrade, true);
-  assert.equal(downgraded.attempts.length, 12); // 6 Hydrogen + 6 Flash Lite
+  assert.equal(downgraded.attempts.length, 36); // 6 remaining priority models × 6 slots
 });
 
 test('Cooldown expiry enters half_open single-flight probe and promotes back to closed on success', () => {

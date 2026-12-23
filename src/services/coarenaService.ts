@@ -6054,6 +6054,8 @@ export async function generateKnowledgeGraph(params: {
     params.slotModelOverrides
   );
   const builderSlot = roleMap.builder.assignedSlotIndex;
+  const substanceVerifierSlot = roleMap.substance_critic.assignedSlotIndex;
+  const structureVerifierSlot = roleMap.psychometric_critic.assignedSlotIndex;
   const auditorSlot = roleMap.editorial_critic.assignedSlotIndex;
 
   try {
@@ -6254,7 +6256,7 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
 
     const firstTitle = chunkResults.find((c) => c.ok && c.data?.title)?.data?.title;
 
-    params.onProgress?.('Mengintegrasikan entitas global, validasi struktur & Audit Cakupan Independen...');
+    params.onProgress?.('Mengintegrasikan entitas global & menjalankan Verifikasi Multi-Agen Knowledge Graph...');
     const merged = mergeExtractedGraphChunks({
       title: firstTitle || params.studySet.title,
       promptTopic: params.studySet.promptTopic,
@@ -6278,98 +6280,223 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
     let validation: { graph: KnowledgeGraphData } = { graph: merged.graph };
     let coverageAudit = merged.graph.coverageAudit!;
 
-    // Targeted refinement pass if Coverage Audit flags missing chapters/terms or isolated nodes
-    if (
-      coverageAudit.overallStatus !== 'pass' &&
-      (coverageAudit.missingConceptsDetected.length > 0 ||
-        coverageAudit.missingRelationshipsDetected.length > 0)
-    ) {
-      throwIfAborted(params.signal);
-      try {
-        params.onProgress?.('Menjalankan rekonsiliasi cakupan Knowledge Graph (menambal simpul/relasi yang terlewat)...');
-        const refineRes = await callCoarenaWithFailover({
-          slots: coordinator.getSlots(),
-          activeSlotIndex: auditorSlot,
-          model: params.model,
-          slotModelOverrides: params.slotModelOverrides,
-          taskTier: 'medium',
-          temperature: 0.25,
-          maxTokens: 4800,
-          useJsonMode: true,
-          reasoningMode: 'disabled',
-          stream: true,
-          signal: params.signal,
-          onSlotMutate: params.onSlotMutate,
-          _slotCoordinator: coordinator,
-          messages: [
-            {
-              role: 'system',
-              content: `You are the Knowledge Graph Coverage Auditor & Reconciler.
+    // Dedicated Final Multi-Agent KG Verification before Study Guide begins:
+    // Agent A (Substance & Coverage Verifier) + Agent B (Hierarchy & Prerequisite Verifier)
+    throwIfAborted(params.signal);
+    const nodeSummary = validation.graph.nodes
+      .slice(0, 60)
+      .map(
+        (n) =>
+          `- ${n.id} | "${n.label}" | layer=${n.layer} | stage=${n.stage} | ch="${n.chapterTitle || ''}"`
+      )
+      .join('\n');
+    const edgeSummary = validation.graph.edges
+      .slice(0, 80)
+      .map((e) => `${e.from} -[${e.relationType}]-> ${e.to}`)
+      .join('\n');
+    const outlineSummary = outlines
+      .slice(0, 24)
+      .map((o) => `- ${o.title}${o.keyTerms?.length ? `: ${o.keyTerms.slice(0, 5).join(', ')}` : ''}`)
+      .join('\n');
+
+    params.onProgress?.(
+      'Verifikasi Terakhir Knowledge Graph oleh 2 Agen Independen (Substansi Cakupan & Prasyarat DAG)...'
+    );
+
+    const [substanceVerifyRes, structureVerifyRes] = await Promise.allSettled([
+      // Agent Verifikator 1: Completeness, Substance & Evidence Grounding
+      callCoarenaWithFailover({
+        slots: coordinator.getSlots(),
+        activeSlotIndex: substanceVerifierSlot,
+        model: params.model,
+        slotModelOverrides: params.slotModelOverrides,
+        taskTier: 'medium',
+        temperature: 0.2,
+        maxTokens: 3600,
+        useJsonMode: true,
+        reasoningMode: 'disabled',
+        stream: true,
+        signal: params.signal,
+        onSlotMutate: params.onSlotMutate,
+        _slotCoordinator: coordinator,
+        messages: [
+          {
+            role: 'system',
+            content: `You are Knowledge Graph Agent Verifier A (Substance & Coverage Auditor).
 ${buildLanguageInstruction(params.studySet.language)}
-Add ONLY missing nodes, edges, and evidence to fill detected coverage gaps in the existing graph.
-Return ONLY valid JSON:
+Your interest is COMPLETE & ACCURATE domain coverage across the full source material before Study Guide writing starts.
+Inspect the candidate Knowledge Graph against the chapter outlines and source text.
+Return ONLY valid JSON with missing essential concepts, definitions/formulas evidence, or linking edges (leave arrays empty if complete):
 {
+  "verdict": "approved" | "patched",
+  "notes": "1-sentence verification finding",
   "nodes": [{ "id": "kg_c_...", "label": "...", "canonicalName": "...", "layer": "hierarchy|conceptual|learning_dependency", "entityType": "concept|chapter|formula|principle", "summary": "...", "chapterTitle": "...", "stage": 1, "keywords": ["..."], "extractionMethod": "direct", "confidence": 0.9 }],
   "edges": [{ "from": "existing_or_new_id", "to": "existing_or_new_id", "relationType": "PART_OF|PREREQUISITE_OF|CAUSES|APPLIED_IN|EXPLAINS|EXAMPLE_OF", "layer": "hierarchy|conceptual|learning_dependency", "label": "..." }],
-  "evidence": [{ "id": "ev_ref_1", "kind": "definition|formula|principle", "title": "...", "content": "..." }]
+  "evidence": [{ "id": "ev_ver_1", "kind": "definition|formula|principle|example", "title": "...", "content": "...", "relatedConceptIds": ["..."] }]
 }`,
-            },
-            {
-              role: 'user',
-              content: `Existing node IDs: ${validation.graph.nodes
-                .map((n) => `${n.id} (${n.label})`)
-                .join(', ')}\n\nMissing concepts detected:\n${coverageAudit.missingConceptsDetected.join(
-                '\n'
-              )}\n\nIsolated nodes needing edges:\n${coverageAudit.missingRelationshipsDetected.join(
-                '\n'
-              )}\n\nSource excerpt:\n${context.slice(0, 12000)}`,
-            },
-          ],
-          onSlotsChange: params.onSlotsChange,
-          onActiveSlotChange: params.onActiveSlotChange,
-          onRotationNotice: params.onRotationNotice,
+          },
+          {
+            role: 'user',
+            content: `Document Outlines:\n${outlineSummary || '(none)'}\n\nExisting Nodes (${validation.graph.nodes.length}):\n${nodeSummary}\n\nCoverage Audit Flags:\nMissing concepts: ${coverageAudit.missingConceptsDetected.join(', ') || 'none'}\nIsolated nodes: ${coverageAudit.missingRelationshipsDetected.join(', ') || 'none'}\n\nBroad Source Excerpt:\n${context.slice(0, 12000)}`,
+          },
+        ],
+        onSlotsChange: params.onSlotsChange,
+        onActiveSlotChange: params.onActiveSlotChange,
+        onRotationNotice: params.onRotationNotice,
+      }),
+      // Agent Verifikator 2: Pedagogical Hierarchy & Prerequisite DAG Integrity
+      callCoarenaWithFailover({
+        slots: coordinator.getSlots(),
+        activeSlotIndex: structureVerifierSlot,
+        model: params.model,
+        slotModelOverrides: params.slotModelOverrides,
+        taskTier: 'medium',
+        temperature: 0.2,
+        maxTokens: 3000,
+        useJsonMode: true,
+        reasoningMode: 'disabled',
+        stream: true,
+        signal: params.signal,
+        onSlotMutate: params.onSlotMutate,
+        _slotCoordinator: coordinator,
+        messages: [
+          {
+            role: 'system',
+            content: `You are Knowledge Graph Agent Verifier B (Hierarchy & Learning-Dependency Auditor).
+${buildLanguageInstruction(params.studySet.language)}
+Your interest is PEDAGOGICAL STRUCTURE & DAG INTEGRITY so downstream Study Guide writers follow a logical prerequisite progression.
+Check for isolated nodes, missing PREREQUISITE_OF / DEPENDS_ON / PART_OF / DERIVED_FROM bridges across chapters, and stage ordering.
+Return ONLY valid JSON (never create prerequisite cycles; leave arrays empty if structure is solid):
+{
+  "verdict": "approved" | "patched",
+  "notes": "1-sentence structural finding",
+  "nodes": [],
+  "edges": [{ "from": "existing_id", "to": "existing_id", "relationType": "PREREQUISITE_OF|DEPENDS_ON|PART_OF|DERIVED_FROM|APPLIED_IN", "layer": "learning_dependency|hierarchy|conceptual", "label": "...", "pedagogicalWeight": 4 }]
+}`,
+          },
+          {
+            role: 'user',
+            content: `Existing Nodes:\n${nodeSummary}\n\nExisting Edges (${validation.graph.edges.length}):\n${edgeSummary || '(none)'}\n\nIsolated/Unlinked Flags:\n${coverageAudit.missingRelationshipsDetected.join('\n') || 'none'}`,
+          },
+        ],
+        onSlotsChange: params.onSlotsChange,
+        onActiveSlotChange: params.onActiveSlotChange,
+        onRotationNotice: params.onRotationNotice,
+      }),
+    ]);
+
+    if (
+      (substanceVerifyRes.status === 'rejected' && isAbortError(substanceVerifyRes.reason, params.signal)) ||
+      (structureVerifyRes.status === 'rejected' && isAbortError(structureVerifyRes.reason, params.signal))
+    ) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const patchNodes: KnowledgeNode[] = [];
+    const patchEdges: KnowledgeEdge[] = [];
+    const patchEvidence: KnowledgeEvidence[] = [];
+    const verifierNotes: string[] = [];
+
+    if (substanceVerifyRes.status === 'fulfilled') {
+      try {
+        const parsedA = parseJsonResilient<
+          Partial<KnowledgeGraphData> & { verdict?: string; notes?: string }
+        >(substanceVerifyRes.value.content);
+        const nA = Array.isArray(parsedA.nodes) ? parsedA.nodes : [];
+        const eA = Array.isArray(parsedA.edges) ? parsedA.edges : [];
+        const evA = Array.isArray(parsedA.evidence) ? parsedA.evidence : [];
+        patchNodes.push(...nA);
+        patchEdges.push(...eA);
+        patchEvidence.push(...evA);
+        const summaryA =
+          parsedA.notes ||
+          (nA.length > 0 || evA.length > 0
+            ? `Menambahkan ${nA.length} simpul & ${evA.length} bukti subtansi.`
+            : 'Cakupan konsep dan substansi dasar disetujui.');
+        verifierNotes.push(`Verifikator Substansi: ${summaryA}`);
+        params.onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'critic_substance',
+          agentRole: 'substance_critic',
+          slotIndex: substanceVerifierSlot,
+          modelId: substanceVerifyRes.value.modelId,
+          title: `Verifikator KG · Substansi & Cakupan (${(parsedA.verdict || 'approved').toUpperCase()})`,
+          detail: summaryA,
         });
-
-        const patchParsed = parseJsonResilient<Partial<KnowledgeGraphData>>(refineRes.content);
-        const addedNodesCount = Array.isArray(patchParsed.nodes) ? patchParsed.nodes.length : 0;
-        const addedEdgesCount = Array.isArray(patchParsed.edges) ? patchParsed.edges.length : 0;
-
-        if (addedNodesCount > 0 || addedEdgesCount > 0) {
-          validation = validateKnowledgeGraphIntegrity(
-            {
-              ...validation.graph,
-              nodes: [...validation.graph.nodes, ...(patchParsed.nodes || [])],
-              edges: [...validation.graph.edges, ...(patchParsed.edges || [])],
-              evidence: [...validation.graph.evidence, ...(patchParsed.evidence || [])],
-              hierarchyOutlines,
-              schemaVersion: KG_SCHEMA_VERSION,
-              sourceFingerprint: currentFingerprint,
-              version: validation.graph.version,
-              pipelineStage: 'reconciled',
-            },
-            {
-              validMaterialIds: materials.map((m) => m.id),
-              materials,
-            }
-          );
-          const postAudit = auditKnowledgeGraphCoverage(validation.graph, outlines, context);
-          postAudit.sourceChunksProcessed = coverageAudit.sourceChunksProcessed;
-          postAudit.sourceChunksExtracted = coverageAudit.sourceChunksExtracted;
-          postAudit.unresolvedChunksCount = coverageAudit.unresolvedChunksCount;
-          postAudit.unresolvedConceptMatches = coverageAudit.unresolvedConceptMatches;
-          postAudit.reconciledIssues = [
-            `Menambahkan ${addedNodesCount} simpul & ${addedEdgesCount} relasi hasil rekonsiliasi cakupan.`,
-          ];
-          if ((postAudit.unresolvedChunksCount || 0) > 0 && postAudit.overallStatus === 'pass') {
-            postAudit.overallStatus = 'pass_with_warnings';
-          }
-          coverageAudit = postAudit;
-          validation.graph.coverageAudit = coverageAudit;
-        }
-      } catch (err) {
-        if (isAbortError(err, params.signal)) throw err;
-        // Proceed cleanly with initial validated graph
+      } catch {
+        // Ignore parse failures cleanly
       }
+    }
+
+    if (structureVerifyRes.status === 'fulfilled') {
+      try {
+        const parsedB = parseJsonResilient<
+          Partial<KnowledgeGraphData> & { verdict?: string; notes?: string }
+        >(structureVerifyRes.value.content);
+        const nB = Array.isArray(parsedB.nodes) ? parsedB.nodes : [];
+        const eB = Array.isArray(parsedB.edges) ? parsedB.edges : [];
+        patchNodes.push(...nB);
+        patchEdges.push(...eB);
+        const summaryB =
+          parsedB.notes ||
+          (eB.length > 0
+            ? `Menghubungkan ${eB.length} relasi prasyarat & hierarki.`
+            : 'Struktur hierarki & DAG prasyarat disetujui.');
+        verifierNotes.push(`Verifikator Struktur DAG: ${summaryB}`);
+        params.onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'critic_editorial',
+          agentRole: 'psychometric_critic',
+          slotIndex: structureVerifierSlot,
+          modelId: structureVerifyRes.value.modelId,
+          title: `Verifikator KG · Hierarki & Prasyarat (${(parsedB.verdict || 'approved').toUpperCase()})`,
+          detail: summaryB,
+        });
+      } catch {
+        // Ignore parse failures cleanly
+      }
+    }
+
+    if (patchNodes.length > 0 || patchEdges.length > 0 || patchEvidence.length > 0) {
+      validation = validateKnowledgeGraphIntegrity(
+        {
+          ...validation.graph,
+          nodes: [...validation.graph.nodes, ...patchNodes],
+          edges: [...validation.graph.edges, ...patchEdges],
+          evidence: [...validation.graph.evidence, ...patchEvidence],
+          hierarchyOutlines,
+          schemaVersion: KG_SCHEMA_VERSION,
+          sourceFingerprint: currentFingerprint,
+          version: validation.graph.version,
+          pipelineStage: 'reconciled',
+        },
+        {
+          validMaterialIds: materials.map((m) => m.id),
+          materials,
+        }
+      );
+      const postAudit = auditKnowledgeGraphCoverage(validation.graph, outlines, context);
+      postAudit.sourceChunksProcessed = coverageAudit.sourceChunksProcessed;
+      postAudit.sourceChunksExtracted = coverageAudit.sourceChunksExtracted;
+      postAudit.unresolvedChunksCount = coverageAudit.unresolvedChunksCount;
+      postAudit.unresolvedConceptMatches = coverageAudit.unresolvedConceptMatches;
+      postAudit.reconciledIssues = [
+        `Verifikasi Multi-Agen menambahkan ${patchNodes.length} simpul, ${patchEdges.length} relasi, dan ${patchEvidence.length} bukti.`,
+        ...verifierNotes,
+      ];
+      if ((postAudit.unresolvedChunksCount || 0) > 0 && postAudit.overallStatus === 'pass') {
+        postAudit.overallStatus = 'pass_with_warnings';
+      }
+      coverageAudit = postAudit;
+      validation.graph.coverageAudit = coverageAudit;
+    } else if (verifierNotes.length > 0) {
+      coverageAudit.reconciledIssues = [
+        ...(coverageAudit.reconciledIssues || []),
+        ...verifierNotes,
+      ];
+      validation.graph.coverageAudit = coverageAudit;
     }
 
     // Cross-artifact consistency check, readiness evaluation & mark ready/partial
@@ -6387,10 +6514,10 @@ Return ONLY valid JSON:
     params.onTraceEvent?.({
       id: makeTraceId(),
       timestamp: Date.now(),
-      phase: 'critic_editorial',
+      phase: 'arbitrator',
       agentRole: 'editorial_critic',
       slotIndex: auditorSlot,
-      title: `Audit Cakupan Knowledge Graph: Skor ${coverageAudit.coverageScorePercent}% (${coverageAudit.overallStatus.toUpperCase()})`,
+      title: `Audit Final Knowledge Graph: Skor ${coverageAudit.coverageScorePercent}% (${coverageAudit.overallStatus.toUpperCase()})`,
       detail: coverageAudit.notes,
     });
 

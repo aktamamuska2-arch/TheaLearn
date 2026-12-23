@@ -37,6 +37,10 @@ import { computeOverallAuditStatus } from '../utils/questionAudit';
 import { resolveQuestionKnowledgeContext } from '../utils/knowledgeGraph';
 import { resolveReturnQuestionIndex } from '../utils/learningRecovery';
 import { generateAdaptiveQuestions } from '../services/coarenaService';
+import {
+  evaluateStudyFoundation,
+  getFoundationBlockingMessage,
+} from '../utils/studyFoundationGate';
 import { isAbortError } from '../utils/abort';
 import { SlotMutateFn } from '../utils/slotState';
 import { inferMisconceptionTagsForMistake } from '../constants/misconceptions';
@@ -73,7 +77,7 @@ interface TestViewProps {
   availableModels?: CoarenaModel[];
   examHistory: ExamSession[];
   feedbackLogs?: FeedbackLogEntry[];
-  onEnsureArchitect?: () => void;
+  onBuildFoundation?: () => void;
   onSlotsChange: (slots: ApiKeySlot[]) => void;
   onSlotMutate?: SlotMutateFn;
   onActiveSlotChange: (idx: number) => void;
@@ -100,7 +104,7 @@ export const TestView: React.FC<TestViewProps> = ({
   availableModels,
   examHistory,
   feedbackLogs,
-  onEnsureArchitect,
+  onBuildFoundation,
   onSlotsChange,
   onSlotMutate,
   onActiveSlotChange,
@@ -255,7 +259,14 @@ export const TestView: React.FC<TestViewProps> = ({
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
+  const foundation = useMemo(() => evaluateStudyFoundation(studySet), [studySet]);
+
   const handleStartExam = async () => {
+    if (sourceMode === 'ai' && !foundation.canGenerateQuestions) {
+      setErrorMsg(getFoundationBlockingMessage(foundation, uiLang));
+      return;
+    }
+
     examGenAbortRef.current?.abort();
     const controller = new AbortController();
     examGenAbortRef.current = controller;
@@ -265,7 +276,6 @@ export const TestView: React.FC<TestViewProps> = ({
 
     try {
       if (sourceMode === 'ai') {
-        onEnsureArchitect?.();
         setExpectedTotalCount(questionCount);
         const sessionId = `exam-${Date.now()}`;
         let sessionStarted = false;
@@ -571,12 +581,36 @@ export const TestView: React.FC<TestViewProps> = ({
             </div>
           )}
 
+          {sourceMode === 'ai' && !foundation.canGenerateQuestions && (
+            <div className="rounded-xl bg-[#0E0F11] border border-[#E8A838]/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="space-y-0.5 min-w-0">
+                <p className="font-semibold text-[#F4F3EF]">
+                  {isId
+                    ? 'Knowledge Graph & Study Guide Diperlukan Sebelum Ujian AI'
+                    : 'Knowledge Graph & Study Guide Required Before AI Exam'}
+                </p>
+                <p className="text-[#94969C]">
+                  {getFoundationBlockingMessage(foundation, uiLang)}
+                </p>
+              </div>
+              {onBuildFoundation && foundation.hasSource && (
+                <button
+                  type="button"
+                  onClick={onBuildFoundation}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold shrink-0 whitespace-nowrap"
+                >
+                  {isId ? 'Susun KG & Study Guide' : 'Build KG & Study Guide'}
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="pt-2 flex justify-end">
             <button
               type="button"
-              disabled={isStarting}
+              disabled={isStarting || (sourceMode === 'ai' && !foundation.canGenerateQuestions)}
               onClick={handleStartExam}
-              className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-sm font-semibold transition-colors disabled:opacity-50"
+              className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-sm font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {isStarting ? (
                 <>

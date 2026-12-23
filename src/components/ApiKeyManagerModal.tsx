@@ -1575,14 +1575,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     setBatchNotice({
                       type: 'success',
                       text: isId
-                        ? `Formasi smart routing Gemini (Helium → Hydrogen → Flash Lite) diterapkan ke ${count} slot.`
-                        : `Applied Gemini smart routing formation (Helium → Hydrogen → Flash Lite) to ${count} slot(s).`,
+                        ? `Formasi 7-model smart routing Gemini (Helium → Hydrogen → 3.8/3.6/3.5 Flash → 3.5/3.1 Flash Lite) diterapkan ke ${count} slot.`
+                        : `Applied 7-model Gemini smart routing formation (Helium → Hydrogen → 3.8/3.6/3.5 Flash → 3.5/3.1 Flash Lite) to ${count} slot(s).`,
                     });
                   }}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0E1E2B] hover:bg-[#13293A] border border-[#38BDF8]/40 text-[11px] font-mono text-[#38BDF8] transition-colors"
                 >
                   <Sparkles className="w-3 h-3" />
-                  {isId ? 'Smart Routing Gemini' : 'Gemini Smart Routing'}
+                  {isId ? 'Smart Routing 7-Model Gemini' : 'Gemini 7-Model Smart Routing'}
                 </button>
               )}
               {!isCustomMode && onUpdateSlotModelOverride && slots.some((s) => resolveSlotProvider(s) === 'groq') && (

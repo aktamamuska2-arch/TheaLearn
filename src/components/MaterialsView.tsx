@@ -15,8 +15,10 @@ import {
 } from '../utils/mathFormat';
 import { StorageManagerModal } from './StorageManagerModal';
 import { formatBytes, getStorageQuotaEstimate, StorageEstimateResult } from '../utils/storageQuota';
+import { evaluateStudyFoundation, getFoundationBlockingMessage } from '../utils/studyFoundationGate';
 import {
   BookOpenCheck,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Eraser,
@@ -28,6 +30,8 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
+  Lock,
+  Network,
   PenTool,
   Play,
   Plus,
@@ -40,13 +44,16 @@ interface MaterialsViewProps {
   allStudySets?: StudySet[];
   uiLang: UiLanguage;
   isGenerating: boolean;
+  isGeneratingMindMap?: boolean;
   generationTarget: 'questions' | 'guide' | 'flashcards' | null;
   onUpdateStudySet: (patch: Partial<StudySet>) => void;
   onMaterialsBinaryRemoved?: (removedMaterialIds: string[]) => void;
   onOpenProvideModal: () => void;
+  onGenerateKnowledgeGraph?: () => void;
   onGenerateQuestions: () => void;
   onGenerateStudyGuide: () => void;
   onGenerateFlashcards: () => void;
+  onOpenStudyGuideTab?: () => void;
   onOpenGrounding?: (req: GroundingRequest) => void;
 }
 
@@ -55,13 +62,16 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   allStudySets,
   uiLang,
   isGenerating,
+  isGeneratingMindMap = false,
   generationTarget,
   onUpdateStudySet,
   onMaterialsBinaryRemoved,
   onOpenProvideModal,
+  onGenerateKnowledgeGraph,
   onGenerateQuestions,
   onGenerateStudyGuide,
   onGenerateFlashcards,
+  onOpenStudyGuideTab,
   onOpenGrounding,
 }) => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -70,6 +80,8 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   const [isStorageModalOpen, setIsStorageModalOpen] = useState(false);
   const [quota, setQuota] = useState<StorageEstimateResult | null>(null);
   const isId = uiLang === 'id';
+  const foundation = evaluateStudyFoundation(studySet);
+  const isAnyAiBusy = isGenerating || isGeneratingMindMap;
 
   const refreshQuota = () => {
     getStorageQuotaEstimate().then(setQuota).catch(() => {});
@@ -252,16 +264,81 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onGenerateKnowledgeGraph && (
+              <button
+                type="button"
+                disabled={isAnyAiBusy || !foundation.canBuildKnowledgeGraph}
+                onClick={onGenerateKnowledgeGraph}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {isGeneratingMindMap ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E8A838]" />
+                ) : (
+                  <Network className="w-3.5 h-3.5 text-[#E8A838]" />
+                )}
+                {foundation.kgStatus === 'ready'
+                  ? isId
+                    ? 'Knowledge Graph Siap'
+                    : 'KG Ready'
+                  : foundation.kgStatus === 'stale'
+                  ? isId
+                    ? 'Perbarui Knowledge Graph'
+                    : 'Refresh KG'
+                  : isId
+                  ? '1. Bangun Knowledge Graph'
+                  : '1. Build Knowledge Graph'}
+              </button>
+            )}
             <button
               type="button"
-              disabled={isGenerating}
+              disabled={isAnyAiBusy || !foundation.canBuildStudyGuide}
+              onClick={onGenerateStudyGuide}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                !foundation.canGenerateQuestions && foundation.hasSource
+                  ? 'bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] font-semibold'
+                  : 'bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] font-medium'
+              }`}
+            >
+              {isGenerating && generationTarget === 'guide' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <BookOpenCheck
+                  className={`w-3.5 h-3.5 ${
+                    !foundation.canGenerateQuestions && foundation.hasSource
+                      ? 'text-[#111214]'
+                      : 'text-[#E8A838]'
+                  }`}
+                />
+              )}
+              {foundation.guideStatus === 'ready' && foundation.kgStatus === 'ready'
+                ? isId
+                  ? 'Perbarui Study Guide'
+                  : 'Refresh Study Guide'
+                : isId
+                ? '2. Buat Study Guide'
+                : '2. Generate Study Guide'}
+            </button>
+            <button
+              type="button"
+              disabled={isAnyAiBusy || !foundation.canGenerateQuestions}
               onClick={onGenerateQuestions}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+              title={
+                foundation.canGenerateQuestions
+                  ? undefined
+                  : getFoundationBlockingMessage(foundation, uiLang)
+              }
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                foundation.canGenerateQuestions
+                  ? 'bg-[#E8A838] hover:bg-[#F0B954] text-[#111214] disabled:opacity-50'
+                  : 'bg-[#17191C] border border-[#272A30] text-[#686B73] cursor-not-allowed'
+              }`}
             >
               {isGenerating && generationTarget === 'questions' ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
+              ) : foundation.canGenerateQuestions ? (
                 <Play className="w-3.5 h-3.5 fill-current" />
+              ) : (
+                <Lock className="w-3.5 h-3.5" />
               )}
               {isId
                 ? `Buat Soal AI (Likert ${studySet.likertLevel}/6)`
@@ -269,31 +346,132 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
             </button>
             <button
               type="button"
-              disabled={isGenerating}
-              onClick={onGenerateStudyGuide}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              {isGenerating && generationTarget === 'guide' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <BookOpenCheck className="w-3.5 h-3.5 text-[#E8A838]" />
-              )}
-              {isId ? 'Buat Study Guide' : 'Generate Study Guide'}
-            </button>
-            <button
-              type="button"
-              disabled={isGenerating}
+              disabled={isAnyAiBusy || !foundation.canGenerateQuestions}
               onClick={onGenerateFlashcards}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+              title={
+                foundation.canGenerateQuestions
+                  ? undefined
+                  : getFoundationBlockingMessage(foundation, uiLang)
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
             >
               {isGenerating && generationTarget === 'flashcards' ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
+              ) : foundation.canGenerateQuestions ? (
                 <Layers className="w-3.5 h-3.5 text-[#E8A838]" />
+              ) : (
+                <Lock className="w-3.5 h-3.5 text-[#686B73]" />
               )}
               {isId ? 'Buat Flashcards' : 'Generate Flashcards'}
             </button>
           </div>
+        </div>
+
+        {/* 3-Stage Strict Knowledge Pipeline Strip */}
+        <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-3.5">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            {/* Stage 1: Knowledge Graph */}
+            <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] px-3.5 py-2.5 flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-1.5 font-mono text-[11px] text-[#94969C]">
+                  {foundation.kgStatus === 'ready' ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#34D399] shrink-0" />
+                  ) : (
+                    <Network className="w-3.5 h-3.5 text-[#E8A838] shrink-0" />
+                  )}
+                  <span>{isId ? 'TAHAP 1 · KNOWLEDGE GRAPH' : 'STAGE 1 · KNOWLEDGE GRAPH'}</span>
+                </div>
+                <p className="font-medium text-[#F4F3EF] truncate">
+                  {foundation.kgStatus === 'ready'
+                    ? isId
+                      ? `${foundation.kgNodeCount} konsep terpetakan`
+                      : `${foundation.kgNodeCount} concepts mapped`
+                    : foundation.kgStatus === 'stale'
+                    ? isId
+                      ? 'Perlu disegarkan ke materi baru'
+                      : 'Needs refresh for new materials'
+                    : isId
+                    ? 'Eksplorasi & verifikasi multi-agen'
+                    : 'Deep exploration & verification'}
+                </p>
+              </div>
+              {foundation.kgStatus === 'ready' && onOpenStudyGuideTab && (
+                <button
+                  type="button"
+                  onClick={onOpenStudyGuideTab}
+                  className="text-[11px] font-medium text-[#E8A838] hover:underline shrink-0"
+                >
+                  {isId ? 'Lihat' : 'View'}
+                </button>
+              )}
+            </div>
+
+            {/* Stage 2: Deep Study Guide */}
+            <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] px-3.5 py-2.5 flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-1.5 font-mono text-[11px] text-[#94969C]">
+                  {foundation.guideStatus === 'ready' ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#34D399] shrink-0" />
+                  ) : (
+                    <BookOpenCheck className="w-3.5 h-3.5 text-[#E8A838] shrink-0" />
+                  )}
+                  <span>{isId ? 'TAHAP 2 · STUDY GUIDE' : 'STAGE 2 · STUDY GUIDE'}</span>
+                </div>
+                <p className="font-medium text-[#F4F3EF] truncate">
+                  {foundation.guideStatus === 'ready'
+                    ? isId
+                      ? `${foundation.guideSectionCount} bab mendalam siap dibaca`
+                      : `${foundation.guideSectionCount} deep chapters ready`
+                    : foundation.guideStatus === 'stale'
+                    ? isId
+                      ? 'Perlu diperbarui sesuai materi'
+                      : 'Needs refresh with new materials'
+                    : isId
+                    ? 'Menunggu KG terverifikasi'
+                    : 'Follows verified Knowledge Graph'}
+                </p>
+              </div>
+              {foundation.guideStatus === 'ready' && onOpenStudyGuideTab && (
+                <button
+                  type="button"
+                  onClick={onOpenStudyGuideTab}
+                  className="text-[11px] font-medium text-[#E8A838] hover:underline shrink-0"
+                >
+                  {isId ? 'Buka' : 'Open'}
+                </button>
+              )}
+            </div>
+
+            {/* Stage 3: On-Demand Questions */}
+            <div className="rounded-lg bg-[#0E0F11] border border-[#272A30] px-3.5 py-2.5 space-y-0.5">
+              <div className="flex items-center gap-1.5 font-mono text-[11px] text-[#94969C]">
+                {foundation.canGenerateQuestions ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[#34D399] shrink-0" />
+                ) : (
+                  <Lock className="w-3.5 h-3.5 text-[#686B73] shrink-0" />
+                )}
+                <span>{isId ? 'TAHAP 3 · SOAL AI (ON-DEMAND)' : 'STAGE 3 · AI QUESTIONS'}</span>
+              </div>
+              <p
+                className={`font-medium truncate ${
+                  foundation.canGenerateQuestions ? 'text-[#34D399]' : 'text-[#94969C]'
+                }`}
+              >
+                {foundation.canGenerateQuestions
+                  ? isId
+                    ? 'Siap — dibuat hanya saat Anda klik'
+                    : 'Unlocked — generates only on click'
+                  : isId
+                  ? 'Terkunci hingga Tahap 1 & 2 selesai'
+                  : 'Locked until Stages 1 & 2 complete'}
+              </p>
+            </div>
+          </div>
+          {!foundation.canGenerateQuestions && foundation.hasSource && (
+            <p className="mt-2.5 text-[11px] text-[#94969C]">
+              {getFoundationBlockingMessage(foundation, uiLang)}
+            </p>
+          )}
         </div>
       </section>
 

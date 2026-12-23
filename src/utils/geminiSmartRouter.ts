@@ -6,8 +6,14 @@ export const GEMINI_QUOTA_STORAGE_KEY = 'thealearn_gemini_quota_v1';
 export const GEMINI_PRIORITY_MODELS = [
   'gemini-helium',
   'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
   'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
 ] as const;
+
+export const GEMINI_DEFAULT_MODEL: GeminiCoreModelId = 'gemini-helium';
 
 export type GeminiCoreModelId = (typeof GEMINI_PRIORITY_MODELS)[number];
 export type GeminiTaskTier = 'high' | 'medium' | 'low';
@@ -16,19 +22,22 @@ export interface GeminiModelQuotaSpec {
   id: GeminiCoreModelId;
   displayName: string;
   shortName: string;
-  priorityRank: 1 | 2 | 3;
+  priorityRank: 1 | 2 | 3 | 4 | 5 | 6 | 7;
   rpm: number;
   tpm: number;
   rpd: number;
+  dailyMaintenanceFit: 'avoid' | 'limited' | 'optimal';
   tierLabelId: string;
   tierLabelEn: string;
   supportsMinimalThinking: boolean;
 }
 
 /**
- * Google AI Studio per-model independent free-tier quotas (per API key / account)
- * verified from the user's AI Studio rate-limit dashboard screenshot.
- * Gemma and TTS-only models are intentionally excluded from text-out routing.
+ * Google AI Studio per-model independent free-tier quotas (per API key / account).
+ * - gemini-helium, gemini-4-hydrogen, gemini-3.5-flash-lite: verified from user's AI Studio rate-limit screenshot.
+ * - gemini-3.8-flash, gemini-3.6-flash, gemini-3.5-flash: standard Flash free-tier baseline (5 RPM / 250K TPM / 20 RPD).
+ * - gemini-3.1-flash-lite: standard Flash-Lite free-tier baseline (15 RPM / 250K TPM / 500 RPD), optimal for daily maintenance.
+ * Gemma and TTS-only models are excluded from text-out routing.
  */
 export const GEMINI_MODEL_QUOTAS: Record<GeminiCoreModelId, GeminiModelQuotaSpec> = {
   'gemini-helium': {
@@ -39,8 +48,9 @@ export const GEMINI_MODEL_QUOTAS: Record<GeminiCoreModelId, GeminiModelQuotaSpec
     rpm: 5,
     tpm: 250_000,
     rpd: 20,
-    tierLabelId: 'Prioritas 1 · Ketelitian Tinggi',
-    tierLabelEn: 'Priority 1 · High Precision',
+    dailyMaintenanceFit: 'avoid',
+    tierLabelId: 'P1 · Terbaik · Ketelitian Tertinggi',
+    tierLabelEn: 'P1 · Best · Highest Precision',
     supportsMinimalThinking: true,
   },
   'gemini-4-hydrogen': {
@@ -51,20 +61,74 @@ export const GEMINI_MODEL_QUOTAS: Record<GeminiCoreModelId, GeminiModelQuotaSpec
     rpm: 5,
     tpm: 250_000,
     rpd: 20,
-    tierLabelId: 'Prioritas 2 · Seimbang',
-    tierLabelEn: 'Priority 2 · Balanced',
+    dailyMaintenanceFit: 'avoid',
+    tierLabelId: 'P2 · Gen 4 Seimbang',
+    tierLabelEn: 'P2 · Balanced Gen 4',
     supportsMinimalThinking: false,
+  },
+  'gemini-3.8-flash': {
+    id: 'gemini-3.8-flash',
+    displayName: 'Gemini 3.8 Flash',
+    shortName: '3.8 Flash',
+    priorityRank: 3,
+    rpm: 5,
+    tpm: 250_000,
+    rpd: 20,
+    dailyMaintenanceFit: 'limited',
+    tierLabelId: 'P3 · Flash Gen 3 Terkuat',
+    tierLabelEn: 'P3 · Top Gen 3 Flash',
+    supportsMinimalThinking: false,
+  },
+  'gemini-3.6-flash': {
+    id: 'gemini-3.6-flash',
+    displayName: 'Gemini 3.6 Flash',
+    shortName: '3.6 Flash',
+    priorityRank: 4,
+    rpm: 5,
+    tpm: 250_000,
+    rpd: 20,
+    dailyMaintenanceFit: 'limited',
+    tierLabelId: 'P4 · Flash Menengah Stabil',
+    tierLabelEn: 'P4 · Stable Mid Flash',
+    supportsMinimalThinking: true,
+  },
+  'gemini-3.5-flash': {
+    id: 'gemini-3.5-flash',
+    displayName: 'Gemini 3.5 Flash',
+    shortName: '3.5 Flash',
+    priorityRank: 5,
+    rpm: 5,
+    tpm: 250_000,
+    rpd: 20,
+    dailyMaintenanceFit: 'limited',
+    tierLabelId: 'P5 · Flash Cadangan',
+    tierLabelEn: 'P5 · Reserve Flash',
+    supportsMinimalThinking: true,
   },
   'gemini-3.5-flash-lite': {
     id: 'gemini-3.5-flash-lite',
     displayName: 'Gemini 3.5 Flash Lite',
-    shortName: 'Flash Lite',
-    priorityRank: 3,
+    shortName: '3.5 Lite',
+    priorityRank: 6,
     rpm: 15,
     tpm: 250_000,
     rpd: 500,
-    tierLabelId: 'Prioritas 3 · Cepat & Hemat',
-    tierLabelEn: 'Priority 3 · Fast & Light',
+    dailyMaintenanceFit: 'optimal',
+    tierLabelId: 'P6 · Perawatan Harian Utama',
+    tierLabelEn: 'P6 · Primary Daily Maintenance',
+    supportsMinimalThinking: true,
+  },
+  'gemini-3.1-flash-lite': {
+    id: 'gemini-3.1-flash-lite',
+    displayName: 'Gemini 3.1 Flash Lite',
+    shortName: '3.1 Lite',
+    priorityRank: 7,
+    rpm: 15,
+    tpm: 250_000,
+    rpd: 500,
+    dailyMaintenanceFit: 'optimal',
+    tierLabelId: 'P7 · Paling Ringan & Fallback Akhir',
+    tierLabelEn: 'P7 · Lightest & Final Fallback',
     supportsMinimalThinking: true,
   },
 };
@@ -72,8 +136,8 @@ export const GEMINI_MODEL_QUOTAS: Record<GeminiCoreModelId, GeminiModelQuotaSpec
 /**
  * Heterogeneous role-to-tier mapping:
  * - high   → starts at gemini-helium (precision reasoning, judging, adversarial checks, building)
- * - medium → starts at gemini-4-hydrogen (balanced synthesis, syllabus architecture, psychometrics)
- * - low    → starts at gemini-3.5-flash-lite (format/layout checks, JSON repair, flashcards, batching)
+ * - medium → starts at gemini-4-hydrogen -> gemini-3.8-flash (syllabus architecture, psychometrics, KG, study guide)
+ * - low    → starts at gemini-3.5-flash-lite -> gemini-3.1-flash-lite (daily maintenance, format/layout checks, JSON repair, flashcards)
  */
 export const GEMINI_AGENT_ROLE_TIERS: Record<AgentRoleId6, GeminiTaskTier> = {
   arbitrator: 'high',
@@ -86,15 +150,38 @@ export const GEMINI_AGENT_ROLE_TIERS: Record<AgentRoleId6, GeminiTaskTier> = {
 };
 
 /**
- * Ordered model priority chains per task tier.
- * - high:   Helium → Hydrogen → Flash Lite
- * - medium: Hydrogen → Flash Lite → Helium (protects scarce 20 RPD Helium for hard roles)
- * - low:    Flash Lite → Hydrogen (never burns Helium's 20 RPD on easy/format tasks)
+ * Ordered model priority chains per task tier:
+ * - high:   Helium → Hydrogen → 3.8 Flash → 3.6 Flash → 3.5 Flash → 3.5 Lite → 3.1 Lite
+ * - medium: Hydrogen → 3.8 Flash → 3.6 Flash → 3.5 Flash → 3.5 Lite → 3.1 Lite → Helium (protects scarce 20 RPD Helium)
+ * - low:    3.5 Lite → 3.1 Lite → 3.5 Flash → 3.6 Flash → 3.8 Flash → Hydrogen (never burns Helium's 20 RPD)
  */
 export const GEMINI_TIER_MODEL_CHAINS: Record<GeminiTaskTier, readonly GeminiCoreModelId[]> = {
-  high: ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
-  medium: ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-helium'],
-  low: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
+  high: [
+    'gemini-helium',
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+  ],
+  medium: [
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-helium',
+  ],
+  low: [
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
+  ],
 };
 
 /**
@@ -102,7 +189,7 @@ export const GEMINI_TIER_MODEL_CHAINS: Record<GeminiTaskTier, readonly GeminiCor
  * 1 Arsitek (medium)      → gemini-4-hydrogen
  * 2 Builder (high)        → gemini-helium
  * 3 Kritikus Ilmu (high)  → gemini-helium
- * 4 Psikometrik (medium)  → gemini-4-hydrogen
+ * 4 Psikometrik (medium)  → gemini-3.8-flash
  * 5 Editor Visual (low)   → gemini-3.5-flash-lite
  * 6 Arbitrator (high)     → gemini-helium
  */
@@ -110,7 +197,7 @@ export const GEMINI_DEFAULT_SLOT_MODELS: Record<number, GeminiCoreModelId> = {
   1: 'gemini-4-hydrogen',
   2: 'gemini-helium',
   3: 'gemini-helium',
-  4: 'gemini-4-hydrogen',
+  4: 'gemini-3.8-flash',
   5: 'gemini-3.5-flash-lite',
   6: 'gemini-helium',
 };
@@ -197,17 +284,73 @@ export function isGemmaModel(modelId: string): boolean {
   return /\bgemma/i.test((modelId || '').trim());
 }
 
-export function isGeminiCoreModel(modelId: string): modelId is GeminiCoreModelId {
-  const clean = (modelId || '').trim().replace(/^models\//i, '').toLowerCase();
-  return clean === 'gemini-helium' || clean === 'gemini-4-hydrogen' || clean === 'gemini-3.5-flash-lite';
-}
-
 export function normalizeGeminiCoreModel(modelId: string): GeminiCoreModelId | null {
   const clean = (modelId || '').trim().replace(/^models\//i, '').toLowerCase();
   if (clean === 'gemini-helium' || clean === 'gemini-4-helium') return 'gemini-helium';
   if (clean === 'gemini-4-hydrogen' || clean === 'gemini-hydrogen') return 'gemini-4-hydrogen';
+  if (clean === 'gemini-3.8-flash' || clean === 'gemini-3.8-flash-preview') return 'gemini-3.8-flash';
+  if (clean === 'gemini-3.6-flash' || clean === 'gemini-3.6-flash-preview') return 'gemini-3.6-flash';
+  if (clean === 'gemini-3.5-flash' || clean === 'gemini-3.5-flash-preview') return 'gemini-3.5-flash';
   if (clean === 'gemini-3.5-flash-lite' || clean === 'gemini-flash-lite') return 'gemini-3.5-flash-lite';
+  if (clean === 'gemini-3.1-flash-lite' || clean === 'gemini-3.1-flash-lite-preview') {
+    return 'gemini-3.1-flash-lite';
+  }
   return null;
+}
+
+export function isGeminiCoreModel(modelId: string): modelId is GeminiCoreModelId {
+  return normalizeGeminiCoreModel(modelId) !== null &&
+    (GEMINI_PRIORITY_MODELS as readonly string[]).includes(
+      (modelId || '').trim().replace(/^models\//i, '').toLowerCase()
+    );
+}
+
+/**
+ * Resolves any requested model ID for Google AI Studio, translating Coarena/Groq/retired Gemma IDs
+ * safely onto GEMINI_DEFAULT_MODEL while keeping valid AI Studio models intact.
+ */
+export function resolveGeminiModelId(requestedModel: string): string {
+  const clean = (requestedModel || '').trim().replace(/^models\//i, '');
+  if (!clean) return GEMINI_DEFAULT_MODEL;
+  const lower = clean.toLowerCase();
+  if (
+    lower === 'gemini-3-8-flash' ||
+    lower === 'gpt-6-luna' ||
+    lower.includes('deepseek') ||
+    lower.includes('gpt-oss') ||
+    lower.includes('qwen') ||
+    lower.includes('llama') ||
+    lower.includes('gemma')
+  ) {
+    return GEMINI_DEFAULT_MODEL;
+  }
+  const normalizedCore = normalizeGeminiCoreModel(clean);
+  if (normalizedCore) return normalizedCore;
+  return clean;
+}
+
+/**
+ * Chooses a safe thinking_level per Google AI Studio model:
+ * - Models supporting minimal thinking (`helium`, `3.6-flash`, `3.5-flash`, `3.5-flash-lite`, `3.1-flash-lite`)
+ *   use `'minimal'` when `reasoningMode === 'disabled'` and `'low'` when `reasoningMode === 'low'`.
+ * - `gemini-4-hydrogen` and `gemini-3.8-flash` reject `'minimal'` with HTTP 400, so their safest floor is `'low'`.
+ */
+export function resolveGeminiThinkingLevel(
+  modelId: string,
+  reasoningMode: 'disabled' | 'low' | 'default' | undefined
+): 'minimal' | 'low' | 'medium' | 'high' | undefined {
+  if (!reasoningMode || reasoningMode === 'default') {
+    return undefined;
+  }
+  const core = normalizeGeminiCoreModel(modelId);
+  if (core) {
+    const spec = GEMINI_MODEL_QUOTAS[core];
+    if (spec.supportsMinimalThinking) {
+      return reasoningMode === 'disabled' ? 'minimal' : 'low';
+    }
+    return 'low';
+  }
+  return undefined;
 }
 
 /**
