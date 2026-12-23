@@ -140,6 +140,7 @@ import {
   QuestionLearningContextDrawer,
 } from './components/QuestionLearningContextDrawer';
 import { ActiveLearningDrawer } from './components/ActiveLearningDrawer';
+import { TheaLearnLogoMark } from './components/TheaLearnLogo';
 import {
   resolveSectionIndexByIdOrFallback,
   resolveSectionsForConcept,
@@ -3263,51 +3264,14 @@ export default function App() {
             onClick={() => setActiveTab('home')}
             title="TheaLearn — Home"
             aria-label="TheaLearn Home"
-            className="w-9 h-9 rounded-xl bg-gradient-to-b from-[#1F2229] to-[#13151A] border border-[#E8A838]/55 shadow-[0_0_18px_-3px_rgba(232,168,56,0.45)] hover:border-[#FBBF24] hover:shadow-[0_0_24px_-2px_rgba(251,191,36,0.65)] flex items-center justify-center shrink-0 cursor-pointer transition-all duration-150 group"
+            className="inline-flex items-center gap-2.5 pr-1 rounded-xl shrink-0 cursor-pointer transition-opacity duration-150 hover:opacity-90 group"
           >
-            <svg
-              viewBox="0 0 32 32"
-              className="w-6 h-6 shrink-0 transition-transform duration-150 group-hover:scale-110 drop-shadow-[0_0_8px_rgba(251,191,36,0.45)]"
-              fill="none"
-              aria-hidden="true"
-            >
-              <defs>
-                <radialGradient id="theaSparkAura" cx="50%" cy="50%" r="50%">
-                  <stop offset="0%" stopColor="#FCD34D" stopOpacity="0.65" />
-                  <stop offset="100%" stopColor="#E8A838" stopOpacity="0" />
-                </radialGradient>
-                <linearGradient id="theaSparkFill" x1="16" y1="2.5" x2="16" y2="12" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stopColor="#FFFBEB" />
-                  <stop offset="55%" stopColor="#FCD34D" />
-                  <stop offset="100%" stopColor="#E8A838" />
-                </linearGradient>
-              </defs>
-              <circle cx="16" cy="7.2" r="6.5" fill="url(#theaSparkAura)" />
-              <path
-                d="M16 14.5C12.7 12.1 8.7 11.6 4.8 12.2V25.2C8.7 24.6 12.7 25.1 16 27.4C19.3 25.1 23.3 24.6 27.2 25.2V12.2C23.3 11.6 19.3 12.1 16 14.5Z"
-                fill="#FFFFFF"
-                fillOpacity="0.14"
-                stroke="#FFFFFF"
-                strokeWidth="2"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M16 14.5V27.4"
-                stroke="#FBBF24"
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-              <path
-                d="M20.2 16.4C21.6 16.1 23 16.1 24.2 16.3"
-                stroke="#34D399"
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-              <path
-                d="M16 2.5C16.65 5.45 17.75 6.55 20.7 7.2C17.75 7.85 16.65 8.95 16 11.9C15.35 8.95 14.25 7.85 11.3 7.2C14.25 6.55 15.35 5.45 16 2.5Z"
-                fill="url(#theaSparkFill)"
-              />
-            </svg>
+            <span className="w-9 h-9 rounded-xl bg-[#111214] border border-[#272A30] group-hover:border-[#E8A838]/60 shadow-[0_0_16px_-4px_rgba(232,168,56,0.35)] flex items-center justify-center shrink-0 transition-all duration-150">
+              <TheaLearnLogoMark className="w-6 h-6 shrink-0 transition-transform duration-150 group-hover:scale-105" />
+            </span>
+            <span className="hidden sm:inline font-display font-semibold text-[15px] tracking-tight text-[#F4F3EF] whitespace-nowrap">
+              TheaLearn
+            </span>
           </button>
         </div>
 
