@@ -53,6 +53,10 @@ import {
 } from './CustomRateLimitsPanel';
 import { GeminiSmartRoutingPanel } from './GeminiSmartRoutingPanel';
 import {
+  normalizeProjectId,
+  setProjectModelCapabilities,
+} from '../utils/geminiSmartRouter';
+import {
   AlertTriangle,
   Check,
   CheckCircle2,
@@ -472,12 +476,23 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     }
 
     const headers = buildProviderRequestHeaders(slot);
+    if (provider === 'gemini' && slot.projectId) {
+      const safeProject = normalizeProjectId(slot.projectId);
+      if (safeProject) headers['x-project-id'] = safeProject;
+    }
     const res = await fetch('/api/ai/models', { headers });
-    const parsed = await parseJsonResponseSafe<{ error?: { message?: string }; data?: unknown }>(res);
+    const parsed = await parseJsonResponseSafe<{
+      error?: { message?: string };
+      data?: unknown;
+      availableIds?: string[];
+    }>(res);
     if (parsed.isHtml) {
       return { ok: false, status: parsed.status, error: formatHtmlBackendError('/api/ai/models', parsed.status) };
     }
     if (parsed.ok && parsed.data) {
+      if (provider === 'gemini' && Array.isArray(parsed.data?.availableIds) && parsed.data.availableIds.length > 0) {
+        setProjectModelCapabilities(slot, parsed.data.availableIds);
+      }
       return { ok: true, status: res.status };
     }
 
@@ -2219,6 +2234,40 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                           className="flex-1 min-w-0 rounded-md bg-[#17191C] border border-[#272A30] px-2 py-1 text-[11px] font-mono text-[#E8A838] placeholder:text-[#686B73] focus:outline-none focus:border-[#E8A838]"
                         />
                       )}
+                    </div>
+                  )}
+                  {!isCustomSlot && isGeminiSlot && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <span
+                        className="text-[11px] text-[#94969C] shrink-0"
+                        title={
+                          isId
+                            ? 'Opsional (non-rahasia). Slot dengan Project ID sama akan berbagi kuota RPM/TPM/RPD.'
+                            : 'Optional (non-secret). Slots sharing the same Project ID share one RPM/TPM/RPD quota bucket.'
+                        }
+                      >
+                        Project ID:
+                      </span>
+                      <input
+                        type="text"
+                        aria-label={`Project ID slot ${slot.slotIndex}`}
+                        value={slot.projectId || ''}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          const sanitized = raw.trim() ? normalizeProjectId(raw) : '';
+                          onUpdateSlot(slot.slotIndex, {
+                            projectId: sanitized !== undefined ? raw.replace(/\s+/g, '') : '',
+                          });
+                        }}
+                        onBlur={(e) => {
+                          const cleaned = normalizeProjectId(e.target.value);
+                          onUpdateSlot(slot.slotIndex, {
+                            projectId: cleaned || undefined,
+                          });
+                        }}
+                        placeholder={isId ? 'opsional, mis. proj-utama' : 'optional, e.g. proj-main'}
+                        className="flex-1 min-w-0 rounded-md bg-[#17191C] border border-[#272A30] px-2 py-1 text-[11px] font-mono text-[#D4D3CE] placeholder:text-[#686B73] focus:outline-none focus:border-[#38BDF8]"
+                      />
                     </div>
                   )}
                 </div>

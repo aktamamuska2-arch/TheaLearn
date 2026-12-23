@@ -838,7 +838,7 @@ Return ONLY valid JSON:
           parsed,
           usedSlot: res.usedSlotIndex,
           modelId: res.modelId,
-          latencyMs: undefined,
+          latencyMs: res.latencyMs,
         };
       } catch (err) {
         if (isAbortError(err)) throw err;

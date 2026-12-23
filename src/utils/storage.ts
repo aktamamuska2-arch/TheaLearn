@@ -16,6 +16,7 @@ import { compressGzip, decompressGzip } from './compression';
 import { computeCanonicalMaterialFingerprint } from './knowledgeGraph';
 import { migrateStudySetSchema } from './schemaMigration';
 import { sanitizeCustomRateLimits } from './customRateLimiter';
+import { normalizeProjectId } from './geminiSmartRouter';
 
 export interface StorageErrorEvent {
   code: 'quota_exceeded' | 'idb_write_failed' | 'local_write_failed';
@@ -518,6 +519,9 @@ export function loadApiKeySlots(): ApiKeySlot[] {
         ? { customModel: slot.customModel.trim() }
         : {}),
       ...(customRateLimits ? { customRateLimits } : {}),
+      ...(typeof slot.projectId === 'string' && normalizeProjectId(slot.projectId)
+        ? { projectId: normalizeProjectId(slot.projectId) }
+        : {}),
       status,
       lastError: cooldownExpired ? undefined : slot.lastError,
       lastUsedAt: slot.lastUsedAt,

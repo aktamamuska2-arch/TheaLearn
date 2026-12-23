@@ -26,6 +26,8 @@ import {
   resolveGeminiModelId,
   resolveGeminiThinkingLevel,
 } from './src/utils/geminiSmartRouter.ts';
+import { extractNormalizedUsage } from './src/utils/geminiQuotaTime.ts';
+import { sharedServerQuotaLedger } from './server/quotaLedger.ts';
 import { isPrivateIpAddress, toSafeHttpUrl } from './src/utils/safeUrl.ts';
 import type { CustomApiFormat } from './src/types.ts';
 
@@ -361,6 +363,77 @@ function extractGeminiInteractionOutputs(interaction: {
   };
 }
 
+function sanitizePublicErrorMessage(raw: string, maxLen = 400): string {
+  return String(raw || '')
+    .replace(/(AQ\.|AIza|sk-|gsk_|coa_|ca_)[A-Za-z0-9._-]{6,}/gi, '[redacted]')
+    .slice(0, maxLen);
+}
+
+function sanitizeErrorPayload(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object') {
+    return typeof payload === 'string' ? sanitizePublicErrorMessage(payload) : payload;
+  }
+  const obj = payload as Record<string, unknown>;
+  const errField = obj.error;
+  if (errField && typeof errField === 'object') {
+    const e = errField as Record<string, unknown>;
+    return {
+      ...obj,
+      error: {
+        ...e,
+        ...(typeof e.message === 'string' ? { message: sanitizePublicErrorMessage(e.message) } : {}),
+      },
+    };
+  }
+  if (typeof errField === 'string') {
+    return { ...obj, error: sanitizePublicErrorMessage(errField) };
+  }
+  return obj;
+}
+
+const API_RATE_WINDOW_MS = 60_000;
+const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function createApiRateLimiter(maxPerMinute: number) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const ip = (req.ip || req.socket?.remoteAddress || 'local').slice(0, 64);
+    const key = `${ip}:${req.baseUrl || req.path.split('/').slice(0, 3).join('/')}`;
+    const now = Date.now();
+    if (apiRateBuckets.size > 500) {
+      for (const [k, v] of apiRateBuckets.entries()) {
+        if (v.resetAt <= now) apiRateBuckets.delete(k);
+      }
+    }
+    const existing = apiRateBuckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      apiRateBuckets.set(key, { count: 1, resetAt: now + API_RATE_WINDOW_MS });
+      next();
+      return;
+    }
+    if (existing.count >= maxPerMinute) {
+      const retrySec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      res.status(429).json({
+        error: {
+          message: `Terlalu banyak permintaan ke server (${retrySec} dtk). Coba sebentar lagi.`,
+          code: 'local_rate_limited',
+        },
+      });
+      return;
+    }
+    existing.count += 1;
+    next();
+  };
+}
+
+async function readTextWithLimit(response: Response, maxBytes: number): Promise<string> {
+  const buf = await readStreamWithLimit(response, maxBytes);
+  return buf.toString('utf-8');
+}
+
+const MAX_UPSTREAM_JSON_BYTES = 4 * 1024 * 1024;
+const MAX_UPSTREAM_ERROR_BYTES = 64 * 1024;
+
 function parseGeminiSdkError(err: unknown): { status: number; message: string; retryAfterSec?: number } {
   const rawMsg = err instanceof Error ? err.message : String(err || 'Google AI Studio error');
   let status = typeof (err as { status?: unknown })?.status === 'number' ? ((err as { status: number }).status) : 500;
@@ -409,7 +482,7 @@ function parseGeminiSdkError(err: unknown): { status: number; message: string; r
   const retryMatch = message.match(/retry in\s+(\d+(?:\.\d+)?)s/i);
   const retryAfterSec = retryMatch ? Math.min(180, Math.ceil(Number.parseFloat(retryMatch[1]))) : undefined;
 
-  return { status, message, retryAfterSec };
+  return { status, message: sanitizePublicErrorMessage(message), retryAfterSec };
 }
 
 function messagesMentionJson(messages: unknown[]): boolean {
@@ -1429,10 +1502,14 @@ async function startServer() {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    // Restrict browser features while keeping iframe embedding compatible with preview environments
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();
   });
 
   app.use(express.json({ limit: '20mb' }));
+  app.use(['/api/coarena', '/api/ai', '/api/research', '/api/extract'], createApiRateLimiter(180));
+  app.use('/api/gemini/quota', createApiRateLimiter(600));
 
   // Health check
   app.get('/api/health', (_req, res) => {
@@ -1466,6 +1543,121 @@ async function startServer() {
     });
   });
 
+  // Shared backend Gemini quota ledger (strictly secret-free metadata only)
+  app.get('/api/gemini/quota/state', async (_req, res) => {
+    try {
+      const state = await sharedServerQuotaLedger.getState();
+      res.status(200).json(state);
+    } catch {
+      res.status(500).json({ error: { message: 'Failed to read quota ledger state.' } });
+    }
+  });
+
+  app.post('/api/gemini/quota/reserve', async (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || typeof body.modelId !== 'string') {
+      res.status(400).json({ error: { message: 'modelId is required.' } });
+      return;
+    }
+    try {
+      const result = await sharedServerQuotaLedger.reserve({
+        bucketKey: typeof body.bucketKey === 'string' ? body.bucketKey : '',
+        projectId: typeof body.projectId === 'string' ? body.projectId : '',
+        modelId: body.modelId,
+        leaseId: typeof body.leaseId === 'string' ? body.leaseId : undefined,
+        inputEstimated: typeof body.inputEstimated === 'number' ? body.inputEstimated : undefined,
+      });
+      res.status(result.ok ? 200 : 429).json(result);
+    } catch {
+      res.status(500).json({ error: { message: 'Failed to reserve quota bucket.' } });
+    }
+  });
+
+  app.post('/api/gemini/quota/dispatch', async (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || typeof body.modelId !== 'string' || typeof body.leaseId !== 'string') {
+      res.status(400).json({ error: { message: 'modelId and leaseId are required.' } });
+      return;
+    }
+    try {
+      const result = await sharedServerQuotaLedger.dispatch({
+        bucketKey: typeof body.bucketKey === 'string' ? body.bucketKey : '',
+        projectId: typeof body.projectId === 'string' ? body.projectId : '',
+        modelId: body.modelId,
+        leaseId: body.leaseId,
+        inputEstimated: typeof body.inputEstimated === 'number' ? body.inputEstimated : undefined,
+      });
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch {
+      res.status(500).json({ error: { message: 'Failed to mark quota dispatch.' } });
+    }
+  });
+
+  app.post('/api/gemini/quota/settle', async (req, res) => {
+    const body = req.body;
+    const validOutcomes = new Set([
+      'success',
+      'failed',
+      'aborted_before_dispatch',
+      'aborted_after_dispatch',
+      'uncertain',
+    ]);
+    if (
+      !body ||
+      typeof body !== 'object' ||
+      typeof body.modelId !== 'string' ||
+      typeof body.leaseId !== 'string' ||
+      !validOutcomes.has(body.outcome)
+    ) {
+      res.status(400).json({ error: { message: 'modelId, leaseId, and valid outcome are required.' } });
+      return;
+    }
+    try {
+      const result = await sharedServerQuotaLedger.settle({
+        bucketKey: typeof body.bucketKey === 'string' ? body.bucketKey : '',
+        projectId: typeof body.projectId === 'string' ? body.projectId : '',
+        modelId: body.modelId,
+        leaseId: body.leaseId,
+        outcome: body.outcome,
+        usage: body.usage,
+        inputEstimated: typeof body.inputEstimated === 'number' ? body.inputEstimated : undefined,
+        cooldownMs: typeof body.cooldownMs === 'number' ? body.cooldownMs : undefined,
+        dailyExhausted: Boolean(body.dailyExhausted),
+        errorMsg: typeof body.errorMsg === 'string' ? body.errorMsg : undefined,
+        trace: body.trace && typeof body.trace === 'object' ? body.trace : undefined,
+      });
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch {
+      res.status(500).json({ error: { message: 'Failed to settle quota lease.' } });
+    }
+  });
+
+  app.post('/api/gemini/quota/capabilities', async (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || typeof body.projectId !== 'string' || !Array.isArray(body.availableModels)) {
+      res.status(400).json({ error: { message: 'projectId and availableModels array are required.' } });
+      return;
+    }
+    try {
+      const result = await sharedServerQuotaLedger.updateCapabilities({
+        projectId: body.projectId,
+        availableModels: body.availableModels.slice(0, 200),
+      });
+      res.status(200).json(result);
+    } catch {
+      res.status(500).json({ error: { message: 'Failed to update model capabilities.' } });
+    }
+  });
+
+  app.post('/api/gemini/quota/reset', async (_req, res) => {
+    try {
+      const result = await sharedServerQuotaLedger.reset();
+      res.status(200).json(result);
+    } catch {
+      res.status(500).json({ error: { message: 'Failed to reset quota ledger.' } });
+    }
+  });
+
   // Live models list proxy (Coarena, Groq, Google AI Studio & Custom)
   app.get(['/api/coarena/models', '/api/ai/models'], async (req, res) => {
     const cfg = resolveUpstreamConfig(req);
@@ -1497,19 +1689,31 @@ async function startServer() {
           normalized.push({ id, provider: 'gemini', owned_by: 'google-ai-studio' });
         }
 
+        const liveIds: string[] = [];
         const pageItems = Array.isArray((pager as { page?: Array<{ name?: string }> }).page)
           ? (pager as { page: Array<{ name?: string }> }).page
           : [];
         for (const item of pageItems) {
           const cleanId = typeof item?.name === 'string' ? item.name.replace(/^models\//i, '').trim() : '';
-          if (!cleanId || seenIds.has(cleanId) || GEMINI_NON_CHAT_MODEL_RE.test(cleanId)) {
+          if (!cleanId || GEMINI_NON_CHAT_MODEL_RE.test(cleanId)) {
             continue;
           }
-          seenIds.add(cleanId);
-          normalized.push({ id: cleanId, provider: 'gemini', owned_by: 'google-ai-studio' });
+          liveIds.push(cleanId);
+          if (!seenIds.has(cleanId)) {
+            seenIds.add(cleanId);
+            normalized.push({ id: cleanId, provider: 'gemini', owned_by: 'google-ai-studio' });
+          }
         }
 
-        res.status(200).json({ data: normalized, provider: 'gemini' });
+        const headerProjectId =
+          typeof req.headers['x-project-id'] === 'string' ? req.headers['x-project-id'].trim() : '';
+        if (headerProjectId && liveIds.length > 0) {
+          await sharedServerQuotaLedger
+            .updateCapabilities({ projectId: headerProjectId, availableModels: liveIds })
+            .catch(() => undefined);
+        }
+
+        res.status(200).json({ data: normalized, availableIds: liveIds, provider: 'gemini' });
         return;
       } catch (err) {
         const mapped = parseGeminiSdkError(err);
@@ -1548,12 +1752,15 @@ async function startServer() {
         headers,
       });
 
-      const text = await upstream.text();
+      const text = await readTextWithLimit(
+        upstream,
+        upstream.ok ? MAX_UPSTREAM_JSON_BYTES : MAX_UPSTREAM_ERROR_BYTES
+      );
       let json: unknown;
       try {
         json = JSON.parse(text);
       } catch {
-        json = { error: { message: text || `Invalid JSON from ${cfg.displayName} /models` } };
+        json = { error: { message: sanitizePublicErrorMessage(text) || `Invalid JSON from ${cfg.displayName} /models` } };
       }
 
       if (upstream.ok && json && typeof json === 'object' && Array.isArray((json as { data?: unknown[] }).data)) {
@@ -1693,11 +1900,14 @@ async function startServer() {
           interaction as Parameters<typeof extractGeminiInteractionOutputs>[0]
         );
         const replyId = typeof interaction.id === 'string' && interaction.id ? interaction.id : `gemini-${Date.now()}`;
+        const rawUsage = (interaction as { usage?: unknown }).usage;
+        const normalizedUsage = rawUsage ? extractNormalizedUsage(rawUsage) : undefined;
 
         res.status(200).json({
           id: replyId,
           provider: 'gemini',
           coarenaRequestId: replyId,
+          ...(rawUsage ? { usage: normalizedUsage } : {}),
           choices: [
             {
               message: {
@@ -1755,13 +1965,16 @@ async function startServer() {
         });
         const requestId =
           upstream.headers.get('request-id') || upstream.headers.get('x-request-id') || '';
-        const text = await upstream.text();
+        const text = await readTextWithLimit(
+          upstream,
+          upstream.ok ? MAX_UPSTREAM_JSON_BYTES : MAX_UPSTREAM_ERROR_BYTES
+        );
         const retryAfterSec = parseRetryAfterSec(upstream, upstream.ok ? undefined : text);
         let rawData: Record<string, unknown>;
         try {
           rawData = JSON.parse(text);
         } catch {
-          rawData = { error: { message: text || `Upstream returned status ${upstream.status}` } };
+          rawData = { error: { message: sanitizePublicErrorMessage(text) || `Upstream returned status ${upstream.status}` } };
         }
         if (upstream.ok) {
           const converted = convertAnthropicToOpenAiResponse(rawData, body.model.trim());
@@ -1774,7 +1987,7 @@ async function startServer() {
         } else {
           if (retryAfterSec) res.setHeader('Retry-After', String(retryAfterSec));
           res.status(upstream.status).json({
-            ...rawData,
+            ...(sanitizeErrorPayload(rawData) as Record<string, unknown>),
             provider: 'custom',
             ...(retryAfterSec ? { retryAfterSec } : {}),
           });
@@ -1836,13 +2049,16 @@ async function startServer() {
         upstream.headers.get('x-coarena-request-id') ||
         upstream.headers.get('x-request-id') ||
         '';
-      const text = await upstream.text();
+      const text = await readTextWithLimit(
+        upstream,
+        upstream.ok ? MAX_UPSTREAM_JSON_BYTES : MAX_UPSTREAM_ERROR_BYTES
+      );
       const retryAfterSec = parseRetryAfterSec(upstream, upstream.ok ? undefined : text);
       let data: Record<string, unknown>;
       try {
         data = JSON.parse(text);
       } catch {
-        data = { error: { message: text || `Upstream returned status ${upstream.status}` } };
+        data = { error: { message: sanitizePublicErrorMessage(text) || `Upstream returned status ${upstream.status}` } };
       }
 
       return { upstream, data, coarenaRequestId, retryAfterSec };
@@ -1875,7 +2091,7 @@ async function startServer() {
           res.setHeader('Retry-After', String(attempt.retryAfterSec));
         }
         res.status(attempt.upstream.status).json({
-          ...attempt.data,
+          ...(sanitizeErrorPayload(attempt.data) as Record<string, unknown>),
           provider: cfg.provider,
           ...(attempt.retryAfterSec ? { retryAfterSec: attempt.retryAfterSec } : {}),
         });
@@ -2020,17 +2236,21 @@ async function startServer() {
         res.flushHeaders?.();
         res.write(`event: meta\ndata: ${JSON.stringify({ coarenaRequestId: interactionId, provider: 'gemini' })}\n\n`);
 
+        let latestUsage: unknown = undefined;
         for await (const event of stream) {
           if (res.writableEnded) break;
           const ev = event as {
             event_type?: string;
-            interaction?: { id?: string };
+            interaction?: { id?: string; usage?: unknown };
             delta?: {
               type?: string;
               text?: string;
               content?: { type?: string; text?: string };
             };
           };
+          if (ev.interaction?.usage) {
+            latestUsage = ev.interaction.usage;
+          }
           const liveId = ev.interaction?.id || interactionId;
           if (ev.event_type === 'step.delta' && ev.delta) {
             if (ev.delta.type === 'text' && typeof ev.delta.text === 'string' && ev.delta.text) {
@@ -2057,6 +2277,9 @@ async function startServer() {
         }
 
         if (!res.writableEnded) {
+          if (latestUsage) {
+            res.write(`event: usage\ndata: ${JSON.stringify(extractNormalizedUsage(latestUsage))}\n\n`);
+          }
           res.write('data: [DONE]\n\n');
           res.end();
         }
@@ -2107,17 +2330,17 @@ async function startServer() {
         });
 
         if (!upstream.ok) {
-          const errText = await upstream.text();
+          const errText = await readTextWithLimit(upstream, MAX_UPSTREAM_ERROR_BYTES);
           const retryAfterSec = parseRetryAfterSec(upstream, errText);
           if (retryAfterSec) res.setHeader('Retry-After', String(retryAfterSec));
           let errData: Record<string, unknown>;
           try {
             errData = JSON.parse(errText);
           } catch {
-            errData = { error: { message: errText || `Upstream returned status ${upstream.status}` } };
+            errData = { error: { message: sanitizePublicErrorMessage(errText) || `Upstream returned status ${upstream.status}` } };
           }
           res.status(upstream.status).json({
-            ...errData,
+            ...(sanitizeErrorPayload(errData) as Record<string, unknown>),
             provider: 'custom',
             ...(retryAfterSec ? { retryAfterSec } : {}),
           });
@@ -2258,11 +2481,11 @@ async function startServer() {
       let upstream = await openUpstreamStream(hasResponseFormat, true);
 
       if (!upstream.ok && (upstream.status === 400 || upstream.status === 422 || (hasThinkingControl && upstream.status === 503))) {
-        const errText = await upstream.text();
+        const errText = await readTextWithLimit(upstream, MAX_UPSTREAM_ERROR_BYTES);
         if (hasThinkingControl && shouldRetryWithoutOptionalParams(upstream.status, errText, true)) {
           upstream = await openUpstreamStream(hasResponseFormat, false);
           if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
-            const errText2 = await upstream.text();
+            const errText2 = await readTextWithLimit(upstream, MAX_UPSTREAM_ERROR_BYTES);
             if (shouldRetryWithoutOptionalParams(upstream.status, errText2, false)) {
               upstream = await openUpstreamStream(false, false);
             } else {
@@ -2270,9 +2493,9 @@ async function startServer() {
               try {
                 errData2 = JSON.parse(errText2);
               } catch {
-                errData2 = { error: { message: errText2 || `Upstream returned status ${upstream.status}` } };
+                errData2 = { error: { message: sanitizePublicErrorMessage(errText2) || `Upstream returned status ${upstream.status}` } };
               }
-              res.status(upstream.status).json({ ...errData2, provider: cfg.provider });
+              res.status(upstream.status).json({ ...(sanitizeErrorPayload(errData2) as Record<string, unknown>), provider: cfg.provider });
               return;
             }
           }
@@ -2283,15 +2506,15 @@ async function startServer() {
           try {
             errData = JSON.parse(errText);
           } catch {
-            errData = { error: { message: errText || `Upstream returned status ${upstream.status}` } };
+            errData = { error: { message: sanitizePublicErrorMessage(errText) || `Upstream returned status ${upstream.status}` } };
           }
-          res.status(upstream.status).json({ ...errData, provider: cfg.provider });
+          res.status(upstream.status).json({ ...(sanitizeErrorPayload(errData) as Record<string, unknown>), provider: cfg.provider });
           return;
         }
       }
 
       if (!upstream.ok) {
-        const errText = await upstream.text();
+        const errText = await readTextWithLimit(upstream, MAX_UPSTREAM_ERROR_BYTES);
         const retryAfterSec = parseRetryAfterSec(upstream, errText);
         if (retryAfterSec) {
           res.setHeader('Retry-After', String(retryAfterSec));
@@ -2300,10 +2523,10 @@ async function startServer() {
         try {
           errData = JSON.parse(errText);
         } catch {
-          errData = { error: { message: errText || `Upstream returned status ${upstream.status}` } };
+          errData = { error: { message: sanitizePublicErrorMessage(errText) || `Upstream returned status ${upstream.status}` } };
         }
         res.status(upstream.status).json({
-          ...errData,
+          ...(sanitizeErrorPayload(errData) as Record<string, unknown>),
           provider: cfg.provider,
           ...(retryAfterSec ? { retryAfterSec } : {}),
         });

@@ -15,6 +15,7 @@ import {
   FeynmanTurn,
   FeedbackLogEntry,
   FlashcardItem,
+  GeminiArtifactType,
   GenerationTraceEvent,
   KnowledgeEdge,
   KnowledgeEvidence,
@@ -155,7 +156,20 @@ import {
 import {
   buildCanonicalSourceSegments,
   buildProcessingManifest,
+  computeAdaptiveSegmentBudget,
+  fenceUntrustedSourceMaterial,
+  UNTRUSTED_SOURCE_DIRECTIVE,
 } from '../utils/sourceSegmentation';
+import {
+  extractNormalizedUsage,
+  type NormalizedTokenUsage,
+} from '../utils/geminiQuotaTime';
+import { canReusePersistedStudyGuide } from '../utils/artifactCache';
+import {
+  mapUnifiedEvaluationToStudyGuideAuditSummary,
+  runTargetedStudyGuideRepair,
+  runUnifiedQualityEvaluation,
+} from '../utils/unifiedQualityEvaluator';
 import { resolveQuestionConceptMapping } from '../utils/questionReconciliation';
 import { computeMaterialFingerprint } from '../utils/storage';
 import {
@@ -168,15 +182,18 @@ import {
 } from '../utils/aiProvider';
 import {
   classifyGeminiRateLimit,
-  estimateMessageTokens,
+  estimateInputTokensOnly,
   GEMINI_MODEL_QUOTAS,
   GEMINI_PRIORITY_MODELS,
   GeminiTaskTier,
   getGeminiBucketSnapshot,
+  markProjectModelUnavailable,
   planGeminiAttempts,
   recordGeminiBucketFailure,
   recordGeminiBucketSuccess,
+  recordGeminiRequestTrace,
   reserveGeminiBucket,
+  resolveSlotProjectIdentity,
 } from '../utils/geminiSmartRouter';
 import { detectCustomApiFormat, normalizeCustomBaseUrl } from '../utils/customProvider';
 import {
@@ -328,6 +345,9 @@ interface FailoverCallOptions {
   preferLightweightFallback?: boolean;
   agentRole?: AgentRoleId6;
   taskTier?: GeminiTaskTier;
+  operationId?: string;
+  artifactType?: GeminiArtifactType;
+  maxAttempts?: number;
   messages: ChatMessagePayload[];
   temperature?: number;
   maxTokens?: number;
@@ -356,6 +376,24 @@ export interface CoarenaCallResult {
   usedSlotIndex: number;
   modelId: string;
   latencyMs: number;
+  usage?: NormalizedTokenUsage;
+}
+
+function syncServerQuotaEvent(endpoint: string, payload: Record<string, unknown>): void {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return;
+  try {
+    void fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).catch(() => undefined);
+  } catch {
+    // Best-effort sync; local router remains authoritative in offline/test contexts
+  }
+}
+
+function makeOperationId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
 function isQuotaOrAuthFailure(status: number, errorMsg: string): 'exhausted' | 'invalid' | null {
@@ -522,7 +560,13 @@ async function readSseChatResponse(params: {
   modelId: string;
   signal?: AbortSignal;
   onStreamUpdate?: FailoverCallOptions['onStreamUpdate'];
-}): Promise<{ content: string; reasoning: string; requestId: string; finishReason?: string }> {
+}): Promise<{
+  content: string;
+  reasoning: string;
+  requestId: string;
+  finishReason?: string;
+  usage?: NormalizedTokenUsage;
+}> {
   if (!params.response.body) {
     throw new Error('Streaming response body tidak tersedia.');
   }
@@ -536,6 +580,8 @@ async function readSseChatResponse(params: {
   let reasoning = '';
   let requestId = '';
   let finishReason: string | undefined;
+  let usage: NormalizedTokenUsage | undefined;
+  let currentEventName = '';
   let lastNotifyAt = 0;
 
   const onAbort = () => {
@@ -569,16 +615,34 @@ async function readSseChatResponse(params: {
 
       for (const rawLine of lines) {
         const line = rawLine.trim();
-        if (!line || line.startsWith(':') || line.startsWith('event:')) continue;
+        if (!line) {
+          currentEventName = '';
+          continue;
+        }
+        if (line.startsWith(':')) continue;
+        if (line.startsWith('event:')) {
+          currentEventName = line.slice(6).trim();
+          continue;
+        }
         if (!line.startsWith('data:')) continue;
         const payloadStr = line.slice(5).trim();
         if (!payloadStr || payloadStr === '[DONE]') continue;
+
+        if (currentEventName === 'usage') {
+          try {
+            usage = extractNormalizedUsage(JSON.parse(payloadStr));
+          } catch {
+            // Ignore malformed usage frame
+          }
+          continue;
+        }
 
         try {
           const parsed = JSON.parse(payloadStr) as {
             coarenaRequestId?: string;
             id?: string;
             message?: string;
+            usage?: unknown;
             error?: { message?: string };
             choices?: Array<{
               finish_reason?: string | null;
@@ -597,6 +661,9 @@ async function readSseChatResponse(params: {
 
           if (parsed.error?.message) {
             throw new Error(parsed.error.message);
+          }
+          if (parsed.usage) {
+            usage = extractNormalizedUsage(parsed.usage);
           }
           if (parsed.coarenaRequestId && !requestId) {
             requestId = parsed.coarenaRequestId;
@@ -633,7 +700,7 @@ async function readSseChatResponse(params: {
 
     throwIfAborted(params.signal);
     notifyIfReady(true);
-    return { content, reasoning, requestId, finishReason };
+    return { content, reasoning, requestId, finishReason, usage };
   } finally {
     params.signal?.removeEventListener('abort', onAbort);
   }
@@ -649,6 +716,9 @@ export async function callCoarenaWithFailover({
   preferLightweightFallback = false,
   agentRole,
   taskTier,
+  operationId,
+  artifactType = 'other',
+  maxAttempts,
   messages,
   temperature = 0.7,
   maxTokens = 2600,
@@ -664,6 +734,7 @@ export async function callCoarenaWithFailover({
   onActiveSlotChange,
   onRotationNotice,
 }: FailoverCallOptions): Promise<CoarenaCallResult> {
+  const effectiveOperationId = operationId || makeOperationId(artifactType);
   throwIfAborted(signal);
 
   const refreshedSlots = refreshCooledDownSlots(slots);
@@ -738,7 +809,7 @@ export async function callCoarenaWithFailover({
   const allCustomSlots = ordered.every((s) => resolveSlotProvider(s) === 'custom');
   const hasGeminiSlot = ordered.some((s) => resolveSlotProvider(s) === 'gemini');
   const allGeminiSlots = ordered.every((s) => resolveSlotProvider(s) === 'gemini');
-  const estimatedGeminiTokens = hasGeminiSlot ? estimateMessageTokens(messages, maxTokens) : 0;
+  const estimatedGeminiTokens = hasGeminiSlot ? estimateInputTokensOnly(messages) : 0;
   let modelChain = allCustomSlots ? [model] : baseChain;
   if (hasGroqSlot && modelChain.length < eligibleGroqModels.length) {
     modelChain = [...modelChain, ...eligibleGroqModels.slice(modelChain.length)];
@@ -798,6 +869,7 @@ export async function callCoarenaWithFailover({
         preferLightweight: preferLightweightFallback,
         explicitModelOverride: !agentRole && !taskTier && explicitUserGemini ? explicitUserGemini : undefined,
         estimatedTokens: estimatedGeminiTokens,
+        maxAttempts,
       });
       geminiRetryWaitMs = plan.soonestRetryMs;
       geminiAllDailyExhausted = plan.allDailyExhausted;
@@ -977,11 +1049,20 @@ export async function callCoarenaWithFailover({
         continue;
       }
 
-      // Synchronous Gemini per-(slot, model) RPM/TPM/RPD lease + single-flight half-open probe guard
+      // Synchronous Gemini project-aware RPM/TPM/RPD lease + single-flight half-open probe guard
       const geminiLease =
         provider === 'gemini'
           ? reserveGeminiBucket(candidate, effectiveModel, estimatedGeminiTokens)
-          : { ok: true as const, isProbe: false, release: () => {} };
+          : {
+              ok: true as const,
+              leaseId: '',
+              bucketKey: '',
+              projectId: '',
+              isProbe: false,
+              markDispatched: () => {},
+              settle: () => {},
+              release: () => {},
+            };
       if (!geminiLease.ok) {
         rateLease.release();
         if (
@@ -993,6 +1074,76 @@ export async function callCoarenaWithFailover({
         continue;
       }
       anyUpstreamAttempt = true;
+
+      const slotProjectId =
+        provider === 'gemini'
+          ? geminiLease.projectId || resolveSlotProjectIdentity(candidate).projectId
+          : provider;
+      const attemptNumber = waitRound * Math.max(1, plannedAttempts.length) + pIdx + 1;
+      let leaseDispatched = false;
+      let leaseSettled = false;
+
+      const finalizeGeminiTrace = (params: {
+        outcome: 'success' | 'failed' | 'aborted_before_dispatch' | 'aborted_after_dispatch' | 'uncertain';
+        latencyMs: number;
+        usage?: NormalizedTokenUsage;
+        httpStatus?: number;
+        retryReason?: string;
+        requestId?: string;
+        cooldownMs?: number;
+        dailyExhausted?: boolean;
+        errorMsg?: string;
+      }) => {
+        if (provider !== 'gemini') return;
+        if (!leaseSettled) {
+          geminiLease.settle(params.outcome, params.usage);
+          leaseSettled = true;
+        }
+        const traceUsage =
+          params.usage ?? extractNormalizedUsage(undefined, estimatedGeminiTokens);
+        const traceStatus =
+          params.outcome === 'aborted_before_dispatch' || params.outcome === 'aborted_after_dispatch'
+            ? 'aborted'
+            : params.outcome;
+        recordGeminiRequestTrace({
+          operationId: effectiveOperationId,
+          requestId: params.requestId || geminiLease.leaseId || makeTraceId('req'),
+          artifactType,
+          projectId: slotProjectId,
+          slotIndex: candidate.slotIndex,
+          modelId: effectiveModel,
+          attemptNumber,
+          startedAt,
+          latencyMs: params.latencyMs,
+          status: traceStatus,
+          tokenUsage: traceUsage,
+          retryReason: params.retryReason,
+          httpStatus: params.httpStatus,
+        });
+        syncServerQuotaEvent('/api/gemini/quota/settle', {
+          bucketKey: geminiLease.bucketKey,
+          projectId: slotProjectId,
+          modelId: effectiveModel,
+          leaseId: geminiLease.leaseId,
+          outcome: params.outcome,
+          usage: params.usage,
+          inputEstimated: estimatedGeminiTokens,
+          cooldownMs: params.cooldownMs,
+          dailyExhausted: params.dailyExhausted,
+          errorMsg: params.errorMsg,
+          trace: {
+            operationId: effectiveOperationId,
+            requestId: params.requestId || geminiLease.leaseId,
+            artifactType,
+            slotIndex: candidate.slotIndex,
+            attemptNumber,
+            startedAt,
+            latencyMs: params.latencyMs,
+            retryReason: params.retryReason,
+            httpStatus: params.httpStatus,
+          },
+        });
+      };
 
       coordinator.acquireSlot(candidate.slotIndex);
       onActiveSlotChange(candidate.slotIndex);
@@ -1028,6 +1179,18 @@ export async function callCoarenaWithFailover({
           reqReasoningMode?: ReasoningControlMode
         ) => {
           const endpoint = reqStream ? '/api/coarena/chat/stream' : '/api/coarena/chat';
+          if (provider === 'gemini' && !leaseDispatched) {
+            throwIfAborted(signal);
+            leaseDispatched = true;
+            geminiLease.markDispatched();
+            syncServerQuotaEvent('/api/gemini/quota/dispatch', {
+              bucketKey: geminiLease.bucketKey,
+              projectId: slotProjectId,
+              modelId: effectiveModel,
+              leaseId: geminiLease.leaseId,
+              inputEstimated: estimatedGeminiTokens,
+            });
+          }
           const response = await fetch(endpoint, {
             method: 'POST',
             signal,
@@ -1105,6 +1268,15 @@ export async function callCoarenaWithFailover({
               ok: false,
               latencyMs: totalLatency,
             });
+            finalizeGeminiTrace({
+              outcome: 'failed',
+              latencyMs: totalLatency,
+              usage: sseRes.usage,
+              httpStatus: response.status,
+              retryReason: 'empty_stream_response',
+              requestId: sseRes.requestId,
+              errorMsg: lastErrorMessage,
+            });
             coordinator.releaseSlot(candidate.slotIndex);
             continue;
           }
@@ -1118,6 +1290,13 @@ export async function callCoarenaWithFailover({
           });
           if (provider === 'gemini') {
             recordGeminiBucketSuccess(candidate, effectiveModel);
+            finalizeGeminiTrace({
+              outcome: 'success',
+              latencyMs: totalLatency,
+              usage: sseRes.usage,
+              httpStatus: response.status,
+              requestId: sseRes.requestId,
+            });
           }
 
           coordinator.mutateSlot(candidate.slotIndex, (s) => ({
@@ -1137,6 +1316,7 @@ export async function callCoarenaWithFailover({
             usedSlotIndex: candidate.slotIndex,
             modelId: effectiveModel,
             latencyMs: totalLatency,
+            usage: sseRes.usage,
           };
         }
 
@@ -1150,6 +1330,7 @@ export async function callCoarenaWithFailover({
             };
             finish_reason?: string;
           }>;
+          usage?: unknown;
           coarenaRequestId?: string;
           id?: string;
           retryAfterSec?: number;
@@ -1202,6 +1383,7 @@ export async function callCoarenaWithFailover({
 
           const finalLatency = Date.now() - startedAt;
 
+          const finalUsage = data?.usage ? extractNormalizedUsage(data.usage, estimatedGeminiTokens) : undefined;
           if (typeof content !== 'string' || !content.trim()) {
             lastErrorMessage =
               finishReason === 'length'
@@ -1212,6 +1394,15 @@ export async function callCoarenaWithFailover({
               modelId: effectiveModel,
               ok: false,
               latencyMs: finalLatency,
+            });
+            finalizeGeminiTrace({
+              outcome: 'failed',
+              latencyMs: finalLatency,
+              usage: finalUsage,
+              httpStatus: response.status,
+              retryReason: 'empty_json_response',
+              requestId: data?.coarenaRequestId || data?.id || '',
+              errorMsg: lastErrorMessage,
             });
             coordinator.releaseSlot(candidate.slotIndex);
             if (pIdx < plannedAttempts.length - 1) {
@@ -1240,11 +1431,17 @@ export async function callCoarenaWithFailover({
             ok: true,
             latencyMs: finalLatency,
           });
+          const requestId = data?.coarenaRequestId || data?.id || '';
           if (provider === 'gemini') {
             recordGeminiBucketSuccess(candidate, effectiveModel);
+            finalizeGeminiTrace({
+              outcome: 'success',
+              latencyMs: finalLatency,
+              usage: finalUsage,
+              httpStatus: response.status,
+              requestId,
+            });
           }
-
-          const requestId = data?.coarenaRequestId || data?.id || '';
 
           coordinator.mutateSlot(candidate.slotIndex, (s) => ({
             ...s,
@@ -1263,6 +1460,7 @@ export async function callCoarenaWithFailover({
             usedSlotIndex: candidate.slotIndex,
             modelId: effectiveModel,
             latencyMs: finalLatency,
+            usage: finalUsage,
           };
         }
 
@@ -1296,6 +1494,13 @@ export async function callCoarenaWithFailover({
           detail: errMsg.slice(0, 220),
           latencyMs,
         });
+
+        if (
+          provider === 'gemini' &&
+          (response.status === 404 || /model\s+not\s+found|is\s+not\s+supported/i.test(errMsg))
+        ) {
+          markProjectModelUnavailable(candidate, effectiveModel, errMsg);
+        }
 
         if (failureKind) {
           const defaultCooldown =
@@ -1334,13 +1539,22 @@ export async function callCoarenaWithFailover({
                   ? headerRetryAfter
                   : undefined,
             });
+            finalizeGeminiTrace({
+              outcome: 'failed',
+              latencyMs,
+              httpStatus: response.status,
+              retryReason: gemKind,
+              cooldownMs: gemRes.cooldownMs < Infinity ? gemRes.cooldownMs : undefined,
+              dailyExhausted: gemKind === 'rpd',
+              errorMsg: errMsg,
+            });
             if (gemRes.cooldownMs > 0 && gemRes.cooldownMs < Infinity) {
               setSlotModelCooldown(candidate.slotIndex, effectiveModel, gemRes.cooldownMs);
               if (geminiRetryWaitMs === null || gemRes.cooldownMs < geminiRetryWaitMs) {
                 geminiRetryWaitMs = gemRes.cooldownMs;
               }
             }
-            // Only lock out the entire Gemini account when ALL 3 independent model buckets are cooling/daily-exhausted
+            // Only lock out the entire Gemini account when ALL model buckets are cooling/daily-exhausted
             const hasFreshGeminiModelOnSameAccount = GEMINI_PRIORITY_MODELS.some((mId) => {
               const snap = getGeminiBucketSnapshot(candidate, mId);
               return snap.state === 'closed' || snap.state === 'half_open';
@@ -1350,6 +1564,14 @@ export async function callCoarenaWithFailover({
               markEntireSlotExhausted && gemRes.cooldownMs < Infinity
                 ? Date.now() + gemRes.cooldownMs
                 : undefined;
+          } else if (provider === 'gemini') {
+            finalizeGeminiTrace({
+              outcome: 'failed',
+              latencyMs,
+              httpStatus: response.status,
+              retryReason: failureKind,
+              errorMsg: errMsg,
+            });
           }
 
           coordinator.mutateSlot(candidate.slotIndex, (s) => ({
@@ -1384,6 +1606,15 @@ export async function callCoarenaWithFailover({
           continue;
         }
 
+        if (provider === 'gemini') {
+          finalizeGeminiTrace({
+            outcome: 'failed',
+            latencyMs,
+            httpStatus: response.status,
+            retryReason: `http_${response.status}`,
+            errorMsg: errMsg,
+          });
+        }
         coordinator.releaseSlot(candidate.slotIndex);
 
         // Model-specific 400/404/422 error -> rotate slot / next planned model
@@ -1395,13 +1626,19 @@ export async function callCoarenaWithFailover({
           continue;
         }
       } catch (err) {
+        const latencyMs = Date.now() - startedAt;
         if (isAbortError(err, signal)) {
+          finalizeGeminiTrace({
+            outcome: leaseDispatched ? 'aborted_after_dispatch' : 'aborted_before_dispatch',
+            latencyMs,
+            retryReason: leaseDispatched ? 'aborted_after_dispatch' : 'aborted_before_dispatch',
+          });
           coordinator.releaseSlot(candidate.slotIndex);
           throw err instanceof Error && err.name === 'AbortError' ? err : createAbortError();
         }
 
-        const latencyMs = Date.now() - startedAt;
         const msg = err instanceof Error ? err.message : 'Network error';
+        const isTimeout = /timeout|timed out|504/i.test(msg);
         lastErrorMessage = msg;
 
         recordSlotModelCall({
@@ -1412,6 +1649,12 @@ export async function callCoarenaWithFailover({
         });
 
         if (msg.includes('mengembalikan halaman HTML bukan JSON')) {
+          finalizeGeminiTrace({
+            outcome: 'failed',
+            latencyMs,
+            retryReason: 'html_backend_error',
+            errorMsg: msg,
+          });
           coordinator.releaseSlot(candidate.slotIndex);
           throw err instanceof Error ? err : new Error(msg);
         }
@@ -1423,6 +1666,13 @@ export async function callCoarenaWithFailover({
             slot: candidate,
             modelId: effectiveModel,
             kind: 'transient',
+            errorMsg: msg,
+          });
+          finalizeGeminiTrace({
+            outcome: leaseDispatched && isTimeout ? 'uncertain' : 'failed',
+            latencyMs,
+            retryReason: leaseDispatched && isTimeout ? 'timeout_after_dispatch' : 'network_error',
+            cooldownMs: gemRes.cooldownMs < Infinity ? gemRes.cooldownMs : undefined,
             errorMsg: msg,
           });
           const hasFreshGeminiModel = GEMINI_PRIORITY_MODELS.some((mId) => {
@@ -4992,7 +5242,8 @@ async function generateStudyGuideChunkResilient(params: {
       params.segmentText.slice(0, 1800)
     );
 
-  const systemPrompt = `You are Agent 1: Textbook Author & Syllabus Architect for TheaLearn.
+  const systemPrompt = `${UNTRUSTED_SOURCE_DIRECTIVE}
+You are Agent 1: Textbook Author & Syllabus Architect for TheaLearn.
 ${buildLanguageInstruction(params.language)}
 CRITICAL ANTI-OVERSIMPLIFICATION MANDATE:
 - NEVER compress complex mechanisms, proofs, legal/medical/scientific boundary conditions, or multi-step derivations into vague 2-sentence summaries.
@@ -5033,6 +5284,7 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
     allowModelFallback: false,
     preferLightweightFallback: false,
     agentRole: 'architect',
+    artifactType: 'study_guide',
     temperature: 0.3,
     maxTokens: params.leanMode ? 6500 : 10000,
     useJsonMode: true,
@@ -5049,7 +5301,10 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
         role: 'user',
         content: `Write deep, non-oversimplified Study Guide sections from Segment ${
           params.segmentIndex + 1
-        }/${params.totalSegments}:${kgBlueprint}\n\n${params.segmentText}`,
+        }/${params.totalSegments}:${kgBlueprint}\n\n${fenceUntrustedSourceMaterial(
+          params.segmentText,
+          `study_guide_segment_${params.segmentIndex + 1}`
+        )}`,
       },
     ],
     onSlotsChange: params.onSlotsChange,
@@ -5133,6 +5388,8 @@ export async function generateStudyGuide(params: {
   slotModelOverrides?: SlotModelOverrides;
   availableModels?: CoarenaModel[];
   signal?: AbortSignal;
+  forceRegenerate?: boolean;
+  useLegacyCouncil?: boolean;
   onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
@@ -5142,9 +5399,33 @@ export async function generateStudyGuide(params: {
   onLiveThinking?: (text: string) => void;
 }): Promise<StudyGuideData> {
   throwIfAborted(params.signal);
+  const currentMaterialFp = computeMaterialFingerprint(params.studySet);
+  if (
+    !params.forceRegenerate &&
+    params.studySet.studyGuide &&
+    canReusePersistedStudyGuide({
+      studyGuide: params.studySet.studyGuide,
+      liveMaterialFingerprint: currentMaterialFp,
+      knowledgeGraph: params.studySet.knowledgeGraph,
+    })
+  ) {
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'complete',
+      artifactType: 'study_guide',
+      title: 'Study Guide diambil dari cache artefak valid (0 panggilan AI)',
+    });
+    return params.studySet.studyGuide;
+  }
+
+  const sgBudget = computeAdaptiveSegmentBudget(params.studySet, {
+    batchTokenBudget: 9000,
+    multiSegmentMaxChars: 18000,
+  });
   const canonicalSegments: CanonicalSourceSegment[] = buildCanonicalSourceSegments(params.studySet, {
-    maxCharsPerSegment: 9200,
-    overlapChars: 350,
+    maxCharsPerSegment: sgBudget.maxCharsPerSegment,
+    overlapChars: sgBudget.overlapChars,
     includeGlobalOutline: true,
   });
   let segments = canonicalSegments.map((s) => s.promptText);
@@ -5450,88 +5731,230 @@ export async function generateStudyGuide(params: {
   );
 
   throwIfAborted(params.signal);
-  // Check & Balance Council: Agent 2 (Depth Critic) + Agent 3 (Pedagogy Critic) -> Conditional Agent 4 (Chief Editor Reconciler)
-  const councilResult = await runStudyGuideAuditCouncil({
-    overview: initialOverview,
-    conceptConnections: dedupedConnections.length > 0 ? dedupedConnections : undefined,
-    sections: allSections,
-    sourceSegments: segments,
-    knowledgeGraph: params.studySet.knowledgeGraph,
-    language: params.studySet.language,
-    authorSlot: lastUsedSlot,
-    authorModel: lastModelId,
-    depthCriticSlot: depthCriticSlotIdx,
-    depthCriticModel: resolveModelForSlot(depthCriticSlotIdx, params.model, params.slotModelOverrides),
-    pedagogyCriticSlot: pedagogyCriticSlotIdx,
-    pedagogyCriticModel: resolveModelForSlot(
-      pedagogyCriticSlotIdx,
-      params.model,
-      params.slotModelOverrides
-    ),
-    reconcilerSlot: reconcilerSlotIdx,
-    reconcilerModel: resolveModelForSlot(
-      reconcilerSlotIdx,
-      params.model,
-      params.slotModelOverrides
-    ),
-    onProgress: params.onProgress,
-    onTraceEvent: params.onTraceEvent,
-    callAgent: async ({ role, preferredSlot, systemPrompt, userPrompt, maxTokens, temperature }) => {
+  const sgOpId = makeOperationId('sg_eval');
+  let councilResult: {
+    overview: string;
+    conceptConnections?: string[];
+    sections: StudyGuideSection[];
+    auditSummary: StudyGuideData['auditSummary'];
+  };
+
+  if (params.useLegacyCouncil) {
+    councilResult = await runStudyGuideAuditCouncil({
+      overview: initialOverview,
+      conceptConnections: dedupedConnections.length > 0 ? dedupedConnections : undefined,
+      sections: allSections,
+      sourceSegments: segments,
+      knowledgeGraph: params.studySet.knowledgeGraph,
+      language: params.studySet.language,
+      authorSlot: lastUsedSlot,
+      authorModel: lastModelId,
+      depthCriticSlot: depthCriticSlotIdx,
+      depthCriticModel: resolveModelForSlot(depthCriticSlotIdx, params.model, params.slotModelOverrides),
+      pedagogyCriticSlot: pedagogyCriticSlotIdx,
+      pedagogyCriticModel: resolveModelForSlot(
+        pedagogyCriticSlotIdx,
+        params.model,
+        params.slotModelOverrides
+      ),
+      reconcilerSlot: reconcilerSlotIdx,
+      reconcilerModel: resolveModelForSlot(
+        reconcilerSlotIdx,
+        params.model,
+        params.slotModelOverrides
+      ),
+      onProgress: params.onProgress,
+      onTraceEvent: params.onTraceEvent,
+      callAgent: async ({ role, preferredSlot, systemPrompt, userPrompt, maxTokens, temperature }) => {
+        throwIfAborted(params.signal);
+        const roleLabel =
+          role === 'depth_critic'
+            ? 'Kritikus Kedalaman'
+            : role === 'pedagogy_critic'
+            ? 'Kritikus Pedagogi'
+            : 'Editor Utama Study Guide';
+        const callRes = await callCoarenaWithFailover({
+          slots: coordinator.getSlots(),
+          activeSlotIndex: preferredSlot,
+          model: params.model,
+          slotModelOverrides: params.slotModelOverrides,
+          availableModels: params.availableModels,
+          allowModelFallback: false,
+          preferLightweightFallback: true,
+          operationId: sgOpId,
+          artifactType: role === 'chief_editor' ? 'repair' : 'audit',
+          taskTier: role === 'chief_editor' || role === 'depth_critic' ? 'high' : 'medium',
+          temperature,
+          maxTokens: Math.max(maxTokens, 4800),
+          useJsonMode: true,
+          reasoningMode: role === 'chief_editor' ? 'low' : 'disabled',
+          stream: true,
+          signal: params.signal,
+          onSlotMutate: params.onSlotMutate,
+          _slotCoordinator: coordinator,
+          onStreamUpdate: (evt) => {
+            if (!params.onLiveThinking) return;
+            if (evt.thinkingText) {
+              params.onLiveThinking(
+                `[${roleLabel} · Slot ${evt.slotIndex} · ${evt.modelId}]\n${evt.thinkingText}`
+              );
+            } else if (evt.contentPreview) {
+              params.onLiveThinking(
+                `[${roleLabel} · Slot ${evt.slotIndex}]\n${evt.contentPreview}`
+              );
+            }
+          },
+          onTraceEvent: params.onTraceEvent,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          onSlotsChange: syncSlots,
+          onActiveSlotChange: keepPrimarySlot,
+          onRotationNotice: params.onRotationNotice,
+        });
+
+        return {
+          content: callRes.content,
+          thinking: callRes.thinking,
+          usedSlotIndex: callRes.usedSlotIndex,
+          modelId: callRes.modelId,
+          latencyMs: callRes.latencyMs,
+        };
+      },
+    });
+  } else {
+    // Optimized P1 flow: 1 Unified Quality Evaluation + conditional bounded Targeted Repair
+    params.onProgress?.('Evaluasi Kualitas Terpadu (KG + Study Guide + Konsistensi)...');
+    const unifiedCallAgent = async (req: {
+      role: 'unified_evaluator' | 'targeted_repair';
+      systemPrompt: string;
+      userPrompt: string;
+      maxTokens: number;
+      temperature: number;
+    }) => {
       throwIfAborted(params.signal);
-      const roleLabel =
-        role === 'depth_critic'
-          ? 'Kritikus Kedalaman'
-          : role === 'pedagogy_critic'
-          ? 'Kritikus Pedagogi'
-          : 'Editor Utama Study Guide';
+      const isRepair = req.role === 'targeted_repair';
       const callRes = await callCoarenaWithFailover({
         slots: coordinator.getSlots(),
-        activeSlotIndex: preferredSlot,
+        activeSlotIndex: isRepair ? reconcilerSlotIdx : depthCriticSlotIdx,
         model: params.model,
         slotModelOverrides: params.slotModelOverrides,
         availableModels: params.availableModels,
         allowModelFallback: false,
-        preferLightweightFallback: true,
-        taskTier: role === 'chief_editor' || role === 'depth_critic' ? 'high' : 'medium',
-        temperature,
-        maxTokens: Math.max(maxTokens, 4800),
+        preferLightweightFallback: !isRepair,
+        operationId: sgOpId,
+        artifactType: isRepair ? 'repair' : 'audit',
+        taskTier: isRepair ? 'high' : 'medium',
+        temperature: req.temperature,
+        maxTokens: req.maxTokens,
         useJsonMode: true,
-        reasoningMode: role === 'chief_editor' ? 'low' : 'disabled',
+        reasoningMode: 'disabled',
         stream: true,
         signal: params.signal,
         onSlotMutate: params.onSlotMutate,
         _slotCoordinator: coordinator,
-        onStreamUpdate: (evt) => {
-          if (!params.onLiveThinking) return;
-          if (evt.thinkingText) {
-            params.onLiveThinking(
-              `[${roleLabel} · Slot ${evt.slotIndex} · ${evt.modelId}]\n${evt.thinkingText}`
-            );
-          } else if (evt.contentPreview) {
-            params.onLiveThinking(
-              `[${roleLabel} · Slot ${evt.slotIndex}]\n${evt.contentPreview}`
-            );
-          }
-        },
         onTraceEvent: params.onTraceEvent,
         messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
+          { role: 'system', content: req.systemPrompt },
+          { role: 'user', content: req.userPrompt },
         ],
         onSlotsChange: syncSlots,
         onActiveSlotChange: keepPrimarySlot,
         onRotationNotice: params.onRotationNotice,
       });
-
       return {
         content: callRes.content,
-        thinking: callRes.thinking,
         usedSlotIndex: callRes.usedSlotIndex,
         modelId: callRes.modelId,
         latencyMs: callRes.latencyMs,
       };
-    },
-  });
+    };
+
+    const sourceExcerptForEval = segments.join('\n\n').slice(0, 12000);
+    let evalModelId = lastModelId;
+    let evalSlotIndex = depthCriticSlotIdx;
+    let finalSections = allSections;
+    let repairedIndices: number[] = [];
+    let evaluationSummary;
+
+    try {
+      const evalRes = await runUnifiedQualityEvaluation({
+        sourceExcerpt: sourceExcerptForEval,
+        knowledgeGraph: params.studySet.knowledgeGraph,
+        studyGuide: {
+          overview: initialOverview,
+          sections: allSections,
+          conceptConnections: dedupedConnections.length > 0 ? dedupedConnections : undefined,
+        },
+        language: params.studySet.language === 'en' ? 'en' : 'id',
+        callAgent: unifiedCallAgent,
+      });
+      evalModelId = evalRes.modelId;
+      evalSlotIndex = evalRes.usedSlotIndex;
+      evaluationSummary = evalRes.evaluation;
+
+      params.onTraceEvent?.({
+        id: makeTraceId(),
+        timestamp: Date.now(),
+        phase: 'critic_substance',
+        operationId: sgOpId,
+        artifactType: 'audit',
+        slotIndex: evalRes.usedSlotIndex,
+        modelId: evalRes.modelId,
+        latencyMs: evalRes.latencyMs,
+        title: `Evaluator Kualitas Terpadu: ${evalRes.evaluation.overallStatus.toUpperCase()}`,
+        detail: evalRes.evaluation.summary,
+      });
+
+      if (evalRes.evaluation.repairPlan.required && evalRes.evaluation.repairPlan.targetedSectionIndices.length > 0) {
+        params.onProgress?.(
+          `Perbaikan Terarah pada ${evalRes.evaluation.repairPlan.targetedSectionIndices.length} bagian yang ditandai...`
+        );
+        const repairRes = await runTargetedStudyGuideRepair({
+          sections: allSections,
+          repairPlan: evalRes.evaluation.repairPlan,
+          sourceExcerpt: sourceExcerptForEval,
+          language: params.studySet.language === 'en' ? 'en' : 'id',
+          maxRepairAttempts: 1,
+          maxSectionsToRepair: 3,
+          callAgent: unifiedCallAgent,
+        });
+        finalSections = repairRes.sections;
+        repairedIndices = repairRes.repairedIndices;
+      }
+    } catch (evalErr) {
+      if (isAbortError(evalErr, params.signal)) throw evalErr;
+      evaluationSummary = {
+        overallStatus: 'unverified' as const,
+        knowledgeGraph: { status: 'unverified' as const, issues: [] },
+        studyGuide: { status: 'unverified' as const, issues: [] },
+        crossArtifact: { status: 'unverified' as const, issues: [] },
+        repairPlan: {
+          required: false,
+          targetedSections: [],
+          targetedSectionIndices: [],
+          targetedNodeIds: [],
+        },
+        summary: 'Evaluasi kualitas terpadu dilewati karena gangguan sementara (fail-closed: unverified).',
+        evaluatedAt: Date.now(),
+      };
+    }
+
+    councilResult = {
+      overview: initialOverview,
+      conceptConnections: dedupedConnections.length > 0 ? dedupedConnections : undefined,
+      sections: finalSections,
+      auditSummary: mapUnifiedEvaluationToStudyGuideAuditSummary({
+        evaluation: evaluationSummary,
+        repairedIndices,
+        authorSlot: lastUsedSlot,
+        authorModel: lastModelId,
+        evaluatorModelId: evalModelId,
+        evaluatorSlotIndex: evalSlotIndex,
+      }),
+    };
+  }
 
   // Link Study Guide sections explicitly to canonical Knowledge Graph entities when persisted
   const persistedKg =
@@ -5997,6 +6420,7 @@ export async function generateKnowledgeGraph(params: {
   model: string;
   slotModelOverrides?: SlotModelOverrides;
   signal?: AbortSignal;
+  verifyWithLegacyAgents?: boolean;
   onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
@@ -6059,11 +6483,15 @@ export async function generateKnowledgeGraph(params: {
   const auditorSlot = roleMap.editorial_critic.assignedSlotIndex;
 
   try {
+    const kgBudget = computeAdaptiveSegmentBudget(params.studySet, {
+      batchTokenBudget: 9500,
+      multiSegmentMaxChars: 18000,
+    });
     const canonicalSegments: CanonicalSourceSegment[] = buildCanonicalSourceSegments(
       params.studySet,
       {
-        maxCharsPerSegment: 10000,
-        overlapChars: 350,
+        maxCharsPerSegment: kgBudget.maxCharsPerSegment,
+        overlapChars: kgBudget.overlapChars,
         includeGlobalOutline: true,
       }
     );
@@ -6177,6 +6605,7 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           model: params.model,
           slotModelOverrides: params.slotModelOverrides,
           taskTier: 'medium',
+          artifactType: 'knowledge_graph',
           temperature: 0.3,
           maxTokens: segments.length > 1 ? 6500 : 8000,
           useJsonMode: true,
@@ -6186,10 +6615,13 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           onSlotMutate: params.onSlotMutate,
           _slotCoordinator: coordinator,
           messages: [
-            { role: 'system', content: systemPrompt },
+            { role: 'system', content: `${UNTRUSTED_SOURCE_DIRECTIVE}\n${systemPrompt}` },
             {
               role: 'user',
-              content: `${materialCatalog}${existingSeeds}Build the canonical 4-Layer Knowledge Graph from segment ${chunkIndex + 1}/${segments.length}:\n\n${segments[chunkIndex]}`,
+              content: `${materialCatalog}${existingSeeds}Build the canonical 4-Layer Knowledge Graph from segment ${chunkIndex + 1}/${segments.length}:\n\n${fenceUntrustedSourceMaterial(
+                segments[chunkIndex],
+                `kg_segment_${chunkIndex + 1}`
+              )}`,
             },
           ],
           onSlotsChange: params.onSlotsChange,
@@ -6280,223 +6712,170 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
     let validation: { graph: KnowledgeGraphData } = { graph: merged.graph };
     let coverageAudit = merged.graph.coverageAudit!;
 
-    // Dedicated Final Multi-Agent KG Verification before Study Guide begins:
-    // Agent A (Substance & Coverage Verifier) + Agent B (Hierarchy & Prerequisite Verifier)
-    throwIfAborted(params.signal);
-    const nodeSummary = validation.graph.nodes
-      .slice(0, 60)
-      .map(
-        (n) =>
-          `- ${n.id} | "${n.label}" | layer=${n.layer} | stage=${n.stage} | ch="${n.chapterTitle || ''}"`
-      )
-      .join('\n');
-    const edgeSummary = validation.graph.edges
-      .slice(0, 80)
-      .map((e) => `${e.from} -[${e.relationType}]-> ${e.to}`)
-      .join('\n');
-    const outlineSummary = outlines
-      .slice(0, 24)
-      .map((o) => `- ${o.title}${o.keyTerms?.length ? `: ${o.keyTerms.slice(0, 5).join(', ')}` : ''}`)
-      .join('\n');
+    // P1 Orchestration Optimization: by default rely on deterministic integrity + DAG validation
+    // now, and defer semantic quality evaluation to the single Unified Quality Evaluation once Study Guide is ready.
+    // Pass `verifyWithLegacyAgents: true` if standalone dual-agent KG verification is explicitly requested.
+    if (params.verifyWithLegacyAgents) {
+      throwIfAborted(params.signal);
+      const nodeSummary = validation.graph.nodes
+        .slice(0, 60)
+        .map(
+          (n) =>
+            `- ${n.id} | "${n.label}" | layer=${n.layer} | stage=${n.stage} | ch="${n.chapterTitle || ''}"`
+        )
+        .join('\n');
+      const edgeSummary = validation.graph.edges
+        .slice(0, 80)
+        .map((e) => `${e.from} -[${e.relationType}]-> ${e.to}`)
+        .join('\n');
+      const outlineSummary = outlines
+        .slice(0, 24)
+        .map((o) => `- ${o.title}${o.keyTerms?.length ? `: ${o.keyTerms.slice(0, 5).join(', ')}` : ''}`)
+        .join('\n');
 
-    params.onProgress?.(
-      'Verifikasi Terakhir Knowledge Graph oleh 2 Agen Independen (Substansi Cakupan & Prasyarat DAG)...'
-    );
-
-    const [substanceVerifyRes, structureVerifyRes] = await Promise.allSettled([
-      // Agent Verifikator 1: Completeness, Substance & Evidence Grounding
-      callCoarenaWithFailover({
-        slots: coordinator.getSlots(),
-        activeSlotIndex: substanceVerifierSlot,
-        model: params.model,
-        slotModelOverrides: params.slotModelOverrides,
-        taskTier: 'medium',
-        temperature: 0.2,
-        maxTokens: 3600,
-        useJsonMode: true,
-        reasoningMode: 'disabled',
-        stream: true,
-        signal: params.signal,
-        onSlotMutate: params.onSlotMutate,
-        _slotCoordinator: coordinator,
-        messages: [
-          {
-            role: 'system',
-            content: `You are Knowledge Graph Agent Verifier A (Substance & Coverage Auditor).
-${buildLanguageInstruction(params.studySet.language)}
-Your interest is COMPLETE & ACCURATE domain coverage across the full source material before Study Guide writing starts.
-Inspect the candidate Knowledge Graph against the chapter outlines and source text.
-Return ONLY valid JSON with missing essential concepts, definitions/formulas evidence, or linking edges (leave arrays empty if complete):
-{
-  "verdict": "approved" | "patched",
-  "notes": "1-sentence verification finding",
-  "nodes": [{ "id": "kg_c_...", "label": "...", "canonicalName": "...", "layer": "hierarchy|conceptual|learning_dependency", "entityType": "concept|chapter|formula|principle", "summary": "...", "chapterTitle": "...", "stage": 1, "keywords": ["..."], "extractionMethod": "direct", "confidence": 0.9 }],
-  "edges": [{ "from": "existing_or_new_id", "to": "existing_or_new_id", "relationType": "PART_OF|PREREQUISITE_OF|CAUSES|APPLIED_IN|EXPLAINS|EXAMPLE_OF", "layer": "hierarchy|conceptual|learning_dependency", "label": "..." }],
-  "evidence": [{ "id": "ev_ver_1", "kind": "definition|formula|principle|example", "title": "...", "content": "...", "relatedConceptIds": ["..."] }]
-}`,
-          },
-          {
-            role: 'user',
-            content: `Document Outlines:\n${outlineSummary || '(none)'}\n\nExisting Nodes (${validation.graph.nodes.length}):\n${nodeSummary}\n\nCoverage Audit Flags:\nMissing concepts: ${coverageAudit.missingConceptsDetected.join(', ') || 'none'}\nIsolated nodes: ${coverageAudit.missingRelationshipsDetected.join(', ') || 'none'}\n\nBroad Source Excerpt:\n${context.slice(0, 12000)}`,
-          },
-        ],
-        onSlotsChange: params.onSlotsChange,
-        onActiveSlotChange: params.onActiveSlotChange,
-        onRotationNotice: params.onRotationNotice,
-      }),
-      // Agent Verifikator 2: Pedagogical Hierarchy & Prerequisite DAG Integrity
-      callCoarenaWithFailover({
-        slots: coordinator.getSlots(),
-        activeSlotIndex: structureVerifierSlot,
-        model: params.model,
-        slotModelOverrides: params.slotModelOverrides,
-        taskTier: 'medium',
-        temperature: 0.2,
-        maxTokens: 3000,
-        useJsonMode: true,
-        reasoningMode: 'disabled',
-        stream: true,
-        signal: params.signal,
-        onSlotMutate: params.onSlotMutate,
-        _slotCoordinator: coordinator,
-        messages: [
-          {
-            role: 'system',
-            content: `You are Knowledge Graph Agent Verifier B (Hierarchy & Learning-Dependency Auditor).
-${buildLanguageInstruction(params.studySet.language)}
-Your interest is PEDAGOGICAL STRUCTURE & DAG INTEGRITY so downstream Study Guide writers follow a logical prerequisite progression.
-Check for isolated nodes, missing PREREQUISITE_OF / DEPENDS_ON / PART_OF / DERIVED_FROM bridges across chapters, and stage ordering.
-Return ONLY valid JSON (never create prerequisite cycles; leave arrays empty if structure is solid):
-{
-  "verdict": "approved" | "patched",
-  "notes": "1-sentence structural finding",
-  "nodes": [],
-  "edges": [{ "from": "existing_id", "to": "existing_id", "relationType": "PREREQUISITE_OF|DEPENDS_ON|PART_OF|DERIVED_FROM|APPLIED_IN", "layer": "learning_dependency|hierarchy|conceptual", "label": "...", "pedagogicalWeight": 4 }]
-}`,
-          },
-          {
-            role: 'user',
-            content: `Existing Nodes:\n${nodeSummary}\n\nExisting Edges (${validation.graph.edges.length}):\n${edgeSummary || '(none)'}\n\nIsolated/Unlinked Flags:\n${coverageAudit.missingRelationshipsDetected.join('\n') || 'none'}`,
-          },
-        ],
-        onSlotsChange: params.onSlotsChange,
-        onActiveSlotChange: params.onActiveSlotChange,
-        onRotationNotice: params.onRotationNotice,
-      }),
-    ]);
-
-    if (
-      (substanceVerifyRes.status === 'rejected' && isAbortError(substanceVerifyRes.reason, params.signal)) ||
-      (structureVerifyRes.status === 'rejected' && isAbortError(structureVerifyRes.reason, params.signal))
-    ) {
-      throw new DOMException('Aborted', 'AbortError');
-    }
-
-    const patchNodes: KnowledgeNode[] = [];
-    const patchEdges: KnowledgeEdge[] = [];
-    const patchEvidence: KnowledgeEvidence[] = [];
-    const verifierNotes: string[] = [];
-
-    if (substanceVerifyRes.status === 'fulfilled') {
-      try {
-        const parsedA = parseJsonResilient<
-          Partial<KnowledgeGraphData> & { verdict?: string; notes?: string }
-        >(substanceVerifyRes.value.content);
-        const nA = Array.isArray(parsedA.nodes) ? parsedA.nodes : [];
-        const eA = Array.isArray(parsedA.edges) ? parsedA.edges : [];
-        const evA = Array.isArray(parsedA.evidence) ? parsedA.evidence : [];
-        patchNodes.push(...nA);
-        patchEdges.push(...eA);
-        patchEvidence.push(...evA);
-        const summaryA =
-          parsedA.notes ||
-          (nA.length > 0 || evA.length > 0
-            ? `Menambahkan ${nA.length} simpul & ${evA.length} bukti subtansi.`
-            : 'Cakupan konsep dan substansi dasar disetujui.');
-        verifierNotes.push(`Verifikator Substansi: ${summaryA}`);
-        params.onTraceEvent?.({
-          id: makeTraceId(),
-          timestamp: Date.now(),
-          phase: 'critic_substance',
-          agentRole: 'substance_critic',
-          slotIndex: substanceVerifierSlot,
-          modelId: substanceVerifyRes.value.modelId,
-          title: `Verifikator KG · Substansi & Cakupan (${(parsedA.verdict || 'approved').toUpperCase()})`,
-          detail: summaryA,
-        });
-      } catch {
-        // Ignore parse failures cleanly
-      }
-    }
-
-    if (structureVerifyRes.status === 'fulfilled') {
-      try {
-        const parsedB = parseJsonResilient<
-          Partial<KnowledgeGraphData> & { verdict?: string; notes?: string }
-        >(structureVerifyRes.value.content);
-        const nB = Array.isArray(parsedB.nodes) ? parsedB.nodes : [];
-        const eB = Array.isArray(parsedB.edges) ? parsedB.edges : [];
-        patchNodes.push(...nB);
-        patchEdges.push(...eB);
-        const summaryB =
-          parsedB.notes ||
-          (eB.length > 0
-            ? `Menghubungkan ${eB.length} relasi prasyarat & hierarki.`
-            : 'Struktur hierarki & DAG prasyarat disetujui.');
-        verifierNotes.push(`Verifikator Struktur DAG: ${summaryB}`);
-        params.onTraceEvent?.({
-          id: makeTraceId(),
-          timestamp: Date.now(),
-          phase: 'critic_editorial',
-          agentRole: 'psychometric_critic',
-          slotIndex: structureVerifierSlot,
-          modelId: structureVerifyRes.value.modelId,
-          title: `Verifikator KG · Hierarki & Prasyarat (${(parsedB.verdict || 'approved').toUpperCase()})`,
-          detail: summaryB,
-        });
-      } catch {
-        // Ignore parse failures cleanly
-      }
-    }
-
-    if (patchNodes.length > 0 || patchEdges.length > 0 || patchEvidence.length > 0) {
-      validation = validateKnowledgeGraphIntegrity(
-        {
-          ...validation.graph,
-          nodes: [...validation.graph.nodes, ...patchNodes],
-          edges: [...validation.graph.edges, ...patchEdges],
-          evidence: [...validation.graph.evidence, ...patchEvidence],
-          hierarchyOutlines,
-          schemaVersion: KG_SCHEMA_VERSION,
-          sourceFingerprint: currentFingerprint,
-          version: validation.graph.version,
-          pipelineStage: 'reconciled',
-        },
-        {
-          validMaterialIds: materials.map((m) => m.id),
-          materials,
-        }
+      params.onProgress?.(
+        'Verifikasi Terakhir Knowledge Graph oleh 2 Agen Independen (Substansi Cakupan & Prasyarat DAG)...'
       );
-      const postAudit = auditKnowledgeGraphCoverage(validation.graph, outlines, context);
-      postAudit.sourceChunksProcessed = coverageAudit.sourceChunksProcessed;
-      postAudit.sourceChunksExtracted = coverageAudit.sourceChunksExtracted;
-      postAudit.unresolvedChunksCount = coverageAudit.unresolvedChunksCount;
-      postAudit.unresolvedConceptMatches = coverageAudit.unresolvedConceptMatches;
-      postAudit.reconciledIssues = [
-        `Verifikasi Multi-Agen menambahkan ${patchNodes.length} simpul, ${patchEdges.length} relasi, dan ${patchEvidence.length} bukti.`,
-        ...verifierNotes,
-      ];
-      if ((postAudit.unresolvedChunksCount || 0) > 0 && postAudit.overallStatus === 'pass') {
-        postAudit.overallStatus = 'pass_with_warnings';
+
+      const [substanceVerifyRes, structureVerifyRes] = await Promise.allSettled([
+        callCoarenaWithFailover({
+          slots: coordinator.getSlots(),
+          activeSlotIndex: substanceVerifierSlot,
+          model: params.model,
+          slotModelOverrides: params.slotModelOverrides,
+          artifactType: 'audit',
+          taskTier: 'medium',
+          temperature: 0.2,
+          maxTokens: 3600,
+          useJsonMode: true,
+          reasoningMode: 'disabled',
+          stream: true,
+          signal: params.signal,
+          onSlotMutate: params.onSlotMutate,
+          _slotCoordinator: coordinator,
+          messages: [
+            {
+              role: 'system',
+              content: `${UNTRUSTED_SOURCE_DIRECTIVE}\nYou are Knowledge Graph Agent Verifier A (Substance & Coverage Auditor).\n${buildLanguageInstruction(params.studySet.language)}\nReturn ONLY valid JSON: { "verdict": "approved" | "patched", "notes": "...", "nodes": [], "edges": [], "evidence": [] }`,
+            },
+            {
+              role: 'user',
+              content: `Document Outlines:\n${outlineSummary || '(none)'}\n\nExisting Nodes (${validation.graph.nodes.length}):\n${nodeSummary}\n\nMissing concepts: ${coverageAudit.missingConceptsDetected.join(', ') || 'none'}\nIsolated nodes: ${coverageAudit.missingRelationshipsDetected.join(', ') || 'none'}\n\n${fenceUntrustedSourceMaterial(context.slice(0, 12000), 'kg_verify_source')}`,
+            },
+          ],
+          onSlotsChange: params.onSlotsChange,
+          onActiveSlotChange: params.onActiveSlotChange,
+          onRotationNotice: params.onRotationNotice,
+        }),
+        callCoarenaWithFailover({
+          slots: coordinator.getSlots(),
+          activeSlotIndex: structureVerifierSlot,
+          model: params.model,
+          slotModelOverrides: params.slotModelOverrides,
+          artifactType: 'audit',
+          taskTier: 'medium',
+          temperature: 0.2,
+          maxTokens: 3000,
+          useJsonMode: true,
+          reasoningMode: 'disabled',
+          stream: true,
+          signal: params.signal,
+          onSlotMutate: params.onSlotMutate,
+          _slotCoordinator: coordinator,
+          messages: [
+            {
+              role: 'system',
+              content: `${UNTRUSTED_SOURCE_DIRECTIVE}\nYou are Knowledge Graph Agent Verifier B (Hierarchy & Learning-Dependency Auditor).\n${buildLanguageInstruction(params.studySet.language)}\nReturn ONLY valid JSON: { "verdict": "approved" | "patched", "notes": "...", "nodes": [], "edges": [] }`,
+            },
+            {
+              role: 'user',
+              content: `Existing Nodes:\n${nodeSummary}\n\nExisting Edges (${validation.graph.edges.length}):\n${edgeSummary || '(none)'}\n\nIsolated/Unlinked Flags:\n${coverageAudit.missingRelationshipsDetected.join('\n') || 'none'}`,
+            },
+          ],
+          onSlotsChange: params.onSlotsChange,
+          onActiveSlotChange: params.onActiveSlotChange,
+          onRotationNotice: params.onRotationNotice,
+        }),
+      ]);
+
+      if (
+        (substanceVerifyRes.status === 'rejected' && isAbortError(substanceVerifyRes.reason, params.signal)) ||
+        (structureVerifyRes.status === 'rejected' && isAbortError(structureVerifyRes.reason, params.signal))
+      ) {
+        throw new DOMException('Aborted', 'AbortError');
       }
-      coverageAudit = postAudit;
-      validation.graph.coverageAudit = coverageAudit;
-    } else if (verifierNotes.length > 0) {
-      coverageAudit.reconciledIssues = [
-        ...(coverageAudit.reconciledIssues || []),
-        ...verifierNotes,
-      ];
-      validation.graph.coverageAudit = coverageAudit;
+
+      const patchNodes: KnowledgeNode[] = [];
+      const patchEdges: KnowledgeEdge[] = [];
+      const patchEvidence: KnowledgeEvidence[] = [];
+      const verifierNotes: string[] = [];
+
+      if (substanceVerifyRes.status === 'fulfilled') {
+        try {
+          const parsedA = parseJsonResilient<Partial<KnowledgeGraphData> & { verdict?: string; notes?: string }>(
+            substanceVerifyRes.value.content
+          );
+          if (Array.isArray(parsedA.nodes)) patchNodes.push(...parsedA.nodes);
+          if (Array.isArray(parsedA.edges)) patchEdges.push(...parsedA.edges);
+          if (Array.isArray(parsedA.evidence)) patchEvidence.push(...parsedA.evidence);
+          if (parsedA.notes) verifierNotes.push(`Verifikator Substansi: ${parsedA.notes}`);
+        } catch {
+          // Ignore parse failures cleanly
+        }
+      }
+
+      if (structureVerifyRes.status === 'fulfilled') {
+        try {
+          const parsedB = parseJsonResilient<Partial<KnowledgeGraphData> & { verdict?: string; notes?: string }>(
+            structureVerifyRes.value.content
+          );
+          if (Array.isArray(parsedB.nodes)) patchNodes.push(...parsedB.nodes);
+          if (Array.isArray(parsedB.edges)) patchEdges.push(...parsedB.edges);
+          if (parsedB.notes) verifierNotes.push(`Verifikator Struktur DAG: ${parsedB.notes}`);
+        } catch {
+          // Ignore parse failures cleanly
+        }
+      }
+
+      if (patchNodes.length > 0 || patchEdges.length > 0 || patchEvidence.length > 0) {
+        validation = validateKnowledgeGraphIntegrity(
+          {
+            ...validation.graph,
+            nodes: [...validation.graph.nodes, ...patchNodes],
+            edges: [...validation.graph.edges, ...patchEdges],
+            evidence: [...validation.graph.evidence, ...patchEvidence],
+            hierarchyOutlines,
+            schemaVersion: KG_SCHEMA_VERSION,
+            sourceFingerprint: currentFingerprint,
+            version: validation.graph.version,
+            pipelineStage: 'reconciled',
+          },
+          {
+            validMaterialIds: materials.map((m) => m.id),
+            materials,
+          }
+        );
+        const postAudit = auditKnowledgeGraphCoverage(validation.graph, outlines, context);
+        postAudit.sourceChunksProcessed = coverageAudit.sourceChunksProcessed;
+        postAudit.sourceChunksExtracted = coverageAudit.sourceChunksExtracted;
+        postAudit.unresolvedChunksCount = coverageAudit.unresolvedChunksCount;
+        postAudit.unresolvedConceptMatches = coverageAudit.unresolvedConceptMatches;
+        postAudit.reconciledIssues = [
+          `Verifikasi Multi-Agen menambahkan ${patchNodes.length} simpul, ${patchEdges.length} relasi, dan ${patchEvidence.length} bukti.`,
+          ...verifierNotes,
+        ];
+        if ((postAudit.unresolvedChunksCount || 0) > 0 && postAudit.overallStatus === 'pass') {
+          postAudit.overallStatus = 'pass_with_warnings';
+        }
+        coverageAudit = postAudit;
+        validation.graph.coverageAudit = coverageAudit;
+      } else if (verifierNotes.length > 0) {
+        coverageAudit.reconciledIssues = [
+          ...(coverageAudit.reconciledIssues || []),
+          ...verifierNotes,
+        ];
+        validation.graph.coverageAudit = coverageAudit;
+      }
     }
 
     // Cross-artifact consistency check, readiness evaluation & mark ready/partial

@@ -253,6 +253,8 @@ export interface ApiKeySlot {
   slotIndex: number; // 1 to 6
   label: string;
   apiKey: string;
+  /** Optional non-secret Google Cloud Project ID used for accurate shared quota bucketing. */
+  projectId?: string;
   provider?: AiProvider;
   customBaseUrl?: string;
   customApiFormat?: CustomApiFormat;
@@ -1566,6 +1568,9 @@ export interface GenerationTraceEvent {
   title: string;
   detail?: string;
   latencyMs?: number;
+  operationId?: string;
+  artifactType?: GeminiArtifactType;
+  projectId?: string;
 }
 
 export interface FeynmanTurn {
@@ -2244,5 +2249,88 @@ export interface StudySetMigrationReport {
   migratedAt: number;
 }
 
+// ============================================================================
+// P9: Gemini Pool Quota Management V2 & Request Telemetry
+// ============================================================================
 
+export type GeminiArtifactType =
+  | 'knowledge_graph'
+  | 'study_guide'
+  | 'audit'
+  | 'repair'
+  | 'other';
 
+export type GeminiRequestLifecycleStatus =
+  | 'reserved'
+  | 'dispatched'
+  | 'success'
+  | 'failed'
+  | 'aborted'
+  | 'uncertain';
+
+export interface GeminiRequestTrace {
+  operationId: string;
+  requestId: string;
+  artifactType: GeminiArtifactType;
+  projectId: string;
+  slotIndex?: number;
+  modelId: string;
+  attemptNumber: number;
+  startedAt: number;
+  latencyMs: number;
+  status: GeminiRequestLifecycleStatus;
+  tokenUsage: {
+    inputEstimated?: number;
+    inputActual?: number;
+    outputActual?: number;
+    thinkingActual?: number;
+    cachedInputActual?: number;
+    totalActual?: number;
+    metadataSource?: 'provider' | 'estimated' | 'unknown';
+  };
+  retryReason?: string;
+  httpStatus?: number;
+}
+
+export interface UnifiedEvaluationIssue {
+  issueId: string;
+  severity: 'low' | 'medium' | 'high';
+  sectionId?: string;
+  sectionIndex?: number;
+  nodeId?: string;
+  problem: string;
+  evidence?: string;
+  repairInstruction: string;
+}
+
+export interface UnifiedQualityEvaluation {
+  overallStatus: 'pass' | 'needs_repair' | 'unverified';
+  knowledgeGraph: {
+    status: 'pass' | 'needs_repair' | 'skipped' | 'unverified';
+    notes?: string;
+    issues: UnifiedEvaluationIssue[];
+  };
+  studyGuide: {
+    status: 'pass' | 'needs_repair' | 'unverified';
+    notes?: string;
+    issues: UnifiedEvaluationIssue[];
+  };
+  crossArtifact: {
+    status: 'pass' | 'needs_repair' | 'skipped' | 'unverified';
+    notes?: string;
+    issues: UnifiedEvaluationIssue[];
+  };
+  repairPlan: {
+    required: boolean;
+    targetedSections: string[];
+    targetedSectionIndices: number[];
+    targetedNodeIds: string[];
+    instructionsBySectionIndex?: Record<number, string>;
+  };
+  summary?: string;
+  parseError?: boolean;
+  evaluatedAt: number;
+  modelId?: string;
+  slotIndex?: number;
+  latencyMs?: number;
+}

@@ -698,6 +698,12 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
                                 {phaseLabel(evt.phase)}
                               </span>
                               {verdictBadge(evt.critiqueVerdict)}
+                              {evt.artifactType && (
+                                <>
+                                  <span aria-hidden="true" className="text-[#686B73]">·</span>
+                                  <span className="text-[#38BDF8] font-mono text-[11px]">{evt.artifactType}</span>
+                                </>
+                              )}
                               {evt.batchLabel && (
                                 <>
                                   <span aria-hidden="true" className="text-[#686B73]">·</span>

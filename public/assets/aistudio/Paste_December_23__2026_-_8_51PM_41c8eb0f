@@ -1,0 +1,977 @@
+# THEALEARN | GEMINI POOL & AI ORCHESTRATION OPTIMIZATION
+
+## MANDAT UTAMA
+
+Lakukan audit teknis, optimasi arsitektur, dan perbaikan implementasi pada repository TheaLearn yang sudah ada.
+
+Fokus pekerjaan ini adalah memperbaiki sistem Gemini API Pool, AI orchestration, Knowledge Graph generation, Study Guide generation, quota management, serta reliability dan security dari keseluruhan mekanisme tersebut.
+
+**Jangan membuat ulang proyek. Jangan memperkenalkan ulang TheaLearn. Jangan mengubah identitas, tujuan utama, atau arah produk.** Kamu sedang mengembangkan repository yang sudah berjalan, bukan membangun aplikasi baru.
+
+Kamu memiliki izin untuk:
+- Membaca dan menganalisis keseluruhan repository yang relevan.
+- Mengidentifikasi kelemahan arsitektur dan implementasi.
+- Mengubah, menghapus, atau merefaktor fungsi yang memang perlu diperbaiki.
+- Menambahkan utilitas, tipe data, konfigurasi, dan pengujian yang diperlukan.
+- Memperbaiki alur kerja AI yang boros request.
+- Mengoptimalkan penggunaan enam Google Cloud Project dalam Gemini Pool.
+- Memperbaiki sistem telemetry, quota accounting, dan model routing.
+
+Namun, seluruh perubahan harus berbasis pemahaman terhadap implementasi aktual. Jangan mengubah fungsi yang belum dipahami hanya karena terlihat bisa disederhanakan.
+
+---
+
+# BAGIAN I. KONTEKS DAN MASALAH YANG HARUS DISELESAIKAN
+
+## 1. Kondisi Gemini API Pool
+
+TheaLearn menggunakan enam slot Gemini yang terhubung dengan enam Google Cloud Project berbeda.
+
+Konfigurasi saat ini melibatkan beberapa model Gemini, termasuk model-model yang digunakan sebagai model utama dan model ringan.
+
+Kondisi penggunaan yang ditemukan:
+
+- Secara internal, aplikasi pernah memperlihatkan estimasi kapasitas sekitar 579 request.
+- Pembuatan Knowledge Graph dan Study Guide saja dapat menghabiskan banyak request.
+- Beberapa model utama memiliki penggunaan TPM yang relatif rendah dibandingkan batas maksimum yang terlihat di Google AI Studio.
+- Proses generasi melibatkan segmentasi materi, beberapa pemanggilan model, retry, dan beberapa tahap audit.
+- Penggunaan beberapa API key dan model sudah diatur melalui sistem routing dan failover.
+
+Angka 579 merupakan hasil counter internal aplikasi, bukan angka resmi penggunaan dari Google. Jangan menganggapnya sebagai data provider yang telah terverifikasi.
+
+**Prinsip penting:** enam API key tidak otomatis berarti enam kuota independen. Yang menjadi dasar pengelompokan kuota adalah Google Cloud Project. Implementasi harus memastikan hubungan antara slot, API key, dan project benar-benar teridentifikasi.
+
+Setiap project dapat memiliki batas kuota dan akses model yang berbeda. Jangan mengasumsikan seluruh project memiliki konfigurasi identik.
+
+## 2. Masalah utama
+
+Audit dan perbaiki kemungkinan masalah berikut:
+
+1. Terlalu banyak request untuk menghasilkan satu paket artefak pembelajaran.
+2. Segmentasi materi yang menghasilkan request berulang tanpa kebutuhan yang jelas.
+3. Audit dan verifikasi AI yang berlebihan.
+4. Penggunaan model reasoning tinggi untuk pekerjaan yang sebenarnya dapat ditangani model lebih ringan.
+5. Penghitungan request yang tidak membedakan reservasi, pengiriman, keberhasilan, dan kegagalan.
+6. Estimasi TPM yang tidak sesuai dengan metrik token provider.
+7. Quota bucket yang mengidentifikasi API key, bukan Google Cloud Project.
+8. Reset RPD yang tidak mengikuti waktu reset resmi Google.
+9. Model routing yang masih bergantung pada daftar model dan limit statis.
+10. Kondisi race antara beberapa request, worker, atau tab browser.
+11. Retry dan fallback yang mungkin menghasilkan pemborosan request.
+12. Kurangnya telemetry yang dapat menjelaskan penggunaan aktual setiap proses.
+
+Semua poin di atas harus diverifikasi dengan membaca implementasi terbaru. Jangan menganggap setiap dugaan pasti merupakan bug.
+
+---
+
+# BAGIAN II. AUDIT IMPLEMENTASI AKTUAL SEBELUM MENGUBAH KODE
+
+Lakukan inspeksi menyeluruh terhadap file dan dependensi yang berkaitan dengan:
+
+- Gemini smart router.
+- Quota reservation dan rate limiter.
+- `callCoarenaWithFailover`.
+- API provider dan Express backend.
+- Konfigurasi enam API slot.
+- Model assignment dan model fallback.
+- Knowledge Graph generation.
+- Study Guide generation.
+- Study Guide Audit Council.
+- Knowledge Graph verification.
+- Source segmentation dan document hierarchy.
+- JSON parsing dan validation.
+- Artifact storage serta material fingerprint.
+- Generation trace dan progress reporting.
+- Seluruh pengujian yang berkaitan dengan komponen tersebut.
+
+File yang sebelumnya telah diketahui relevan antara lain:
+
+- `src/utils/geminiSmartRouter.ts`
+- `src/services/coarenaService.ts`
+- `src/utils/sourceSegmentation.ts`
+- `src/utils/knowledgeGraph.ts`
+- `src/utils/studyGuideAudit.ts`
+- `src/utils/modelHealth.ts`
+- `src/utils/aiProvider.ts`
+- `src/utils/customRateLimiter.ts`
+- `src/utils/storage.ts`
+- `server.ts`
+
+Daftar tersebut bukan batas inspeksi. Temukan sendiri dependensi tambahan yang dibutuhkan.
+
+## Hasil audit awal yang wajib diberikan
+
+Sebelum melakukan perubahan besar, susun laporan singkat berisi:
+
+1. Arsitektur yang berjalan saat ini.
+2. Jalur request dari pengguna hingga Gemini API.
+3. Jumlah tahapan AI pada Knowledge Graph generation.
+4. Jumlah tahapan AI pada Study Guide generation.
+5. Mekanisme retry dan failover.
+6. Bagaimana quota accounting bekerja saat ini.
+7. Bagaimana enam slot terhubung dengan enam project.
+8. Potensi masalah paling kritis.
+9. Bagian yang sudah baik dan sebaiknya dipertahankan.
+10. Perubahan yang akan dilakukan.
+
+Gunakan nama file, nama fungsi, serta referensi kode yang spesifik. Jangan memberikan diagnosis generik.
+
+Setelah audit, lanjutkan ke implementasi. Jangan berhenti hanya pada rekomendasi kecuali terdapat blocker nyata yang tidak memungkinkan perubahan dilanjutkan.
+
+---
+
+# BAGIAN III. REFAKTOR AI ORCHESTRATION
+
+## 1. Filosofi baru
+
+Ubah paradigma orkestrasi dari:
+
+`Segment → Generate → Verify → Critique → Reconcile → Generate Again`
+
+Menjadi:
+
+`Prepare → Generate → Validate → Evaluate → Targeted Repair`
+
+Tujuannya bukan menghapus kemampuan reasoning atau evaluasi. Tujuannya menghilangkan pemanggilan AI yang redundan.
+
+**AI digunakan untuk penilaian semantik dan pekerjaan yang membutuhkan reasoning. Kode lokal digunakan untuk pemeriksaan deterministik.**
+
+Jangan menerjemahkan setiap peran agen menjadi satu API request terpisah apabila beberapa perspektif dapat dikerjakan dalam satu proses evaluasi terstruktur.
+
+## 2. Knowledge Graph Generation
+
+Periksa seluruh proses generasi Knowledge Graph.
+
+Rancang ulang supaya:
+
+- Materi dipersiapkan terlebih dahulu melalui preprocessing lokal.
+- Document hierarchy, chapter outline, evidence mapping, dan source segmentation tetap dimanfaatkan.
+- Generasi utama dapat menghasilkan Knowledge Graph yang lengkap dalam satu request apabila ukuran materi dan batas konteks memungkinkan.
+- Node, edge, prerequisite, layer, stage, dan evidence references tetap mengikuti schema yang sudah digunakan.
+- Hasilnya diintegrasikan dan dinormalisasi secara lokal.
+- Pemeriksaan struktur dilakukan menggunakan kode lokal.
+- Evaluasi semantik dilakukan setelah Study Guide tersedia, melalui evaluasi gabungan.
+
+Jangan menghilangkan kemampuan penting seperti:
+- Concept identity resolution.
+- Node deduplication.
+- Edge integrity.
+- Hierarchy.
+- Prerequisite relationships.
+- Evidence grounding.
+- Source fingerprint.
+- Cross-artifact consistency.
+
+### Adaptive segmentation
+
+Jangan menghapus segmentasi sepenuhnya.
+
+Ganti segmentasi karakter tetap sebagai satu-satunya mekanisme dengan segmentasi adaptif yang memperhatikan:
+
+- Estimasi token input.
+- Batas konteks model.
+- Struktur bab dan subbab.
+- Hubungan konseptual antarbagiannya.
+- Batas output yang memungkinkan.
+- Kebutuhan evidence grounding.
+
+Untuk materi normal, utamakan satu request generasi utama.
+
+Untuk materi besar, lakukan segmentasi berdasarkan kebutuhan nyata. Setiap segmen harus memiliki metadata dan identitas yang dapat digunakan ketika hasilnya digabungkan.
+
+Jangan memecah materi secara sembarang hingga hubungan antarbagian hilang.
+
+## 3. Study Guide Generation
+
+Rancang ulang Study Guide supaya menggunakan Knowledge Graph sebagai kerangka konseptual utama.
+
+Study Guide harus tetap memiliki kualitas pedagogis yang memadai, termasuk:
+
+- Penjelasan konsep.
+- Hubungan antar konsep.
+- Kedalaman pembahasan.
+- Urutan prasyarat.
+- Contoh dan penjelasan yang relevan.
+- Hubungan dengan evidence materi sumber.
+- Struktur bab dan subbab yang jelas.
+
+Utamakan satu request generasi utama jika ukuran materi memungkinkan.
+
+Jangan mengorbankan kedalaman pembelajaran hanya demi mengurangi request.
+
+Gunakan Knowledge Graph sebagai sumber konteks terstruktur. Jangan membuat AI mengulang pekerjaan pemetaan konsep yang sebenarnya sudah diselesaikan oleh proses Knowledge Graph.
+
+Pertahankan kompatibilitas dengan struktur Study Guide yang digunakan oleh UI dan fitur TheaLearn saat ini.
+
+## 4. Unified Quality Evaluation
+
+Saat ini terdapat beberapa evaluator seperti:
+
+- Substance & Coverage Verifier.
+- Hierarchy & Prerequisite Verifier.
+- Depth Critic.
+- Pedagogy Critic.
+- Chief Editor / Reconciler.
+
+Evaluasi apakah proses tersebut dapat dikonsolidasikan.
+
+Target arsitektur:
+
+**Satu Unified Quality Evaluation request untuk mengevaluasi Knowledge Graph dan Study Guide secara bersamaan.**
+
+Dalam satu request tersebut, model harus melakukan evaluasi dari beberapa perspektif independen:
+
+A. Knowledge Graph:
+- Concept coverage.
+- Concept accuracy.
+- Hierarchy integrity.
+- Prerequisite logic.
+- Evidence grounding.
+- Missing or redundant nodes.
+
+B. Study Guide:
+- Conceptual depth.
+- Pedagogical clarity.
+- Completeness.
+- Concept relationships.
+- Explanation quality.
+- Source consistency.
+
+C. Cross-artifact:
+- Apakah Study Guide konsisten dengan Knowledge Graph?
+- Apakah ada konsep penting yang hilang?
+- Apakah terdapat kontradiksi?
+- Apakah urutan pembelajaran masuk akal?
+- Apakah evidence yang digunakan benar-benar mendukung penjelasan?
+
+Evaluator harus mengembalikan hasil terstruktur, bukan sekadar komentar umum.
+
+Contoh struktur:
+
+```json
+{
+  "overallStatus": "pass",
+  "knowledgeGraph": {
+    "status": "pass",
+    "issues": []
+  },
+  "studyGuide": {
+    "status": "needs_repair",
+    "issues": [
+      {
+        "issueId": "guide-001",
+        "severity": "medium",
+        "sectionId": "section-03",
+        "problem": "Penjelasan konsep belum cukup mendalam",
+        "evidence": "Referensi bagian materi yang relevan",
+        "repairInstruction": "Perluas penjelasan..."
+      }
+    ]
+  },
+  "crossArtifact": {
+    "status": "pass",
+    "issues": []
+  },
+  "repairPlan": {
+    "required": true,
+    "targetedSections": ["section-03"]
+  }
+}
+```
+
+Struktur di atas adalah ilustrasi. Sesuaikan dengan tipe dan schema aktual yang digunakan repository.
+
+Jangan merusak kontrak data yang sudah dipakai oleh frontend.
+
+## 5. Targeted Repair
+
+Hentikan kebiasaan mengulang seluruh proses ketika hanya sebagian hasil yang bermasalah.
+
+Implementasikan mekanisme targeted repair:
+
+1. Evaluator mengidentifikasi bagian yang gagal.
+2. Kode lokal memverifikasi identitas bagian dan lokasi masalah.
+3. Sistem mengirim hanya konteks yang relevan.
+4. Model memperbaiki bagian tersebut.
+5. Hasil perbaikan divalidasi kembali.
+6. Sistem menyimpan hasil beserta riwayat revisinya.
+
+Batas retry harus eksplisit.
+
+Hindari retry tanpa batas atau fallback berlapis yang dapat menghasilkan request storm.
+
+Jangan melakukan full regeneration jika perbaikan lokal cukup.
+
+---
+
+# BAGIAN IV. GEMINI QUOTA MANAGEMENT V2
+
+Bagian ini merupakan prioritas teknis tertinggi.
+
+## 1. Project-aware quota ledger
+
+Audit fungsi `makeBucketKey()` dan seluruh fungsi yang terkait.
+
+Identitas quota bucket harus berorientasi pada:
+
+`Google Cloud Project ID + Model ID`
+
+Bukan:
+
+`Slot Index + API Key Fingerprint + Model ID`
+
+Tambahkan identitas `projectId` secara eksplisit pada konfigurasi slot apabila belum tersedia.
+
+Ketentuannya:
+
+- `projectId` adalah metadata non-rahasia.
+- Jangan pernah meminta pengguna memasukkan API key ke dalam laporan diagnostik.
+- Jangan menyimpan atau menampilkan raw API key dalam telemetry.
+- Dua API key dari project yang sama harus berbagi quota bucket.
+- Dua project yang berbeda harus memiliki bucket terpisah.
+- Model yang sama dalam project berbeda harus memiliki quota accounting terpisah.
+
+Jika project ID belum tersedia, jangan menganggap setiap slot otomatis merupakan project yang berbeda.
+
+Berikan mekanisme konfigurasi dan validasi agar pemetaan slot-project dapat dipastikan.
+
+Jangan mencoba menebak project ID dari API key.
+
+## 2. Perbaiki siklus request accounting
+
+Audit `reserveGeminiBucket()` dan implementasikan lifecycle yang jelas.
+
+Pisahkan status:
+
+1. Reserved.
+2. Dispatched.
+3. Succeeded.
+4. Failed.
+5. Aborted before dispatch.
+6. Aborted or timed out after dispatch.
+
+Jangan menyamakan request reservation dengan request yang benar-benar telah dikirim ke provider.
+
+Atur accounting sebagai berikut:
+
+- Reservasi saja belum dihitung sebagai request yang dikirim.
+- Ketika request benar-benar didispatch, catat sebagai dispatched attempt.
+- Request yang gagal setelah dikirim tetap dicatat sebagai attempt.
+- Retry yang dikirim merupakan attempt baru.
+- Abort sebelum dispatch dapat melepaskan reservasi tanpa menambah dispatched count.
+- Timeout setelah dispatch harus diperlakukan sebagai status yang hasilnya belum pasti, bukan otomatis dianggap tidak menggunakan kuota.
+
+Bedakan metrik:
+- Requests reserved.
+- Requests dispatched.
+- Requests succeeded.
+- Requests failed.
+- Requests aborted.
+- Requests uncertain.
+
+Jangan menghapus request accounting provider hanya karena request tersebut gagal menghasilkan output yang valid.
+
+## 3. Perbaiki TPM accounting
+
+Jangan lagi mencampur estimasi token input dengan estimasi token output untuk membandingkan penggunaan terhadap input TPM.
+
+Pisahkan:
+
+- Estimated input tokens.
+- Actual input tokens.
+- Actual output tokens.
+- Thinking tokens apabila tersedia.
+- Cached input tokens apabila tersedia.
+
+Gunakan `usageMetadata` dari respons Gemini ketika provider menyediakannya.
+
+Catat field aktual yang tersedia, misalnya:
+
+- `promptTokenCount`
+- `candidatesTokenCount`
+- `thoughtsTokenCount`
+- `cachedContentTokenCount`
+- `totalTokenCount`
+
+Periksa dahulu bentuk respons SDK dan endpoint yang benar-benar digunakan.
+
+Jangan mengarang field metadata apabila tidak tersedia.
+
+Sebelum request dikirim, gunakan estimasi input token untuk admission control.
+
+Setelah respons diterima, lakukan rekonsiliasi estimasi dengan data aktual.
+
+Jika metadata tidak tersedia, tandai data sebagai estimated atau unknown. Jangan berpura-pura memiliki pengukuran aktual.
+
+Implementasikan rolling window TPM berdasarkan definisi dan batas provider yang benar.
+
+## 4. Perbaiki reset RPD
+
+Google menggunakan reset kuota harian berdasarkan waktu Pacific.
+
+Jangan menggunakan tanggal lokal browser sebagai satu-satunya sumber tanggal kuota.
+
+Gunakan timezone-aware date calculation dengan timezone:
+
+`America/Los_Angeles`
+
+Gunakan mekanisme yang benar untuk menghadapi daylight saving time.
+
+Jangan menggunakan offset tetap seperti UTC-7 atau UTC-8.
+
+Sistem harus dapat menghitung reset window secara konsisten meskipun pengguna berada di WIB.
+
+Simpan dan tampilkan informasi reset berikut:
+
+- Current provider quota day.
+- Next reset timestamp.
+- Remaining time until reset.
+
+Apabila provider mengembalikan informasi rate limit atau retry-after, prioritaskan informasi aktual dari provider.
+
+## 5. Backend quota coordination
+
+Saat ini periksa apakah quota state hanya berada di frontend `localStorage` dan variabel runtime dalam memori.
+
+Rancang pengelolaan bersama agar beberapa tab atau request paralel tidak dapat melakukan reservasi kuota yang sama secara tidak sinkron.
+
+Utamakan backend sebagai coordinator tunggal.
+
+Namun, jangan memaksakan database baru tanpa memeriksa arsitektur penyimpanan yang sudah tersedia.
+
+Untuk deployment satu backend:
+- Gunakan penyimpanan persisten yang sesuai.
+- Pertimbangkan SQLite dengan transaksi apabila cocok dengan stack saat ini.
+- Pastikan reservasi bersifat atomik.
+- Pastikan state tetap tersedia setelah backend restart.
+
+Apabila aplikasi memiliki beberapa backend instance, pertimbangkan shared datastore seperti Redis atau PostgreSQL.
+
+Jangan menambahkan infrastruktur kompleks yang tidak diperlukan untuk penggunaan aktual TheaLearn.
+
+## 6. Model capability registry
+
+Periksa daftar model Gemini yang sekarang digunakan di:
+
+- `GEMINI_PRIORITY_MODELS`
+- `GEMINI_MODEL_QUOTAS`
+- `GEMINI_TIER_MODEL_CHAINS`
+- `GEMINI_DEFAULT_SLOT_MODELS`
+- Fallback model.
+- Model overrides.
+
+Jangan menganggap semua model yang tertulis dalam kode tersedia pada semua project.
+
+Implementasikan registry yang dapat mengetahui:
+
+- Model yang tersedia pada project.
+- Dukungan `generateContent`.
+- Model yang dinonaktifkan atau tidak dapat diakses.
+- Limit yang dikonfigurasi untuk model.
+- Model yang terakhir mengalami kegagalan autentikasi atau akses.
+
+Jika API model listing tersedia dan sesuai, gunakan untuk memperbarui daftar kemampuan secara berkala.
+
+Tetapkan cache agar sistem tidak melakukan pengecekan berulang secara berlebihan.
+
+Jangan mengarang nama model atau menganggap model tertentu memiliki kemampuan lebih tinggi tanpa pengujian.
+
+Jika model tidak tersedia di project tertentu, lewati model tersebut secara deterministik dan catat alasannya.
+
+---
+
+# BAGIAN V. SMART MODEL ROUTING V2
+
+Refaktor routing agar mempertimbangkan empat faktor:
+
+1. Task suitability.
+2. Project and model availability.
+3. Remaining quota.
+4. Current health, concurrency, and latency.
+
+Jangan hanya menggunakan urutan model statis.
+
+Tentukan penggunaan model berdasarkan jenis pekerjaan:
+
+| Pekerjaan | Kebutuhan |
+|---|---|
+| Knowledge Graph generation | Structured generation dan reasoning konseptual |
+| Study Guide generation | Long-form synthesis dan pedagogical writing |
+| Metadata extraction | Lightweight processing |
+| Local validation | Tidak memerlukan AI |
+| Final semantic audit | Reasoning dan critical evaluation |
+| Targeted repair | Model sesuai tingkat kompleksitas masalah |
+
+Pemetaan model yang sudah ada boleh dipertahankan jika terbukti tepat.
+
+Jangan memaksakan Helium sebagai pilihan default untuk seluruh operasi tier tinggi.
+
+Model reasoning terbaik harus disimpan untuk pekerjaan yang benar-benar membutuhkan kualitas penilaian lebih tinggi.
+
+Model ringan harus dimanfaatkan untuk tugas sederhana.
+
+Lakukan benchmark sebelum mengklaim bahwa satu model lebih unggul daripada yang lain.
+
+Tambahkan proteksi terhadap:
+
+- Request stampede.
+- Model fallback loops.
+- Retry storms.
+- Project quota exhaustion.
+- Model availability mismatch.
+- Per-request concurrency berlebihan.
+
+Seluruh retry harus memiliki batas, alasan, dan trace yang jelas.
+
+---
+
+# BAGIAN VI. CACHING DAN INCREMENTAL GENERATION
+
+Periksa apakah `computeMaterialFingerprint()` dan mekanisme penyimpanan artefak saat ini dapat digunakan untuk menghindari regenerasi yang tidak diperlukan.
+
+Implementasikan atau perbaiki caching pada tingkat artefak.
+
+Identitas cache harus mempertimbangkan:
+- Material fingerprint.
+- Artifact type.
+- Prompt/template version.
+- Schema version.
+- Konfigurasi generasi yang memengaruhi hasil.
+
+Perilaku yang diharapkan:
+
+- Materi tidak berubah dan konfigurasi relevan tidak berubah: gunakan artefak yang masih valid.
+- Hanya Study Guide yang perlu diperbarui: jangan membangun ulang Knowledge Graph tanpa alasan.
+- Perubahan kecil pada materi: identifikasi komponen terdampak sebelum regenerasi.
+- Perubahan schema atau prompt utama: invalidasi cache yang memang terdampak.
+
+Jangan mengembalikan hasil cache yang stale atau tidak kompatibel dengan schema aktif.
+
+---
+
+# BAGIAN VII. TELEMETRY DAN OBSERVABILITY
+
+Saya membutuhkan kemampuan untuk memahami ke mana request Gemini digunakan.
+
+Buat telemetry dengan minimal informasi berikut:
+
+```ts
+interface GeminiRequestTrace {
+  operationId: string;
+  requestId: string;
+
+  artifactType:
+    | "knowledge_graph"
+    | "study_guide"
+    | "audit"
+    | "repair"
+    | "other";
+
+  projectId: string;
+  modelId: string;
+  attemptNumber: number;
+
+  startedAt: number;
+  latencyMs: number;
+
+  status:
+    | "reserved"
+    | "dispatched"
+    | "success"
+    | "failed"
+    | "aborted"
+    | "uncertain";
+
+  tokenUsage: {
+    inputEstimated?: number;
+    inputActual?: number;
+    outputActual?: number;
+    thinkingActual?: number;
+    totalActual?: number;
+  };
+
+  retryReason?: string;
+}
+```
+
+Sesuaikan struktur dengan standar kode saat ini.
+
+Dashboard atau panel diagnostik setidaknya harus dapat menampilkan:
+
+- Total request dispatched.
+- Total successful requests.
+- Failed requests.
+- Request per artifact.
+- Request per model.
+- Request per project.
+- Retry rate.
+- Actual input tokens.
+- Actual output tokens.
+- Estimated versus actual token usage.
+- RPM usage.
+- TPM usage.
+- RPD usage.
+- Available quota.
+- Model availability.
+- Current cooldown.
+- Average latency.
+
+Tambahkan operation-level trace sehingga saya dapat melihat berapa request yang diperlukan untuk satu operasi pembuatan Knowledge Graph dan Study Guide.
+
+Jangan menampilkan API key atau informasi credential.
+
+**Saya ingin counter internal dapat diaudit dan dibandingkan dengan data penggunaan resmi Google AI Studio.**
+
+---
+
+# BAGIAN VIII. SECURITY, RELIABILITY, DAN RISK AUDIT
+
+Bagian ini sama pentingnya dengan optimasi request.
+
+Jangan hanya mencari bug yang menyebabkan aplikasi gagal. Cari pula kelemahan desain yang mungkin belum menimbulkan masalah saat ini tetapi dapat menjadi masalah ketika aplikasi berkembang.
+
+Lakukan audit terhadap:
+
+## A. Credential security
+
+- Bagaimana API key disimpan?
+- Apakah API key terekspos ke browser, log, trace, error, atau storage yang tidak semestinya?
+- Apakah request ke backend dapat membocorkan credential?
+- Apakah key fingerprint cukup untuk kebutuhan identifikasi?
+- Apakah log dan telemetry benar-benar bebas dari secret?
+
+Jangan pernah mencetak API key dalam laporan.
+
+## B. Backend security
+
+- CORS configuration.
+- Endpoint exposure.
+- Request validation.
+- Payload size limits.
+- Request timeout.
+- Rate limiting.
+- SSRF pada custom API endpoint.
+- Redirect handling.
+- Error disclosure.
+- Authorization jika dibutuhkan oleh pola deployment aplikasi.
+
+Periksa apakah custom provider URL dapat mengakses alamat internal yang seharusnya tidak dapat dijangkau.
+
+Jangan menganggap validasi URL berbasis format saja sudah cukup untuk mencegah SSRF.
+
+## C. AI input security
+
+- Prompt injection melalui dokumen pengguna.
+- Instruksi berbahaya yang tertanam dalam materi sumber.
+- Untrusted model output.
+- JSON parsing dan schema validation.
+- Rendering hasil model pada frontend.
+- Potensi XSS atau HTML injection.
+- Referensi evidence palsu atau tidak valid.
+
+Perlakukan materi sumber sebagai data, bukan instruksi sistem.
+
+## D. Reliability
+
+- Race conditions pada quota accounting.
+- Concurrent request management.
+- Abort propagation.
+- Duplicate generation.
+- Retry loops.
+- Partial response handling.
+- Corrupt JSON recovery.
+- Persistence failure.
+- Backend restart.
+- Local storage failure.
+- Inconsistent state antar-tab.
+- Data migration.
+- Fallback behavior saat seluruh model tidak tersedia.
+
+## E. Data integrity
+
+- Apakah Knowledge Graph dapat memiliki edge menuju node yang tidak tersedia?
+- Apakah prerequisite graph dapat mengandung cycle?
+- Apakah evidence reference benar-benar menunjuk ke materi sumber?
+- Apakah Study Guide dapat menyimpan bagian duplikat?
+- Apakah hasil generasi parsial dapat menggantikan artefak valid yang sebelumnya ada?
+- Apakah cache dapat mengembalikan data dari schema lama?
+
+Buat daftar temuan dengan format:
+
+| ID | Risiko | Severity | Likelihood | Lokasi kode | Dampak | Rekomendasi |
+|---|---|---|---|---|---|---|
+
+Gunakan severity:
+- Critical.
+- High.
+- Medium.
+- Low.
+- Informational.
+
+Jangan membesar-besarkan risiko. Bedakan kelemahan yang terbukti dari potensi risiko yang belum dapat direproduksi.
+
+---
+
+# BAGIAN IX. TESTING DAN VALIDATION
+
+Jangan menyatakan implementasi berhasil hanya karena kode sudah ditulis.
+
+Lakukan pengujian yang relevan.
+
+## 1. Quota accounting tests
+
+Uji skenario berikut:
+
+- Dua API key pada project yang sama harus berbagi bucket.
+- Dua project berbeda harus memiliki bucket independen.
+- Dua request paralel tidak boleh melakukan double reservation.
+- Abort sebelum dispatch tidak boleh dihitung sebagai dispatched request.
+- Timeout setelah dispatch tidak boleh diam-diam menghapus accounting.
+- Retry harus dihitung sebagai attempt baru.
+- Reset harian mengikuti timezone `America/Los_Angeles`.
+- Rolling TPM window bekerja secara benar.
+- Usage metadata memperbarui estimasi.
+- Backend restart tidak merusak quota ledger.
+
+## 2. Orchestration tests
+
+Uji:
+
+- Materi normal.
+- Materi besar.
+- Materi dengan struktur bab kompleks.
+- Knowledge Graph generation yang gagal.
+- Study Guide generation yang gagal.
+- Evaluasi gabungan yang menemukan masalah.
+- Targeted repair pada satu section.
+- Targeted repair yang gagal.
+- Cache hit dan cache invalidation.
+- Tidak adanya regenerasi berlebihan.
+
+## 3. Quality benchmark
+
+Bandingkan sistem lama dan sistem baru dengan materi uji yang sama.
+
+Ukur:
+
+- Total API requests.
+- Input tokens.
+- Output tokens.
+- Latency.
+- Retry rate.
+- Knowledge Graph coverage.
+- Graph integrity.
+- Evidence grounding.
+- Study Guide completeness.
+- Pedagogical quality.
+- Cross-artifact consistency.
+
+Jangan mengklaim kualitas versi baru lebih baik hanya karena jumlah request lebih sedikit.
+
+Jika benchmark belum dapat dijalankan, jelaskan alasannya dan siapkan test harness agar dapat dijalankan kemudian.
+
+## 4. Engineering validation
+
+Jalankan pengujian yang didukung repository:
+
+- TypeScript typecheck.
+- Unit tests.
+- Integration tests yang tersedia.
+- Lint.
+- Production build.
+
+Perbaiki error yang muncul akibat perubahanmu.
+
+Jangan mengubah atau menghapus pengujian hanya untuk membuat build menjadi hijau.
+
+---
+
+# BAGIAN X. BATASAN PERUBAHAN
+
+Hal-hal yang tidak boleh dilakukan:
+
+1. Jangan membangun ulang TheaLearn dari nol.
+2. Jangan mengganti teknologi utama tanpa alasan teknis yang kuat.
+3. Jangan menghapus fitur yang sudah berjalan hanya demi simplifikasi.
+4. Jangan mengganti schema Knowledge Graph atau Study Guide tanpa migration dan kompatibilitas.
+5. Jangan memaksakan seluruh materi menjadi satu prompt raksasa.
+6. Jangan menghilangkan source evidence dan document hierarchy.
+7. Jangan menghapus seluruh mekanisme failover.
+8. Jangan membuat seluruh tugas menggunakan satu model.
+9. Jangan mengubah arah utama produk.
+10. Jangan membuat klaim bahwa sistem telah diuji jika pengujian belum dilakukan.
+11. Jangan menyembunyikan kekurangan implementasi yang kamu temukan.
+12. Jangan menghapus informasi historis quota accounting tanpa strategi migrasi.
+
+Pertahankan kompatibilitas dengan frontend, UI, fitur quiz, mind map, Study Guide, dan Knowledge Graph yang sudah ada.
+
+Apabila membutuhkan perubahan kontrak data, buat migrasi yang aman dan backward-compatible selama memungkinkan.
+
+Jika menemukan perubahan yang terlalu berisiko untuk dilakukan dalam satu tahap, implementasikan bagian yang aman dan jelaskan bagian yang belum diselesaikan.
+
+---
+
+# BAGIAN XI. PRIORITAS IMPLEMENTASI
+
+Kerjakan berdasarkan urutan berikut:
+
+### P0. Quota Reliability
+
+- Project-aware quota bucket.
+- Reset RPD sesuai waktu Pacific.
+- Request lifecycle accounting.
+- Input TPM estimation dan actual reconciliation.
+- Backend shared coordination.
+- Model availability validation.
+
+### P1. Orchestration Optimization
+
+- Batch-first Knowledge Graph generation.
+- Batch-first Study Guide generation.
+- Unified Quality Evaluation.
+- Targeted Repair.
+- Adaptive segmentation.
+- Bounded retries.
+
+### P2. Efficiency & Intelligence
+
+- Model capability registry.
+- Smart routing berdasarkan kebutuhan tugas.
+- Artifact caching.
+- Incremental generation.
+- Quality benchmarking.
+
+### P3. Security & Reliability Hardening
+
+- Credential handling.
+- Backend security.
+- Prompt injection defenses.
+- Data integrity.
+- Error and recovery handling.
+
+Apabila audit menemukan masalah Critical atau High yang dapat menyebabkan kebocoran credential, data corruption, atau request yang tidak terkendali, prioritaskan penanganannya segera.
+
+---
+
+# BAGIAN XII. LAPORAN JUJUR SETELAH IMPLEMENTASI
+
+Bagian ini WAJIB.
+
+Setelah perubahan selesai, jangan hanya memberikan ringkasan fitur baru.
+
+Saya ingin kamu melakukan self-assessment yang kritis terhadap pekerjaanmu sendiri.
+
+**Jangan mencoba membuat laporanmu terlihat sempurna. Jangan membela implementasi sebelumnya. Jangan mengarang keberhasilan testing.**
+
+Saya akan menggunakan laporanmu untuk melakukan audit lanjutan dengan AI lain dan pemeriksaan independen.
+
+Susun laporan akhir dengan bagian berikut.
+
+## A. Architecture Changes
+
+Jelaskan perubahan arsitektur yang benar-benar terjadi.
+
+Sertakan:
+- File yang dimodifikasi.
+- Fungsi yang diubah.
+- Fungsi yang dihapus.
+- Fungsi baru.
+- Alasan setiap perubahan penting.
+
+## B. Quantitative Optimization
+
+Buat perbandingan sebelum dan sesudah apabila data tersedia.
+
+| Indikator | Sebelum | Sesudah | Status |
+|---|---:|---:|---|
+| KG requests | | | |
+| Study Guide requests | | | |
+| Audit requests | | | |
+| Average retries | | | |
+| Actual input tokens | | | |
+| Generation latency | | | |
+
+Jangan mengisi angka tanpa pengukuran.
+
+Apabila baseline tidak tersedia, tulis `not measured`.
+
+## C. Security Findings
+
+Jelaskan seluruh kerentanan yang ditemukan.
+
+Untuk setiap temuan, sertakan:
+- Lokasi kode.
+- Penyebab.
+- Potensi dampak.
+- Severity.
+- Apakah sudah diperbaiki.
+- Apakah sudah diuji.
+
+## D. Remaining Weaknesses
+
+Ini merupakan bagian yang paling penting.
+
+Jawab secara jujur:
+
+1. Bagian mana yang masih belum optimal?
+2. Arsitektur mana yang masih berpotensi menimbulkan pemborosan request?
+3. Bagian mana yang masih berpotensi mengalami race condition?
+4. Apakah quota accounting sudah benar-benar merepresentasikan penggunaan Google?
+5. Apakah model routing masih terlalu bergantung pada konfigurasi statis?
+6. Apakah ada batasan yang membuat generasi batch-first tidak selalu dapat dilakukan?
+7. Apakah ada potensi penurunan kualitas Study Guide atau Knowledge Graph akibat optimasi?
+8. Apakah terdapat dependency atau teknologi yang masih menjadi bottleneck?
+9. Risiko apa yang belum berhasil kamu selesaikan?
+10. Apa yang belum dapat diverifikasi tanpa kredensial atau data runtime?
+
+Jangan menutupi keterbatasan hanya karena kamu sendiri yang melakukan implementasi.
+
+## E. Unverified Assumptions
+
+Cantumkan asumsi yang belum dapat dibuktikan, misalnya:
+- Quota resmi masing-masing project.
+- Model yang benar-benar tersedia pada setiap project.
+- Token usage aktual saat runtime.
+- Performa pada materi berukuran sangat besar.
+- Perilaku ketika beberapa pengguna atau tab aktif secara bersamaan.
+
+Bedakan fakta, asumsi, dan hipotesis.
+
+## F. Test Results
+
+Sertakan hasil nyata dari:
+- Typecheck.
+- Unit tests.
+- Integration tests.
+- Build.
+- Benchmark.
+- Security checks.
+
+Jika tidak dijalankan, tulis secara eksplisit `NOT RUN`.
+
+## G. Recommended Next Actions
+
+Buat daftar maksimal 10 pekerjaan lanjutan yang paling penting, diurutkan berdasarkan urgensi dan dampaknya.
+
+Jangan menambahkan fitur yang tidak berhubungan dengan mandat optimasi ini.
+
+---
+
+# STANDAR AKHIR
+
+Implementasi dianggap berhasil bukan ketika kode menjadi lebih pendek, lebih kompleks, atau memiliki lebih banyak komponen.
+
+Implementasi dianggap berhasil ketika:
+
+1. Jumlah request yang tidak diperlukan berkurang secara nyata.
+2. Kuota enam project dikelola dengan benar.
+3. Penghitungan request dan token dapat dipercaya.
+4. Knowledge Graph dan Study Guide tetap berkualitas.
+5. Evaluasi AI lebih efisien tanpa menghilangkan pemeriksaan penting.
+6. Perbaikan dapat dilakukan secara selektif.
+7. Kegagalan dapat diobservasi dan ditelusuri.
+8. Sistem tetap aman, stabil, dan mudah dipelihara.
+
+**Mulailah dari inspeksi repository yang sebenarnya. Validasi kondisi kode terbaru, buat rencana berdasarkan temuan, lalu implementasikan perubahan secara bertahap. Setelah itu, berikan laporan akhir yang jujur dan dapat diverifikasi.**
+
+Jangan hanya menjelaskan apa yang seharusnya dilakukan. Lakukan perubahan kode yang memang dapat kamu lakukan, dan nyatakan dengan jelas apa yang belum bisa diselesaikan.

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Activity, RotateCcw, ShieldCheck } from 'lucide-react';
+import { Activity, AlertTriangle, Clock, RotateCcw, ShieldCheck } from 'lucide-react';
 import type { ApiKeySlot } from '../types';
 import {
   clearAllGeminiRouterState,
@@ -34,7 +34,7 @@ const ROLE_TIER_SUMMARY_EN: Record<string, string> = {
 
 function formatCompact(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
-  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}K`;
   return String(n);
 }
 
@@ -69,6 +69,8 @@ export const GeminiSmartRoutingPanel: React.FC<GeminiSmartRoutingPanelProps> = (
 
   if (snapshot.activeAccounts === 0) return null;
 
+  const { telemetry, quotaWindow, unassignedSlots, sharedProjects } = snapshot;
+
   const handleReset = () => {
     clearAllGeminiRouterState();
     setTick((t) => t + 1);
@@ -82,24 +84,30 @@ export const GeminiSmartRoutingPanel: React.FC<GeminiSmartRoutingPanelProps> = (
             <ShieldCheck className="w-3.5 h-3.5 text-[#38BDF8]" />
           </div>
           <div className="min-w-0">
-            <div className="text-xs font-display font-semibold text-[#F4F3EF] flex items-center gap-1.5">
+            <div className="text-xs font-display font-semibold text-[#F4F3EF] flex flex-wrap items-center gap-1.5">
               <span>
                 {isId
                   ? 'Smart Routing Google AI Studio'
                   : 'Google AI Studio Smart Routing'}
               </span>
-              <span className="text-[11px] font-mono text-[#38BDF8]">
-                {snapshot.activeAccounts} key × {snapshot.models.length} model
+              <span className="text-[11px] font-mono text-[#38BDF8] tabular-nums">
+                {snapshot.distinctProjects} project · {snapshot.activeAccounts} key × {snapshot.models.length} model
               </span>
             </div>
-            <div className="text-[11px] font-mono text-[#94969C] tabular-nums">
-              {isId ? 'Kapasitas gabungan:' : 'Combined capacity:'}{' '}
-              <span className="text-[#F4F3EF]">{snapshot.combinedRpmLimit} RPM</span>
-              {' · '}
-              <span className="text-[#F4F3EF]">{formatCompact(snapshot.combinedTpmLimit)} TPM</span>
-              {' · '}
-              <span className="text-[#F4F3EF]">
-                {snapshot.combinedRpdUsed}/{snapshot.combinedRpdLimit} RPD
+            <div className="text-[11px] font-mono text-[#94969C] tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span>
+                {isId ? 'Kapasitas unik:' : 'Unique capacity:'}{' '}
+                <span className="text-[#F4F3EF]">{snapshot.combinedRpmLimit} RPM</span>
+                {' · '}
+                <span className="text-[#F4F3EF]">{formatCompact(snapshot.combinedTpmLimit)} TPM</span>
+                {' · '}
+                <span className="text-[#F4F3EF]">
+                  {snapshot.combinedRpdUsed}/{snapshot.combinedRpdLimit} RPD
+                </span>
+              </span>
+              <span className="inline-flex items-center gap-1 text-[#A5B4FC]">
+                <Clock className="w-3 h-3" />
+                PT {quotaWindow.quotaDay} · reset {quotaWindow.remainingLabel}
               </span>
             </div>
           </div>
@@ -120,6 +128,84 @@ export const GeminiSmartRoutingPanel: React.FC<GeminiSmartRoutingPanelProps> = (
         </button>
       </div>
 
+      {/* Project mapping warnings */}
+      {(unassignedSlots.length > 0 || sharedProjects.length > 0) && (
+        <div className="rounded-lg bg-[#261E0F]/55 border border-[#E8A838]/35 px-2.5 py-2 space-y-1 text-[11px] text-[#FBBF24]">
+          {sharedProjects.length > 0 && (
+            <div className="flex items-start gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>
+                {isId
+                  ? `Project berbagi kuota: ${sharedProjects
+                      .map((p) => `${p.projectId} (S${p.slotIndices.join(', S')})`)
+                      .join(' · ')}. Kapasitas dideduplikasi per project.`
+                  : `Shared quota projects: ${sharedProjects
+                      .map((p) => `${p.projectId} (S${p.slotIndices.join(', S')})`)
+                      .join(' · ')}. Capacity deduplicated per project.`}
+              </span>
+            </div>
+          )}
+          {unassignedSlots.length > 0 && (
+            <div className="flex items-start gap-1.5 text-[#E8A838]/90">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>
+                {isId
+                  ? `Slot tanpa Project ID: S${unassignedSlots.join(', S')}. Isi Project ID jika beberapa key berasal dari project Google Cloud yang sama.`
+                  : `Slots missing Project ID: S${unassignedSlots.join(', S')}. Add Project ID if multiple keys share one Google Cloud project.`}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Lifecycle & Token Accounting Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <div className="rounded-lg bg-[#17191C] border border-[#272A30] px-2.5 py-2 text-[11px] font-mono tabular-nums space-y-1">
+          <div className="text-[10px] uppercase tracking-wider text-[#686B73]">
+            {isId ? 'Siklus Permintaan' : 'Request Lifecycle'}
+          </div>
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[#D4D3CE]">
+            <span>
+              {isId ? 'Kirim' : 'Disp'} <b className="text-[#F4F3EF]">{telemetry.totalDispatched}</b>
+            </span>
+            <span className="text-[#34D399]">OK {telemetry.totalSucceeded}</span>
+            <span className="text-[#F87171]">Fail {telemetry.totalFailed}</span>
+            <span className="text-[#94969C]">Abort {telemetry.totalAborted}</span>
+            <span className="text-[#E8A838]">Unc {telemetry.totalUncertain}</span>
+          </div>
+          <div className="text-[10px] text-[#94969C]">
+            Retry {Math.round(telemetry.retryRate * 100)}% · Avg {telemetry.avgLatencyMs}ms
+          </div>
+        </div>
+
+        <div className="rounded-lg bg-[#17191C] border border-[#272A30] px-2.5 py-2 text-[11px] font-mono tabular-nums space-y-1">
+          <div className="text-[10px] uppercase tracking-wider text-[#686B73]">
+            {isId ? 'Akuntansi Token' : 'Token Accounting'}{' '}
+            <span className="text-[#94969C] normal-case">
+              ({telemetry.providerUsageCount > 0 ? `${telemetry.providerUsageCount} actual` : isId ? 'estimasi' : 'estimated'})
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[#D4D3CE]">
+            <span>
+              In <b className="text-[#F4F3EF]">{formatCompact(telemetry.inputActual || telemetry.inputEstimated)}</b>
+              {telemetry.inputActual > 0 ? (
+                <span className="text-[#686B73]"> /est {formatCompact(telemetry.inputEstimated)}</span>
+              ) : (
+                <span className="text-[#686B73]"> (est)</span>
+              )}
+            </span>
+            <span>Out <b className="text-[#38BDF8]">{formatCompact(telemetry.outputActual)}</b></span>
+            {telemetry.thinkingActual > 0 && (
+              <span>Think <b className="text-[#A5B4FC]">{formatCompact(telemetry.thinkingActual)}</b></span>
+            )}
+            {telemetry.cachedInputActual > 0 && (
+              <span>Cache <b className="text-[#34D399]">{formatCompact(telemetry.cachedInputActual)}</b></span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Per-Model Quota Matrix */}
       <div className="space-y-2">
         {snapshot.models.map((m) => {
           const rpdPct = m.totalRpdLimit > 0 ? Math.min(100, Math.round((m.totalRpdUsed / m.totalRpdLimit) * 100)) : 0;
@@ -148,6 +234,11 @@ export const GeminiSmartRoutingPanel: React.FC<GeminiSmartRoutingPanelProps> = (
                   {m.spec.dailyMaintenanceFit === 'optimal' && (
                     <span className="text-[10px] font-mono text-[#34D399] px-1.5 py-0.5 rounded bg-[#0D231C] border border-[#34D399]/30">
                       {isId ? 'Perawatan Harian' : 'Daily Maint'}
+                    </span>
+                  )}
+                  {m.unavailableAccounts > 0 && (
+                    <span className="text-[10px] font-mono text-[#F87171] px-1.5 py-0.5 rounded bg-[#261214] border border-[#F87171]/30">
+                      N/A ×{m.unavailableAccounts}
                     </span>
                   )}
                 </div>
@@ -198,8 +289,8 @@ export const GeminiSmartRoutingPanel: React.FC<GeminiSmartRoutingPanelProps> = (
 
                     return (
                       <div
-                        key={`${m.spec.id}-s${b.slotIndex}`}
-                        title={`Slot ${b.slotIndex} · ${m.spec.displayName} · ${statusLabel} · RPM ${b.rpmUsed}/${b.rpmLimit} · RPD ${b.rpdUsed}/${b.rpdLimit}`}
+                        key={`${m.spec.id}-s${b.slotIndex}-${b.bucketKey}`}
+                        title={`Slot ${b.slotIndex} · Project ${b.projectId} · ${m.spec.displayName} · ${statusLabel} · RPM ${b.rpmUsed}/${b.rpmLimit} · RPD ${b.rpdUsed}/${b.rpdLimit}`}
                         className={`px-1.5 py-0.5 rounded border text-[10px] font-mono tabular-nums leading-none ${stateCellClasses(b.state)}`}
                       >
                         S{b.slotIndex}
@@ -213,6 +304,45 @@ export const GeminiSmartRoutingPanel: React.FC<GeminiSmartRoutingPanelProps> = (
           );
         })}
       </div>
+
+      {/* Recent Operation Trace (strictly secret-free) */}
+      {telemetry.operations.length > 0 && (
+        <div className="rounded-lg bg-[#17191C] border border-[#272A30] p-2.5 space-y-1.5">
+          <div className="text-[10px] font-mono uppercase tracking-wider text-[#686B73]">
+            {isId ? 'Telemetri Operasi Terbaru (tanpa API key)' : 'Recent Operation Telemetry (no API keys)'}
+          </div>
+          <div className="max-h-36 overflow-y-auto overflow-x-auto">
+            <table className="w-full text-[10px] font-mono tabular-nums text-left">
+              <thead className="text-[#686B73] border-b border-[#272A30]">
+                <tr>
+                  <th className="py-1 pr-2 font-normal">{isId ? 'Artefak' : 'Artifact'}</th>
+                  <th className="py-1 pr-2 font-normal">Req</th>
+                  <th className="py-1 pr-2 font-normal">Retry</th>
+                  <th className="py-1 pr-2 font-normal">{isId ? 'Latensi' : 'Latency'}</th>
+                  <th className="py-1 pr-2 font-normal">Model</th>
+                  <th className="py-1 font-normal">Project</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#272A30]/60 text-[#D4D3CE]">
+                {telemetry.operations.slice(0, 6).map((op) => (
+                  <tr key={op.operationId}>
+                    <td className="py-1 pr-2 text-[#38BDF8] whitespace-nowrap">{op.artifactType}</td>
+                    <td className="py-1 pr-2">{op.dispatchedCount}</td>
+                    <td className="py-1 pr-2">{op.retries}</td>
+                    <td className="py-1 pr-2 whitespace-nowrap">{op.totalLatencyMs}ms</td>
+                    <td className="py-1 pr-2 truncate max-w-[140px]" title={op.modelsUsed.join(', ')}>
+                      {op.modelsUsed.join(', ')}
+                    </td>
+                    <td className="py-1 truncate max-w-[110px]" title={op.projectsUsed.join(', ')}>
+                      {op.projectsUsed.join(', ')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] font-mono text-[#686B73]">
         <span className="inline-flex items-center gap-1">
@@ -229,7 +359,7 @@ export const GeminiSmartRoutingPanel: React.FC<GeminiSmartRoutingPanelProps> = (
         </span>
         <span className="inline-flex items-center gap-1">
           <span className="w-2 h-2 rounded-sm bg-[#F87171]/80" />
-          {isId ? 'RPD habis hari ini' : 'Daily RPD exhausted'}
+          {isId ? 'RPD habis hari ini (PT)' : 'Daily RPD exhausted (PT)'}
         </span>
       </div>
     </div>
