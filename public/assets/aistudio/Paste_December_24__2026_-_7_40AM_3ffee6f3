@@ -1,0 +1,1188 @@
+# THEALEARN V3.1 — FINAL CORRECTNESS & RELIABILITY PATCH
+
+## Misi Utama
+
+Lakukan pemutakhiran terakhir terhadap arsitektur TheaLearn V3 menjadi **TheaLearn V3.1**.
+
+Ini adalah pekerjaan engineering untuk memperbaiki correctness, consistency, reliability, dan observability dari implementasi yang sudah ada.
+
+**Jangan membangun ulang TheaLearn. Jangan membuat V4. Jangan mengubah arah produk. Jangan melakukan refactoring besar tanpa alasan teknis yang benar-benar diperlukan.**
+
+Pertahankan seluruh arsitektur dan optimisasi V3 yang sudah terintegrasi dalam production path. Fokuskan pekerjaan pada perbaikan kelemahan yang ditemukan dalam audit teknis terakhir.
+
+Target akhirnya adalah membuat sistem yang:
+
+1. Tidak menggunakan artefak cache yang sudah usang.
+2. Memiliki quota ledger yang konsisten, idempotent, dan aman terhadap request paralel.
+3. Mempertahankan seluruh informasi penting ketika Knowledge Graph dikonsolidasikan.
+4. Mampu membedakan integritas struktural dengan kualitas semantik.
+5. Memiliki pengukuran penggunaan API yang benar-benar berasal dari production pipeline.
+6. Memiliki konfigurasi model dan kuota yang tidak memberikan kesan otoritatif secara keliru.
+7. Memiliki pengujian yang dapat membuktikan correctness perubahan.
+
+Lakukan perubahan langsung pada repository/workspace yang sedang terbuka. Jangan hanya membuat proposal, laporan audit, atau contoh implementasi yang tidak tersambung ke production code.
+
+---
+
+# BAGIAN 0 — PRE-FLIGHT AUDIT DAN BATASAN PERUBAHAN
+
+## 0.1 Periksa kondisi terbaru
+
+Sebelum melakukan perubahan:
+
+- Identifikasi branch dan commit terbaru yang tersedia.
+- Periksa perubahan lokal yang belum disimpan atau belum di-commit.
+- Baca struktur project dan `package.json`.
+- Identifikasi framework, test runner, build system, dan dependency yang sudah digunakan.
+- Periksa implementasi terbaru dari modul yang berkaitan dengan:
+  - `src/services/coarenaService.ts`
+  - `server/quotaLedger.ts`
+  - `src/utils/artifactCache.ts`
+  - `src/utils/knowledgeGraphConsolidation.ts`
+  - `src/utils/unifiedQualityEvaluator.ts`
+  - `src/utils/pipelineBenchmark.ts`
+  - `src/utils/geminiSmartRouter.ts`
+  - `src/utils/sourceSegmentation.ts`
+  - seluruh modul Knowledge Graph dan Study Guide yang berkaitan.
+- Periksa `.gitignore`, `.data/`, dan konfigurasi GitHub Actions apabila tersedia.
+
+Audit terakhir dilakukan terhadap implementasi V3 sekitar commit `1d9d47d`. Gunakan commit tersebut hanya sebagai referensi historis. Jangan menganggapnya sebagai HEAD terbaru tanpa memeriksa repository.
+
+## 0.2 Validasi seluruh temuan audit
+
+Temuan berikut merupakan hipotesis teknis yang perlu diverifikasi terhadap source code terbaru:
+
+- Cache fingerprint belum merepresentasikan keseluruhan isi dependency.
+- Graph repair dapat mengubah isi graph tanpa memperbarui identitas versinya.
+- Quota RPD belum memperhitungkan active reservation secara konsisten.
+- Dispatch dan settle belum sepenuhnya idempotent.
+- Sinkronisasi quota masih berpotensi fire-and-forget.
+- Network failure dapat menghasilkan fallback lokal yang tidak setara dengan reservasi server.
+- KG merge dapat kehilangan metadata dan evidence.
+- Candidate detection dan evaluator sampling memiliki bias terhadap bagian awal graph.
+- Status `reconciled` belum membuktikan kualitas semantik.
+- Benchmark masih menggunakan mocked orchestration, bukan pengukuran production API.
+- Baseline quota dan model discovery mengandung asumsi statis.
+- Runtime quota ledger masih berpotensi masuk ke Git.
+- Status pengujian yang dilaporkan belum tentu terverifikasi melalui CI.
+
+Jika suatu temuan ternyata sudah diperbaiki dalam source code terbaru, jangan mengimplementasikan ulang perbaikannya. Verifikasi bahwa implementasi yang ada benar-benar memenuhi acceptance criteria pada dokumen ini.
+
+## 0.3 Aturan utama
+
+**Pertahankan:**
+
+- Adaptive 3-tier segmentation.
+- Deterministic KG reduction.
+- Conditional conflict resolution.
+- Unified quality evaluator.
+- Targeted KG dan Study Guide repair.
+- Persistent artifact caching.
+- Multi-provider dan multi-project routing.
+- Sistem enam konfigurasi/API key Gemini yang sudah ada.
+- Arsitektur dan kontrak API yang telah digunakan oleh production pipeline.
+
+**Hindari:**
+
+- Mengganti seluruh arsitektur.
+- Menghapus modul V3 yang sudah berfungsi.
+- Membuat ulang pipeline KG atau Study Guide dari nol.
+- Mengubah filosofi dan positioning produk.
+- Menambahkan fitur pembelajaran baru yang tidak berhubungan dengan pekerjaan ini.
+- Melakukan UI redesign.
+- Mengganti dependency utama tanpa kebutuhan yang dapat dibuktikan.
+- Menggunakan mock untuk mengklaim keberhasilan pengujian live.
+- Menghapus data pengguna, source material, atau cache lokal secara sembarangan.
+
+TheaLearn tetap merupakan aplikasi dengan quiz/testing sebagai core experience, sementara Knowledge Graph dan Study Guide berfungsi memperkuat struktur pengetahuan serta membantu pengguna memahami asal-usul dan konteks soal.
+
+Tidak perlu mengubah arah produk tersebut.
+
+---
+
+# BAGIAN 1 — P1: CONTENT-BASED CACHE IDENTITY
+
+## 1.1 Masalah yang harus diselesaikan
+
+Cache tidak boleh menganggap dua artefak identik hanya karena mempunyai:
+
+- jumlah section yang sama;
+- panjang overview yang sama;
+- jumlah node yang sama;
+- ID graph yang sama;
+- versi graph yang sama;
+- jumlah chunk yang sama.
+
+Identitas cache harus mencerminkan isi dependency yang benar-benar menentukan hasil generasi.
+
+Contoh kasus:
+
+Study Guide A dan B memiliki 8 section, panjang overview yang identik, dan masing-masing menggunakan Knowledge Graph dengan 50 node.
+
+Namun, isi section, node, edges, dan evidence berbeda.
+
+Dalam situasi ini cache wajib menghasilkan **cache miss**, bukan menggunakan hasil evaluasi atau artefak sebelumnya.
+
+## 1.2 Buat deterministic content fingerprint
+
+Implementasikan utilitas fingerprint terpusat yang dapat digunakan oleh seluruh pipeline.
+
+Persyaratan:
+
+1. Gunakan canonical serialization yang deterministik.
+2. Urutkan object keys sebelum hashing.
+3. Pertahankan urutan array apabila urutan tersebut mempunyai makna semantik.
+4. Normalisasi data secara konsisten.
+5. Tangani `undefined`, `null`, angka, string, dan nested objects secara konsisten.
+6. Gunakan hashing yang memiliki risiko collision rendah, idealnya SHA-256 melalui utilitas atau dependency yang sesuai dengan environment project.
+7. Berikan versi algoritma fingerprint agar perubahan strategi hashing tidak menimbulkan cache collision lintas versi.
+8. Jangan memasukkan data yang tidak relevan terhadap hasil generasi hanya karena tersedia dalam object.
+
+Jangan mengimplementasikan hashing berdasarkan jumlah objek atau panjang string saja.
+
+## 1.3 Terapkan fingerprint sesuai jenis cache
+
+| Cache | Dependency yang wajib direpresentasikan |
+|---|---|
+| KG chunk | Konten chunk, konteks tambahan, source identity, segmentation configuration, generation configuration, model, dan prompt/template version |
+| Full Knowledge Graph | Materi sumber yang relevan, hasil chunking, konfigurasi ekstraksi, model, prompt version, dan parameter konsolidasi |
+| Study Guide | Materi sumber, seluruh isi KG, nodes, edges, evidence, serta konfigurasi generasi Study Guide |
+| Quality evaluation | Source sample aktual, isi KG yang dievaluasi, seluruh struktur Study Guide yang dinilai, rubric, evaluator configuration, dan prompt version |
+
+Pastikan seluruh dependency relevan ikut dimasukkan.
+
+Misalnya, perubahan evidence pada salah satu node harus mengubah fingerprint Study Guide dan evaluator apabila evidence tersebut memengaruhi hasil keduanya.
+
+Jangan menggunakan `knowledgeGraph.id:version` sebagai satu-satunya identitas dependency.
+
+## 1.4 Integrasi cache ke production pipeline
+
+Pastikan fingerprint benar-benar digunakan pada:
+
+- Cache lookup sebelum generasi.
+- Cache write setelah generasi.
+- Cache reuse antarsesi sesuai mekanisme yang sudah tersedia.
+- Targeted repair.
+- Re-evaluation.
+- Invalidasi dependency turunan.
+
+Periksa juga apakah cache versi lama dapat menghasilkan false hit setelah perubahan skema.
+
+Gunakan cache schema/version namespace baru jika diperlukan. Cache lama boleh diperlakukan sebagai miss dan dibuat ulang secara aman.
+
+Setelah targeted KG repair mengubah nodes, edges, atau evidence:
+
+- Dependency fingerprint harus berubah.
+- Versi graph harus diperbarui apabila versi tersebut digunakan sebagai metadata perubahan.
+- Artefak turunan yang sudah tidak relevan tidak boleh digunakan kembali.
+
+Content fingerprint harus tetap menjadi sumber kebenaran utama, bukan bergantung pada keharusan setiap pemanggil menaikkan version counter dengan benar.
+
+## 1.5 Acceptance criteria dan pengujian
+
+Buat automated tests berikut:
+
+1. Konten dan konfigurasi identik menghasilkan fingerprint identik.
+2. Perbedaan object key ordering tidak menghasilkan fingerprint berbeda.
+3. Perubahan isi satu section menghasilkan fingerprint berbeda.
+4. Perubahan isi satu node menghasilkan fingerprint berbeda.
+5. Perubahan edge menghasilkan fingerprint berbeda.
+6. Perubahan evidence menghasilkan fingerprint berbeda.
+7. Perubahan prompt version atau model configuration menghasilkan fingerprint berbeda.
+8. Dua graph dengan jumlah node identik tetapi isi berbeda tidak menghasilkan cache hit.
+9. Targeted repair menyebabkan dependency cache terkait menjadi tidak valid.
+10. Input yang benar-benar tidak berubah masih memperoleh cache hit.
+
+**Hasil yang diharapkan: tidak ada reuse artefak berdasarkan kesamaan struktural semu.**
+
+---
+
+# BAGIAN 2 — P1: ATOMIC DAN IDEMPOTENT SERVER QUOTA LEDGER
+
+Ini merupakan salah satu bagian paling kritis dari keseluruhan patch.
+
+## 2.1 Bentuk lifecycle lease yang konsisten
+
+Tegakkan state machine:
+
+`reserved → dispatched → settled`
+
+Gunakan identitas lease unik untuk setiap reservasi.
+
+Transisi tambahan yang diperlukan untuk menghadapi kegagalan:
+
+- `reserved → released`: request dipastikan belum dikirim ke provider.
+- `dispatched → uncertain`: dispatch sudah dilakukan, tetapi hasil penggunaan belum berhasil dipastikan.
+- `uncertain → settled`: penggunaan berhasil direkonsiliasi.
+
+Jangan membiarkan satu lease dihitung lebih dari sekali.
+
+Jangan menghapus identitas lease hanya karena statusnya sudah dispatched.
+
+Simpan informasi yang cukup untuk mendeteksi duplikasi, replay, dan event yang datang terlambat.
+
+## 2.2 Reservation harus bersifat atomic
+
+Ketika dua atau lebih pipeline meminta reservasi secara hampir bersamaan, backend harus mengerjakan:
+
+1. Membaca quota bucket.
+2. Mengidentifikasi seluruh active reservation yang relevan.
+3. Menghitung dispatched usage.
+4. Memvalidasi batas quota.
+5. Membuat lease baru apabila masih tersedia.
+6. Menyimpan perubahan secara konsisten.
+
+Operasi tersebut harus diperlakukan sebagai satu transaksi atau critical section.
+
+Periksa mekanisme penyimpanan ledger yang sekarang digunakan.
+
+Apabila menggunakan JSON file pada satu proses Node.js:
+
+- Gunakan mekanisme serialisasi read-modify-write yang aman dalam satu proses.
+- Hindari race condition antarkoneksi HTTP.
+- Gunakan atomic file replacement melalui temporary file dan rename jika sesuai.
+- Jangan menyatakan sistem aman terhadap multi-process apabila storage-nya belum mendukung transaksi lintas proses.
+
+Apabila arsitektur berjalan pada beberapa instance server, gunakan storage dengan jaminan atomic transaction atau locking yang benar-benar mendukung deployment tersebut. Jangan menganggap in-memory mutex cukup untuk beberapa proses.
+
+## 2.3 Perbaiki accounting RPM, TPM, dan RPD
+
+Gunakan prinsip reservasi yang konsisten.
+
+Untuk RPD:
+
+`dispatched request usage + active reservations < RPD limit`
+
+Untuk RPM:
+
+`dispatched request usage dalam rolling window + active reservations dalam window < RPM limit`
+
+Untuk TPM:
+
+`dispatched token usage + reserved estimated tokens < TPM limit`
+
+Pastikan boundary window dihitung konsisten pada server, bukan menggunakan jam browser sebagai sumber otoritas.
+
+RPD harus memperhitungkan active reservation, bukan hanya `dispatchedCount`.
+
+Contoh pengujian:
+
+- RPD maksimal 20.
+- Sudah terdapat 19 dispatched request.
+- Dua request mencoba reserve hampir bersamaan.
+- Hanya satu request tambahan yang boleh memperoleh reservation.
+
+Jangan sampai keduanya berhasil memperoleh reservasi.
+
+## 2.4 Jadikan dispatch idempotent
+
+Pemanggilan `dispatch(leaseId)` berulang harus menghasilkan state yang sama tanpa menambah request counter lebih dari satu kali.
+
+Aturannya:
+
+- `reserved → dispatched`: valid, hitung penggunaan request satu kali.
+- `dispatched → dispatched`: idempotent, tidak menambah counter.
+- `settled → dispatch`: jangan mengubah counter.
+- Lease yang tidak ditemukan: kembalikan error yang jelas.
+- Transisi yang tidak valid: ditolak secara eksplisit.
+
+Jangan mengandalkan penghapusan lease dari `pendingLeases` sebagai satu-satunya indikator bahwa dispatch pernah dilakukan.
+
+Lease harus memiliki state yang dapat diperiksa kembali.
+
+## 2.5 Jadikan settle idempotent
+
+Pemanggilan settle berulang untuk lease yang sama tidak boleh menambah atau mengurangi usage berkali-kali.
+
+Settlement harus:
+
+- Menggunakan lease ID yang sama.
+- Mencatat actual token usage apabila tersedia.
+- Mengoreksi reserved token estimate secara tepat.
+- Mempertahankan request count yang sudah dispatched.
+- Mencatat apakah actual token usage diketahui atau tidak.
+- Tidak memberikan refund penuh hanya karena token usage tidak berhasil dibaca.
+
+Jika provider gagal setelah request dikirim, request tetap harus diperhitungkan sebagai dispatched attempt.
+
+Jika actual token usage tidak tersedia, gunakan estimasi reserved secara konservatif dan tandai sebagai `usage_unknown` atau status ekuivalen.
+
+## 2.6 Tangani event ordering
+
+Secara eksplisit tangani kasus berikut:
+
+- Dispatch dipanggil dua kali.
+- Settle dipanggil dua kali.
+- Settle diterima sebelum dispatch.
+- Release diterima setelah dispatch.
+- Event settle diterima setelah lease menjadi uncertain.
+- Event lama diterima setelah lease sudah settled.
+- Client mengirim ulang event karena response jaringan hilang.
+
+Settle sebelum dispatch tidak boleh meningkatkan penggunaan request.
+
+Gunakan HTTP response atau error code yang membedakan conflict, invalid transition, dan missing lease.
+
+Jangan biarkan event yang tidak valid mengubah accounting.
+
+Gunakan event identity atau kombinasi lease identity dan transition identity untuk memastikan replay tidak dihitung ulang.
+
+## 2.7 TTL tidak boleh menghilangkan penggunaan yang belum pasti
+
+Bedakan:
+
+**Reserved, belum dispatched**
+
+Jika reservasi kedaluwarsa dan sistem dapat memastikan provider request belum dikirim, lease dapat dilepaskan.
+
+**Dispatched, belum settled**
+
+Jangan menghapus lease ini hanya karena TTL habis.
+
+Gunakan status uncertain atau mekanisme rekonsiliasi lain.
+
+Request yang sudah dispatched tetap harus diperhitungkan dalam quota sampai penggunaan atau statusnya dapat dipastikan.
+
+Jangan sampai TTL membuat kapasitas quota seolah-olah tersedia kembali padahal request sebelumnya mungkin sudah digunakan.
+
+Pastikan pula lease yang melewati pergantian hari tetap dikaitkan dengan quota bucket dan tanggal asalnya.
+
+## 2.8 Sinkronisasi client-server harus menunggu
+
+Periksa `acquireServerGeminiReservation()` dan seluruh penggunaan `syncServerQuotaEvent()`.
+
+Perbaiki lifecycle pada client agar:
+
+1. Reservation ditunggu sampai server mengonfirmasi.
+2. Dispatch ditunggu sebelum provider request dikirim.
+3. Provider request dijalankan setelah dispatch terkonfirmasi.
+4. Settlement ditunggu setelah provider request selesai.
+5. Kegagalan settlement tidak menghilangkan catatan bahwa penggunaan belum direkonsiliasi.
+
+Jangan menggunakan fire-and-forget untuk transisi yang menentukan quota correctness.
+
+Jika jaringan gagal setelah server mungkin telah memproses sebuah transisi, ulangi permintaan dengan lease ID yang sama. Jangan menciptakan lease atau event baru untuk menggantikan transisi yang belum diketahui hasilnya.
+
+Buat mekanisme retry atau reconciliation queue yang sesuai dengan persistence architecture yang sudah dimiliki aplikasi.
+
+Jika server dispatch tidak dapat dikonfirmasi, jangan langsung mengirim request provider seolah-olah dispatch berhasil.
+
+## 2.9 Degraded mode harus eksplisit
+
+Perbaiki fallback lokal pada kondisi:
+
+- Backend quota coordinator tidak tersedia.
+- Request timeout.
+- Network failure.
+- Response tidak valid.
+- Server menghasilkan error yang membuat reservasi tidak dapat dipastikan.
+
+Jangan menyatakan fallback lokal setara dengan server reservation.
+
+Gunakan status yang eksplisit, misalnya:
+
+- `coordinated`: reservasi server terkonfirmasi.
+- `degraded_local`: aplikasi berjalan menggunakan accounting lokal.
+- `blocked`: request tidak boleh dilanjutkan karena reservation gagal.
+
+Tentukan kebijakan default yang konservatif.
+
+Mode lokal boleh tetap tersedia untuk menjaga kompatibilitas aplikasi personal apabila memang diperlukan, tetapi harus diaktifkan secara eksplisit dan ditandai sebagai non-authoritative.
+
+Jangan diam-diam mengubah mode coordinated menjadi local ketika backend gagal.
+
+## 2.10 Model identity dan quota configuration
+
+Pastikan server menentukan bucket identity berdasarkan informasi yang dapat dipercaya.
+
+Client tidak boleh bebas menentukan quota bucket yang digunakannya.
+
+Jangan mencatat API key mentah ke log atau ledger.
+
+Pisahkan:
+
+- Identitas provider project/API key.
+- Model yang digunakan.
+- Quota policy internal.
+- Actual usage yang dikembalikan provider.
+
+Unknown model ID tidak boleh memperoleh `spec = null` lalu melewati semua quota validation.
+
+Gunakan mekanisme berikut:
+
+- Normalisasi model ID secara konsisten.
+- Model yang dikenal menggunakan konfigurasi eksplisit.
+- Model tidak dikenal ditolak atau menggunakan conservative policy yang ditentukan secara eksplisit.
+- Jangan memperlakukan model tidak dikenal sebagai model tanpa batas kuota.
+
+Jangan mengarang angka quota Google.
+
+Angka seperti RPD 20 atau RPD 500 harus diperlakukan sebagai internal baseline policy apabila belum diverifikasi terhadap proyek Google yang bersangkutan.
+
+Simpan metadata tentang asal konfigurasi, misalnya `configured_baseline` atau `provider_verified`, beserta waktu verifikasi apabila memang tersedia.
+
+Jangan memberikan label verified kepada nilai yang hanya merupakan asumsi internal.
+
+## 2.11 Pengujian wajib quota ledger
+
+Buat automated tests yang mencakup:
+
+1. Dua reservasi paralel mendekati batas RPD.
+2. Banyak reservasi paralel mendekati RPM.
+3. Banyak reservasi paralel mendekati TPM.
+4. Duplicate dispatch.
+5. Duplicate settle.
+6. Settle sebelum dispatch.
+7. Release setelah dispatch.
+8. TTL reserved lease.
+9. TTL dispatched lease.
+10. Network failure saat reserve.
+11. Network failure setelah dispatch mungkin telah diproses.
+12. Provider error setelah dispatch.
+13. Actual token usage berbeda dari estimate.
+14. Actual token usage tidak tersedia.
+15. Retry event dengan lease ID yang sama.
+16. Pergantian hari.
+17. Beberapa tab menggunakan server ledger yang sama.
+18. Model ID yang tidak dikenal.
+19. Fallback lokal dengan status degraded.
+
+Targetnya bukan hanya menguji bahwa fungsi berjalan, tetapi membuktikan bahwa accounting tidak mengalami overcount maupun undercount yang dapat dihindari.
+
+---
+
+# BAGIAN 3 — P1: KNOWLEDGE GRAPH MERGE INTEGRITY
+
+## 3.1 Masalah yang harus diperbaiki
+
+Saat dua node dianggap duplikat dan digabung, seluruh informasi penting harus dipertahankan.
+
+Node bukan sekadar label. Node merupakan representasi konsep, metadata, hubungan, dan provenance pengetahuan.
+
+Periksa implementasi `applyKgConflictResolution()` dan seluruh helper yang terlibat.
+
+Jangan menghapus node sumber sebelum seluruh informasi yang relevan berhasil dipindahkan.
+
+## 3.2 Metadata-preserving merge
+
+Ketika node B digabung ke node A, lakukan deterministic metadata merge.
+
+Pastikan seluruh properti penting dari kedua node tetap dipertahankan, termasuk:
+
+- `aliases`
+- `keywords`
+- `evidenceIds`
+- `summary`
+- `detailedDescription`
+- metadata kategori atau domain konsep
+- seluruh evidence yang merujuk pada node
+- atribut provenance
+- relasi dan referensi eksternal.
+
+Gunakan aturan merge yang sesuai dengan tipe setiap field.
+
+Contoh:
+
+- Array aliases: union deterministik dan deduplication.
+- Keywords: union tanpa menghilangkan istilah unik.
+- Evidence IDs: union berdasarkan identity yang stabil.
+- Summary dan detailed description: jangan menimpa informasi unik secara diam-diam. Gunakan aturan prioritas yang jelas atau lakukan komposisi yang menjaga kedua sumber informasi.
+- Provenance: pertahankan keterlacakan ke materi asal.
+
+Jangan menggabungkan seluruh field secara membabi buta karena beberapa field memerlukan aturan semantik khusus.
+
+Hasil merge harus deterministik dan dapat diuji.
+
+## 3.3 Perbaiki remapping relasi
+
+Ketika node B digabung dengan node A:
+
+- Remap seluruh edge yang berhubungan dengan B.
+- Remap seluruh `evidence.relatedConceptIds`.
+- Perbarui seluruh referensi node pada struktur graph lainnya.
+- Hilangkan edge duplikat.
+- Tangani self-loop sesuai aturan graph yang berlaku.
+- Pertahankan arah dan tipe edge.
+- Pastikan tidak terdapat dangling reference setelah merge.
+
+Jangan hanya mengganti target edge tanpa memeriksa seluruh dependensi.
+
+## 3.4 Conflict resolution harus memiliki konteks semantik
+
+Prompt kepada model tidak boleh hanya membawa:
+
+- ID.
+- Label.
+- Similarity.
+- Sebagian informasi edge.
+
+Sertakan metadata yang cukup untuk menentukan apakah dua konsep benar-benar identik, termasuk:
+
+- Label dan aliases.
+- Summary.
+- Detailed description.
+- Keywords.
+- Evidence atau source snippets yang relevan.
+- Domain atau konteks konsep.
+- Relasi dengan konsep lain.
+
+Contoh penting:
+
+Dua node bernama `Limit` tidak otomatis merupakan konsep yang sama.
+
+Keduanya mungkin memiliki konteks matematis yang berbeda.
+
+Similarity label tidak boleh menjadi satu-satunya dasar untuk melakukan merge.
+
+Pertahankan Jaccard similarity sebagai alat untuk menemukan kandidat apabila masih sesuai, tetapi keputusan merge harus mempertimbangkan konteks semantik dan bukti sumber.
+
+Jika kesamaan tidak meyakinkan, lebih baik mempertahankan dua node daripada melakukan destructive merge yang salah.
+
+## 3.5 Candidate detection tidak boleh hanya memeriksa 120 node pertama
+
+Periksa batas pemrosesan yang saat ini digunakan.
+
+Jangan menghilangkan node di bagian belakang graph hanya karena keterbatasan pengambilan kandidat.
+
+Implementasikan strategi scalable yang sesuai, misalnya:
+
+- Deterministic blocking berdasarkan normalized label.
+- Token/signature-based candidate grouping.
+- Kandidat berdasarkan aliases dan keywords.
+- Pemrosesan batch dengan batas yang terukur.
+
+Hindari perbandingan seluruh pasangan secara tidak terkendali apabila graph berukuran besar.
+
+Namun, optimisasi skalabilitas tidak boleh mengorbankan cakupan graph secara diam-diam.
+
+Jika sampling memang diperlukan, buat aturan sampling yang terdokumentasi dan mencakup seluruh bagian graph.
+
+## 3.6 Acceptance criteria
+
+Buat tests yang membuktikan:
+
+1. Metadata unik dari node sumber tetap tersedia setelah merge.
+2. Evidence IDs tidak hilang.
+3. Aliases dan keywords berhasil dikonsolidasikan.
+4. Relasi dan references berhasil diremap.
+5. Tidak ada dangling edge setelah merge.
+6. Duplicate edge tidak terakumulasi.
+7. Self-loop ditangani sesuai aturan.
+8. Merge deterministik.
+9. Merge berulang tidak merusak graph.
+10. Dua konsep dengan nama serupa tetapi konteks berbeda tidak otomatis digabung.
+11. Node di bagian akhir graph tetap dapat masuk candidate detection.
+
+---
+
+# BAGIAN 4 — P2: STRUCTURAL INTEGRITY DAN SEMANTIC VERIFICATION
+
+## 4.1 Perjelas arti status reconciled
+
+Saat ini post-repair validation melakukan pemeriksaan deterministik seperti:
+
+**Study Guide:**
+- Error KaTeX.
+- Section terlalu tipis.
+- Pemeriksaan struktur yang tersedia.
+
+**Knowledge Graph:**
+- Dangling edges.
+- Siklus prerequisite.
+- Validasi struktur graph.
+
+Pemeriksaan tersebut berguna, tetapi belum membuktikan bahwa perbaikan semantik benar-benar menyelesaikan kesalahan faktual atau grounding.
+
+Karena itu, bedakan dua kategori:
+
+### Structural integrity
+
+Menjawab pertanyaan:
+
+- Apakah graph valid secara struktural?
+- Apakah relasi graph konsisten?
+- Apakah Study Guide memenuhi aturan struktur?
+- Apakah artefak lolos validasi deterministik?
+
+### Semantic verification
+
+Menjawab pertanyaan:
+
+- Apakah perbaikan konsep benar secara substantif?
+- Apakah informasi didukung sumber?
+- Apakah relasi antarkonsep masuk akal?
+- Apakah bagian Study Guide yang diperbaiki konsisten dengan sumber?
+- Apakah issue yang memicu repair benar-benar terselesaikan?
+
+## 4.2 Tambahkan status yang tidak menyesatkan
+
+Gunakan kontrak yang kompatibel dengan struktur data sekarang, tetapi pisahkan status keduanya.
+
+Contoh konseptual:
+
+`structuralStatus: passed | failed`
+
+`semanticStatus: pending | passed | needs_review | failed | unavailable`
+
+Status `reconciled` yang sudah digunakan boleh dipertahankan untuk backward compatibility, tetapi definisinya harus eksplisit:
+
+**Reconciled berarti lolos pemeriksaan integritas struktural setelah repair, bukan otomatis berarti kualitas semantik sudah tervalidasi.**
+
+Jangan menampilkan status semantik passed tanpa bukti validasi yang benar-benar dilakukan.
+
+## 4.3 Targeted semantic verification
+
+Jangan menjalankan ulang seluruh global evaluator setiap kali ada targeted repair.
+
+Gunakan targeted verification berdasarkan bagian yang baru diperbaiki.
+
+Untuk KG:
+
+- Periksa node yang diperbaiki.
+- Periksa edges yang berubah.
+- Periksa evidence terkait.
+- Verifikasi terhadap source snippets yang relevan.
+
+Untuk Study Guide:
+
+- Periksa section yang diperbaiki.
+- Periksa klaim dan penjelasan terkait.
+- Periksa konsistensi dengan sumber.
+- Periksa dependency KG yang terkait.
+
+Verifikasi harus berbasis sumber asli, bukan hanya meminta model menilai ulang output model itu sendiri.
+
+Jika semantic verification tidak dijalankan karena keterbatasan API atau biaya, statusnya harus tetap pending atau unavailable.
+
+Jangan menyimpulkan keberhasilan semantik hanya dari lolosnya validasi deterministik.
+
+## 4.4 Sampling yang lebih representatif
+
+Perbaiki penggunaan sampling yang hanya mengambil 120 nodes atau 140 edges pertama.
+
+Gunakan deterministic coverage/stratified sampling atau pemrosesan batch agar bagian akhir materi juga terwakili.
+
+Sampling harus mempertimbangkan:
+
+- Cakupan seluruh graph.
+- Keragaman node.
+- Keragaman tipe edge.
+- Keterwakilan evidence.
+- Node hasil repair.
+- Distribusi sumber.
+
+Catat informasi sampling yang digunakan.
+
+Jika hanya sebagian artefak yang dievaluasi, tampilkan hasil sebagai partial coverage, bukan full validation.
+
+## 4.5 Acceptance criteria
+
+- Structural validation dan semantic verification terpisah.
+- `reconciled` tidak memberikan klaim kualitas semantik yang berlebihan.
+- Targeted repair dapat diikuti targeted verification.
+- Verification mengacu pada evidence sumber.
+- Sampling tidak hanya memilih elemen pertama.
+- Semantic verification yang gagal atau tidak tersedia tetap ditandai dengan status yang benar.
+
+---
+
+# BAGIAN 5 — P2: PRODUCTION PIPELINE OBSERVABILITY DAN LIVE BENCHMARK
+
+## 5.1 Bedakan dua jenis benchmark
+
+Audit sebelumnya menemukan bahwa `pipelineBenchmark.ts` menggunakan mocked LLM dan membentuk artefak simulasi.
+
+Pertahankan kemampuan tersebut untuk pengujian internal, tetapi bedakan namanya dan maknanya secara tegas.
+
+### Simulation benchmark
+
+Digunakan untuk:
+
+- Membandingkan strategi segmentation.
+- Membandingkan pola orkestrasi.
+- Menguji perilaku cache secara simulasi.
+- Mengukur kompleksitas algoritma.
+- Menguji scenario tanpa mengonsumsi kuota provider.
+
+Hasilnya tidak boleh diklaim sebagai penghematan Gemini API yang nyata.
+
+### Production/live benchmark
+
+Digunakan untuk mengukur aktivitas production pipeline yang benar-benar menggunakan provider.
+
+Buat mekanisme live benchmark yang menggunakan jalur production:
+
+- Provider adapter aktual.
+- Segmentation aktual.
+- KG generation aktual.
+- KG consolidation aktual.
+- Study Guide generation aktual.
+- Cache aktual.
+- Evaluator aktual jika disertakan.
+
+Jangan membuat live benchmark yang hanya menyalin ulang logika pipeline dengan mock yang menyerupai production.
+
+Pastikan instrumen pengukurannya terhubung pada boundary provider request yang sesungguhnya.
+
+## 5.2 Tambahkan instrumentation terpusat
+
+Catat setidaknya:
+
+| Metric | Kegunaan |
+|---|---|
+| Actual provider request count | Jumlah request aktual ke provider |
+| Logical pipeline calls | Jumlah pemanggilan logis pipeline |
+| Request attempts/retries | Mengukur percobaan ulang |
+| Cache hit/miss | Menilai efektivitas cache |
+| Actual input/output tokens | Mengukur konsumsi token apabila provider mengembalikan metadatanya |
+| Estimated tokens | Pembanding saat actual usage tidak tersedia |
+| Wall-clock duration | Waktu eksekusi |
+| Segmentation tier | Mengetahui strategi chunking yang digunakan |
+| KG node/edge count | Menilai karakteristik graph |
+| Repair count | Menilai frekuensi perbaikan |
+| Quota transition status | Memantau reservation, dispatch, dan settlement |
+
+Jangan menyimpan:
+
+- API key mentah.
+- Source material lengkap.
+- Prompt sensitif pengguna.
+- Informasi pribadi yang tidak diperlukan.
+
+Gunakan anonymized project/key identity apabila dibutuhkan.
+
+## 5.3 Ukur request aktual, bukan hanya operasi simulasi
+
+Instrumentation harus memastikan bahwa:
+
+- Cache hit yang benar-benar digunakan tidak menghasilkan provider request baru.
+- Retry dihitung sebagai additional request attempt.
+- Request provider yang gagal tetap tercatat sesuai lifecycle quota.
+- Request model yang berbeda dapat dibedakan.
+- Penggunaan token dibedakan antara actual dan estimated.
+- Satu logical pipeline call tidak keliru dianggap hanya satu provider request.
+
+Pastikan pengukuran tidak menghasilkan double counting akibat instrumentation yang dipanggil di lebih dari satu layer.
+
+## 5.4 Live benchmark harus opt-in
+
+Jangan secara otomatis menjalankan benchmark live saat startup aplikasi, saat test suite berjalan, atau ketika source code diubah.
+
+Live benchmark harus dijalankan secara eksplisit karena menggunakan API key dan mengonsumsi kuota.
+
+Sediakan mekanisme pengujian yang memungkinkan pengguna memilih input benchmark dan melihat:
+
+- Jumlah request aktual.
+- Total token.
+- Cache hit/miss.
+- Durasi.
+- Jumlah retry.
+- Segmentasi yang digunakan.
+- Status quota.
+- Error yang terjadi.
+
+Jangan mengarang angka penghematan.
+
+Jika belum ada perbandingan baseline produksi dengan input yang setara, laporkan bahwa baseline belum tersedia.
+
+## 5.5 Acceptance criteria
+
+1. Mock benchmark masih dapat berjalan tanpa API key.
+2. Mock benchmark diberi identitas dan label simulation.
+3. Live instrumentation terhubung ke production provider boundary.
+4. Cache hit tidak meningkatkan provider request count.
+5. Retry tercatat sebagai attempt tambahan.
+6. Actual dan estimated token dibedakan.
+7. Tidak ada data sensitif yang tercatat.
+8. Live benchmark tidak berjalan otomatis.
+9. Angka simulasi tidak dilaporkan sebagai actual API savings.
+
+---
+
+# BAGIAN 6 — P2: MODEL DISCOVERY DAN QUOTA CONFIGURATION
+
+Periksa `geminiSmartRouter.ts` dan seluruh model discovery/resolver yang digunakan.
+
+## 6.1 Capability metadata
+
+Jika API tidak menyediakan `supportedActions` atau `supportedGenerationMethods`, jangan otomatis menyimpulkan bahwa model mendukung text generation.
+
+Gunakan status capability yang jelas:
+
+- `supported`
+- `unsupported`
+- `unknown`
+
+Unknown bukan berarti supported.
+
+Model yang metadata-nya tidak lengkap harus ditandai sebagai belum terverifikasi.
+
+## 6.2 Curated model list
+
+Model curated boleh dipertahankan untuk kompatibilitas dan fallback.
+
+Namun, bedakan:
+
+- Model yang ditemukan melalui API.
+- Model yang dikonfirmasi tersedia.
+- Model curated.
+- Model yang belum diverifikasi.
+- Model yang tidak kompatibel.
+
+Jangan menampilkan model curated sebagai model yang pasti tersedia untuk seluruh proyek.
+
+Jangan otomatis menghapus pilihan pengguna yang masih diperlukan oleh aplikasi. Gunakan status availability yang jelas.
+
+## 6.3 Alias resolver
+
+Periksa `resolveGeminiModelId()` dan `normalizeGeminiCoreModel()`.
+
+Pastikan:
+
+- Alias memiliki mapping yang jelas.
+- Model ID yang diteruskan ke provider merupakan ID yang benar.
+- Alias tidak dianggap sebagai bukti kompatibilitas provider.
+- Unknown model ID tidak melewati quota enforcement.
+- Mapping dapat diuji tanpa harus menggunakan API key.
+
+## 6.4 Quota configuration
+
+Pertahankan konfigurasi baseline yang ada jika masih diperlukan.
+
+Namun, tampilkan perbedaan antara:
+
+- Internal policy baseline.
+- Provider quota yang telah diverifikasi.
+- Provider quota yang belum diketahui.
+
+Jangan mengklaim bahwa konfigurasi internal otomatis mencerminkan kuota Google untuk keenam proyek.
+
+Sediakan ruang untuk konfigurasi per model/per project tanpa membuat asumsi bahwa keenam key mempunyai quota identik.
+
+## 6.5 Acceptance criteria
+
+- Missing capability metadata tidak dianggap sebagai dukungan text generation.
+- Unknown model tidak memperoleh unlimited quota.
+- Curated model tidak diklaim tersedia tanpa verifikasi.
+- Alias resolver menghasilkan model ID yang konsisten.
+- Quota policy memiliki provenance yang jelas.
+- Pengujian tersedia untuk model valid, invalid, unknown, dan unverified.
+
+---
+
+# BAGIAN 7 — RUNTIME DATA DAN GIT HYGIENE
+
+Periksa runtime ledger pada `.data/gemini-quota-ledger.json`.
+
+## 7.1 Pisahkan runtime data dari source code
+
+Perbaiki `.gitignore` agar runtime directory dan ledger lokal tidak terus masuk ke Git.
+
+Pastikan pengaturan tidak mengabaikan source code atau file penting lain secara tidak sengaja.
+
+Jika ledger sudah terlanjur tracked:
+
+- Hentikan tracking file runtime tersebut di repository index.
+- Pertahankan file lokal pengguna.
+- Jangan menghapus data operasional lokal.
+- Jangan menimpa data yang sedang dipakai aplikasi.
+
+Jika environment tidak memungkinkan operasi Git tersebut dilakukan dengan aman, jelaskan batasannya.
+
+## 7.2 Runtime data reliability
+
+Pastikan ledger:
+
+- Memiliki format yang tervalidasi.
+- Dapat pulih dari file yang tidak lengkap apabila mekanisme recovery tersedia.
+- Tidak menimpa data valid akibat write yang gagal.
+- Memiliki proses backup/atomic persistence yang sesuai.
+- Tidak menyimpan API key mentah.
+
+Jangan memperkenalkan data persistence baru yang tidak diperlukan.
+
+---
+
+# BAGIAN 8 — AUTOMATED TESTING, CI, DAN VERIFICATION
+
+Semua perubahan harus memiliki bukti teknis.
+
+## 8.1 Jalankan pengujian yang sesuai
+
+Gunakan test framework yang sudah ada.
+
+Tambahkan atau perbarui tests untuk:
+
+**Cache**
+- Canonical serialization.
+- Content fingerprint.
+- Dependency invalidation.
+- Repair invalidation.
+- Cross-session cache correctness.
+
+**Quota**
+- Concurrency.
+- RPD/RPM/TPM reservations.
+- Lease lifecycle.
+- Idempotent transitions.
+- Event replay.
+- Uncertain usage.
+- Degraded mode.
+
+**Knowledge Graph**
+- Metadata preservation.
+- Evidence preservation.
+- Edge remapping.
+- Duplicate edge.
+- Dangling reference.
+- Semantic conflict.
+- Large graph coverage.
+
+**Quality**
+- Structural validation.
+- Semantic verification.
+- Partial coverage.
+- Targeted verification.
+
+**Benchmark**
+- Actual provider-boundary instrumentation.
+- Cache hit request count.
+- Retry counting.
+- Mock/live separation.
+
+**Model routing**
+- Model normalization.
+- Capability discovery.
+- Unknown model handling.
+- Quota mapping.
+
+## 8.2 Regression testing
+
+Pastikan seluruh behavior V3 yang sudah benar tetap berfungsi.
+
+Jangan hanya menjalankan tests baru.
+
+Jalankan pula tests yang sudah tersedia untuk:
+
+- Adaptive segmentation.
+- KG extraction.
+- KG consolidation.
+- Study Guide generation.
+- Study Guide caching.
+- Unified quality evaluator.
+- Targeted repair.
+- Multi-provider routing.
+- Multi-project Gemini routing.
+- Existing quota behavior yang masih valid.
+
+Jika tests lama harus diubah karena kontrak yang diperbaiki, jelaskan perubahan kontraknya. Jangan menghapus tests hanya agar test suite kembali hijau.
+
+## 8.3 Build dan static validation
+
+Jalankan seluruh pemeriksaan yang relevan berdasarkan scripts aktual dalam `package.json`, termasuk:
+
+- TypeScript type checking.
+- Lint.
+- Unit tests.
+- Integration tests yang tersedia.
+- Production build.
+
+Jangan mengasumsikan script bernama `test`, `lint`, atau `build` tersedia sebelum memeriksanya.
+
+Jika ada test yang gagal, perbaiki penyebabnya. Jangan menyembunyikan error dengan menonaktifkan test, menambahkan `any` secara luas, atau melemahkan assertion.
+
+## 8.4 GitHub Actions
+
+Periksa apakah repository sudah mempunyai CI workflow.
+
+Jika belum ada, dan struktur project memungkinkan, buat workflow CI minimal yang:
+
+1. Menggunakan Node version yang sesuai dengan project.
+2. Menggunakan package manager dan lockfile yang benar.
+3. Menginstal dependency secara reproducible.
+4. Menjalankan type checking jika tersedia.
+5. Menjalankan lint jika tersedia.
+6. Menjalankan tests.
+7. Menjalankan production build.
+
+CI tidak boleh membutuhkan API key pengguna untuk menjalankan unit tests.
+
+Live benchmark tetap harus opt-in dan tidak menjadi bagian dari default CI.
+
+Jangan menyatakan CI telah lulus sebelum ada workflow run yang benar-benar berhasil.
+
+---
+
+# BAGIAN 9 — ACCEPTANCE GATE DAN URUTAN IMPLEMENTASI
+
+Implementasikan perbaikan secara bertahap.
+
+## Gate 0 — Baseline
+
+- Repository berhasil diperiksa.
+- Temuan audit diverifikasi.
+- Tidak ada perubahan pengguna yang tertimpa.
+- Dependency dan test runner diketahui.
+
+## Gate 1 — Cache correctness
+
+- Fingerprint content-based tersedia.
+- Seluruh cache utama menggunakannya.
+- Repair invalidation benar.
+- Cache regression tests lulus.
+
+## Gate 2 — Quota correctness
+
+- Reservation atomic.
+- Dispatch idempotent.
+- Settlement idempotent.
+- RPD/RPM/TPM memperhitungkan reservation secara benar.
+- TTL tidak menghilangkan dispatched usage.
+- Client menunggu lifecycle server.
+- Degraded mode eksplisit.
+- Quota concurrency tests lulus.
+
+## Gate 3 — Knowledge Graph integrity
+
+- Metadata-preserving merge.
+- Evidence preservation.
+- Edge/reference remapping.
+- Candidate detection tidak bias terhadap 120 node pertama.
+- KG regression tests lulus.
+
+## Gate 4 — Quality semantics
+
+- Structural dan semantic verification terpisah.
+- `reconciled` memiliki arti yang jelas.
+- Targeted semantic verification tersedia.
+- Sampling memiliki coverage yang representatif.
+
+## Gate 5 — Observability dan routing
+
+- Production metrics tersedia.
+- Simulation dan live benchmark terpisah.
+- Model discovery dan quota assumptions diperjelas.
+- Unknown model ditangani dengan aman.
+
+## Gate 6 — Final verification
+
+- Git hygiene selesai.
+- Regression suite lulus.
+- Type check, lint, dan build lulus sesuai scripts aktual.
+- CI workflow tersedia apabila memungkinkan.
+- Tidak ada klaim keberhasilan yang belum diverifikasi.
+
+P1 harus diprioritaskan. Jangan mengorbankan correctness pada Gate 1 sampai Gate 3 demi mengejar penyelesaian fitur tambahan.
+
+Jika sebuah bagian terhalang oleh keterbatasan arsitektur yang nyata, jangan membuat implementasi setengah jadi yang berpura-pura menyelesaikan masalah. Lanjutkan pekerjaan independen lainnya, lalu dokumentasikan blocker tersebut secara spesifik.
+
+---
+
+# BAGIAN 10 — FINAL REPORT
+
+Setelah implementasi selesai, buat laporan teknis yang dapat diverifikasi.
+
+Gunakan format berikut.
+
+## A. Ringkasan perubahan
+
+Jelaskan apa yang berubah dan mengapa.
+
+## B. Status implementasi
+
+Gunakan tabel:
+
+| Area | Status | Bukti |
+|---|---|---|
+| Content-based fingerprint | Implemented / Partial / Blocked | File dan fungsi |
+| Cache invalidation | Implemented / Partial / Blocked | File dan fungsi |
+| Atomic quota reservation | Implemented / Partial / Blocked | File dan fungsi |
+| Idempotent dispatch | Implemented / Partial / Blocked | File dan fungsi |
+| Idempotent settlement | Implemented / Partial / Blocked | File dan fungsi |
+| RPD accounting | Implemented / Partial / Blocked | File dan fungsi |
+| Degraded mode | Implemented / Partial / Blocked | File dan fungsi |
+| KG metadata merge | Implemented / Partial / Blocked | File dan fungsi |
+| Evidence preservation | Implemented / Partial / Blocked | File dan fungsi |
+| Graph sampling coverage | Implemented / Partial / Blocked | File dan fungsi |
+| Semantic verification | Implemented / Partial / Blocked | File dan fungsi |
+| Production instrumentation | Implemented / Partial / Blocked | File dan fungsi |
+| Live benchmark | Implemented / Not executed / Blocked | Bukti |
+| Model discovery | Implemented / Partial / Blocked | File dan fungsi |
+| Runtime Git hygiene | Implemented / Partial / Blocked | Bukti |
+| CI | Passed / Failed / Not configured | Workflow run |
+
+## C. Test results
+
+Laporkan angka aktual:
+
+- Total tests.
+- Passed.
+- Failed.
+- Skipped.
+- Type check.
+- Lint.
+- Build.
+
+Jelaskan hasil test baru dan regression test secara terpisah.
+
+Jangan menggunakan angka contoh atau angka dari laporan sebelumnya.
+
+## D. File yang berubah
+
+Daftar file baru, file yang dimodifikasi, dan file yang dihapus.
+
+Untuk setiap file penting, jelaskan tanggung jawab perubahannya.
+
+## E. Remaining limitations
+
+Tuliskan secara terbuka hal-hal berikut apabila belum dapat diverifikasi:
+
+- Provider quota aktual.
+- Live Gemini benchmark.
+- Ketersediaan keenam proyek/API key.
+- Behavior deployment multi-process.
+- CI yang belum benar-benar dijalankan.
+- Semantic verification yang belum dilakukan.
+
+Jangan mengklaim keberhasilan pada area yang hanya disimulasikan.
+
+## F. Final technical verdict
+
+Berikan evaluasi singkat terhadap:
+
+- Cache correctness.
+- Quota consistency.
+- KG integrity.
+- Quality verification.
+- Production observability.
+- Regression safety.
+
+Tentukan apakah V3.1 sudah memenuhi acceptance gate atau masih memiliki blocker.
+
+---
+
+# INSTRUKSI PENUTUP — JANGAN MENGGESER HALUAN
+
+Ini adalah final correctness patch untuk TheaLearn V3.
+
+Aku tidak meminta arsitektur baru, fitur baru, ataupun putaran optimisasi yang tidak berujung.
+
+**Pertahankan keuntungan V3. Perbaiki kelemahannya. Buktikan hasilnya dengan pengujian.**
+
+Prioritas tertinggi adalah tiga fondasi:
+
+1. **Cache identity:** sistem harus mengetahui kapan dua artefak benar-benar berbeda.
+2. **Quota transaction:** sistem harus mengetahui request mana yang sudah dicadangkan, dikirim, dan diselesaikan tanpa menghitungnya dua kali.
+3. **Knowledge Graph integrity:** sistem harus mempertahankan seluruh informasi dan keterlacakan ketika konsep digabung.
+
+Setelah ketiga fondasi itu benar, selesaikan quality verification, production instrumentation, model discovery, dan repository hygiene.
+
+Jangan menambah kompleksitas hanya agar sistem terlihat lebih canggih. Setiap abstraksi baru harus mempunyai alasan teknis dan memberikan manfaat yang dapat diuji.
+
+Jangan mengubah bagian yang sudah benar hanya demi konsistensi gaya implementasi.
+
+Jangan berhenti pada penulisan rencana. **Implementasikan perubahan langsung, jalankan pengujian, perbaiki regression yang muncul, dan berikan final technical report berdasarkan bukti aktual.**
+
+Targetnya adalah **TheaLearn V3.1: correctness-first, quota-consistent, cache-safe, knowledge-preserving, dan production-observable.**
+
+Setelah patch ini, anggap arsitektur V3 selesai untuk siklus optimisasi saat ini. Perubahan berikutnya harus didasarkan pada bug nyata, kebutuhan pengguna, atau hasil pengukuran produksi, bukan optimisasi spekulatif.

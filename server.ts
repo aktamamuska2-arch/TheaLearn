@@ -1567,7 +1567,7 @@ async function startServer() {
         leaseId: typeof body.leaseId === 'string' ? body.leaseId : undefined,
         inputEstimated: typeof body.inputEstimated === 'number' ? body.inputEstimated : undefined,
       });
-      res.status(result.ok ? 200 : 429).json(result);
+      res.status(result.ok ? 200 : result.httpStatus || 429).json(result);
     } catch {
       res.status(500).json({ error: { message: 'Failed to reserve quota bucket.' } });
     }
@@ -1587,9 +1587,28 @@ async function startServer() {
         leaseId: body.leaseId,
         inputEstimated: typeof body.inputEstimated === 'number' ? body.inputEstimated : undefined,
       });
-      res.status(result.ok ? 200 : 400).json(result);
+      res.status(result.ok ? 200 : result.httpStatus || 400).json(result);
     } catch {
       res.status(500).json({ error: { message: 'Failed to mark quota dispatch.' } });
+    }
+  });
+
+  app.post('/api/gemini/quota/release', async (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || typeof body.modelId !== 'string' || typeof body.leaseId !== 'string') {
+      res.status(400).json({ error: { message: 'modelId and leaseId are required.' } });
+      return;
+    }
+    try {
+      const result = await sharedServerQuotaLedger.release({
+        projectId: typeof body.projectId === 'string' ? body.projectId : '',
+        modelId: body.modelId,
+        slotIndex: typeof body.slotIndex === 'number' ? body.slotIndex : undefined,
+        leaseId: body.leaseId,
+      });
+      res.status(result.ok ? 200 : result.httpStatus || 409).json(result);
+    } catch {
+      res.status(500).json({ error: { message: 'Failed to release quota lease.' } });
     }
   });
 
@@ -1626,7 +1645,7 @@ async function startServer() {
         errorMsg: typeof body.errorMsg === 'string' ? body.errorMsg : undefined,
         trace: body.trace && typeof body.trace === 'object' ? body.trace : undefined,
       });
-      res.status(result.ok ? 200 : 400).json(result);
+      res.status(result.ok ? 200 : result.httpStatus || 400).json(result);
     } catch {
       res.status(500).json({ error: { message: 'Failed to settle quota lease.' } });
     }
@@ -1682,25 +1701,43 @@ async function startServer() {
         const ai = createGeminiClient(cfg.apiKey);
         const pager = await ai.models.list({ config: { pageSize: 50 } });
         const seenIds = new Set<string>();
-        const normalized: Array<{ id: string; provider: 'gemini'; owned_by: string }> = [];
+        const normalized: Array<{
+          id: string;
+          provider: 'gemini';
+          owned_by: string;
+          source?: 'curated' | 'discovered';
+          capabilityStatus?: 'supported' | 'unsupported' | 'unknown';
+        }> = [];
 
         for (const id of GEMINI_CURATED_MODELS) {
           seenIds.add(id);
-          normalized.push({ id, provider: 'gemini', owned_by: 'google-ai-studio' });
+          normalized.push({
+            id,
+            provider: 'gemini',
+            owned_by: 'google-ai-studio',
+            source: 'curated',
+            capabilityStatus: 'unknown',
+          });
         }
 
         const liveIds: string[] = [];
-        const supportsTextGeneration = (item: Record<string, unknown>): boolean => {
+        const modelStatuses: Record<string, 'supported' | 'unsupported' | 'unknown'> = {};
+        const classifyTextGenerationCapability = (
+          item: Record<string, unknown>
+        ): 'supported' | 'unsupported' | 'unknown' => {
           const actions = Array.isArray(item.supportedActions)
             ? item.supportedActions
             : Array.isArray(item.supportedGenerationMethods)
             ? item.supportedGenerationMethods
             : null;
-          if (!actions || actions.length === 0) return true;
+          // Unknown capability metadata MUST NOT be treated as supported
+          if (!actions || actions.length === 0) return 'unknown';
           return actions.some((a) => {
             const s = String(a || '').toLowerCase();
             return s.includes('generatecontent') || s.includes('interaction') || s.includes('chat');
-          });
+          })
+            ? 'supported'
+            : 'unsupported';
         };
 
         const rawModels: Array<Record<string, unknown>> = [];
@@ -1726,25 +1763,48 @@ async function startServer() {
           if (!cleanId || GEMINI_NON_CHAT_MODEL_RE.test(cleanId)) {
             continue;
           }
-          if (!supportsTextGeneration(item)) {
+          const capStatus = classifyTextGenerationCapability(item);
+          modelStatuses[cleanId.toLowerCase()] = capStatus;
+          if (capStatus === 'unsupported') {
             continue;
           }
-          liveIds.push(cleanId);
-          if (!seenIds.has(cleanId)) {
+          if (capStatus === 'supported') {
+            liveIds.push(cleanId);
+          }
+          const existing = normalized.find((m) => m.id === cleanId);
+          if (existing) {
+            existing.source = 'discovered';
+            existing.capabilityStatus = capStatus;
+          } else if (!seenIds.has(cleanId)) {
             seenIds.add(cleanId);
-            normalized.push({ id: cleanId, provider: 'gemini', owned_by: 'google-ai-studio' });
+            normalized.push({
+              id: cleanId,
+              provider: 'gemini',
+              owned_by: 'google-ai-studio',
+              source: 'discovered',
+              capabilityStatus: capStatus,
+            });
           }
         }
 
         const headerProjectId =
           typeof req.headers['x-project-id'] === 'string' ? req.headers['x-project-id'].trim() : '';
-        if (headerProjectId && liveIds.length > 0) {
+        if (headerProjectId && (liveIds.length > 0 || Object.keys(modelStatuses).length > 0)) {
           await sharedServerQuotaLedger
-            .updateCapabilities({ projectId: headerProjectId, availableModels: liveIds })
+            .updateCapabilities({
+              projectId: headerProjectId,
+              availableModels: liveIds,
+              modelStatuses,
+            })
             .catch(() => undefined);
         }
 
-        res.status(200).json({ data: normalized, availableIds: liveIds, provider: 'gemini' });
+        res.status(200).json({
+          data: normalized,
+          availableIds: liveIds,
+          modelStatuses,
+          provider: 'gemini',
+        });
         return;
       } catch (err) {
         const mapped = parseGeminiSdkError(err);

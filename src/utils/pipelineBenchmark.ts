@@ -639,14 +639,38 @@ async function executeStrategyOnSet(params: {
   };
 }
 
+export const SIMULATION_BENCHMARK_KIND = 'simulation' as const;
+
+export interface LivePipelineBenchmarkResult {
+  benchmarkKind: 'live';
+  executedAt: string;
+  studySetId: string;
+  modelId: string;
+  kgNodeCount: number;
+  kgEdgeCount: number;
+  studyGuideSections: number;
+  durationMs: number;
+  actualProviderRequests: number;
+  requestAttempts: number;
+  retries: number;
+  cacheHits: number;
+  cacheMisses: number;
+  actualInputTokens: number;
+  actualOutputTokens: number;
+  actualThinkingTokens: number;
+  estimatedInputTokens: number;
+  structuralStatus?: 'passed' | 'failed';
+  semanticStatus?: 'pending' | 'passed' | 'needs_review' | 'failed' | 'unavailable';
+}
+
 /**
- * Runs the instrumented OFFLINE mocked-provider benchmark across all 6 scenarios
+ * Runs the instrumented OFFLINE SIMULATION (mocked-provider) benchmark across all 6 scenarios
  * comparing V2 Baseline vs Batch-First vs Adaptive Hybrid V3.
  *
- * NOTE: Uses a deterministic mocked LLM adapter. Live Gemini API latency, TPM,
- * and quota savings are NOT measured here.
+ * IMPORTANT: Uses a deterministic mocked LLM adapter. This does NOT measure live Gemini API
+ * latency, TPM, or real quota savings.
  */
-export async function runPipelineBenchmark(): Promise<BenchmarkScenarioReport[]> {
+export async function runSimulationBenchmark(): Promise<BenchmarkScenarioReport[]> {
   const scenarios: BenchmarkScenarioId[] = [
     'short',
     'medium',
@@ -699,4 +723,66 @@ export async function runPipelineBenchmark(): Promise<BenchmarkScenarioReport[]>
   }
 
   return reports;
+}
+
+/**
+ * @deprecated Use `runSimulationBenchmark()` so callers explicitly acknowledge mocked simulation results.
+ */
+export async function runPipelineBenchmark(): Promise<BenchmarkScenarioReport[]> {
+  return runSimulationBenchmark();
+}
+
+/**
+ * Opt-in LIVE pipeline benchmark wrapper. NEVER auto-executed by startup, unit tests, or CI.
+ * Callers must explicitly pass `confirmLiveApiCalls: true` and provide real production runner callbacks.
+ */
+export async function runLivePipelineBenchmark(params: {
+  confirmLiveApiCalls: boolean;
+  studySet: StudySet;
+  modelId: string;
+  runKnowledgeGraph: (studySet: StudySet) => Promise<KnowledgeGraphData>;
+  runStudyGuide: (studySet: StudySet) => Promise<StudyGuideData>;
+  readMetrics: () => {
+    actualProviderRequests: number;
+    requestAttempts: number;
+    retries: number;
+    cacheHits: number;
+    cacheMisses: number;
+    actualInputTokens: number;
+    actualOutputTokens: number;
+    actualThinkingTokens: number;
+    estimatedInputTokens: number;
+  };
+}): Promise<LivePipelineBenchmarkResult> {
+  if (!params.confirmLiveApiCalls) {
+    throw new Error('Live benchmark requires explicit confirmLiveApiCalls: true.');
+  }
+  const before = params.readMetrics();
+  const started = performance.now();
+  const kg = await params.runKnowledgeGraph(params.studySet);
+  const sg = await params.runStudyGuide({ ...params.studySet, knowledgeGraph: kg });
+  const durationMs = Math.round(performance.now() - started);
+  const after = params.readMetrics();
+
+  return {
+    benchmarkKind: 'live',
+    executedAt: new Date().toISOString(),
+    studySetId: params.studySet.id,
+    modelId: params.modelId,
+    kgNodeCount: kg.nodes.length,
+    kgEdgeCount: kg.edges.length,
+    studyGuideSections: sg.sections.length,
+    durationMs,
+    actualProviderRequests: after.actualProviderRequests - before.actualProviderRequests,
+    requestAttempts: after.requestAttempts - before.requestAttempts,
+    retries: after.retries - before.retries,
+    cacheHits: after.cacheHits - before.cacheHits,
+    cacheMisses: after.cacheMisses - before.cacheMisses,
+    actualInputTokens: after.actualInputTokens - before.actualInputTokens,
+    actualOutputTokens: after.actualOutputTokens - before.actualOutputTokens,
+    actualThinkingTokens: after.actualThinkingTokens - before.actualThinkingTokens,
+    estimatedInputTokens: after.estimatedInputTokens - before.estimatedInputTokens,
+    structuralStatus: sg.auditSummary?.structuralStatus,
+    semanticStatus: sg.auditSummary?.semanticStatus,
+  };
 }

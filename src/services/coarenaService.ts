@@ -176,10 +176,21 @@ import {
   detectAmbiguousGraphConflicts,
 } from '../utils/knowledgeGraphConsolidation';
 import {
+  computeContentFingerprint,
+  computeKnowledgeGraphContentFingerprint,
+  computeStudyGuideContentFingerprint,
+} from '../utils/contentFingerprint';
+import {
+  recordCacheEvent,
+  recordProviderRequestMetric,
+  type CoordinationMode,
+} from '../utils/productionMetrics';
+import {
   buildStratifiedSourceSample,
   mapUnifiedEvaluationToStudyGuideAuditSummary,
   revalidateAfterRepair,
   runTargetedKnowledgeGraphRepair,
+  runTargetedSemanticVerification,
   runTargetedStudyGuideRepair,
   runUnifiedQualityEvaluation,
 } from '../utils/unifiedQualityEvaluator';
@@ -392,17 +403,49 @@ export interface CoarenaCallResult {
   usage?: NormalizedTokenUsage;
 }
 
-function syncServerQuotaEvent(endpoint: string, payload: Record<string, unknown>): void {
-  if (typeof window === 'undefined' || typeof fetch !== 'function') return;
-  try {
-    void fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }).catch(() => undefined);
-  } catch {
-    // Best-effort sync; local router remains authoritative in offline/test contexts
+async function postServerQuotaJson(
+  endpoint: string,
+  payload: Record<string, unknown>,
+  options?: { timeoutMs?: number; retries?: number; signal?: AbortSignal }
+): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null }> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') {
+    return { ok: false, status: 0, data: null };
   }
+  const timeoutMs = options?.timeoutMs ?? 2000;
+  const maxAttempts = Math.max(1, 1 + (options?.retries ?? 0));
+  let lastStatus = 0;
+  let lastData: Record<string, unknown> | null = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    const onParentAbort = () => controller.abort();
+    options?.signal?.addEventListener('abort', onParentAbort, { once: true });
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      lastStatus = res.status;
+      lastData = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      if (res.ok || (res.status >= 400 && res.status < 500)) {
+        return { ok: res.ok, status: res.status, data: lastData };
+      }
+    } catch {
+      if (options?.signal?.aborted) {
+        throw createAbortError();
+      }
+    } finally {
+      clearTimeout(timeout);
+      options?.signal?.removeEventListener('abort', onParentAbort);
+    }
+    if (attempt < maxAttempts - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 120 * (attempt + 1)));
+    }
+  }
+  return { ok: false, status: lastStatus, data: lastData };
 }
 
 async function acquireServerGeminiReservation(payload: {
@@ -413,57 +456,65 @@ async function acquireServerGeminiReservation(payload: {
   inputEstimated: number;
   signal?: AbortSignal;
 }): Promise<
-  | { mode: 'granted'; leaseId: string; bucketKey: string }
-  | { mode: 'denied'; reason: string; retryAfterMs: number }
-  | { mode: 'fallback_local' }
+  | { mode: 'granted'; leaseId: string; bucketKey: string; coordinationMode: 'coordinated' }
+  | { mode: 'denied'; reason: string; retryAfterMs: number; coordinationMode: 'blocked' }
+  | { mode: 'fallback_local'; coordinationMode: 'degraded_local' }
 > {
   if (typeof window === 'undefined' || typeof fetch !== 'function') {
-    return { mode: 'fallback_local' };
+    return { mode: 'fallback_local', coordinationMode: 'degraded_local' };
   }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 1800);
-  const onParentAbort = () => controller.abort();
-  payload.signal?.addEventListener('abort', onParentAbort, { once: true });
-  try {
-    const res = await fetch('/api/gemini/quota/reserve', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        projectId: payload.projectId,
-        modelId: payload.modelId,
-        slotIndex: payload.slotIndex,
-        leaseId: payload.leaseId,
-        inputEstimated: payload.inputEstimated,
-      }),
-      signal: controller.signal,
-    });
-    const json = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      leaseId?: string;
-      bucketKey?: string;
-      reason?: string;
-      retryAfterMs?: number;
-    } | null;
-    if (res.ok && json?.ok && json.leaseId && json.bucketKey) {
-      return { mode: 'granted', leaseId: json.leaseId, bucketKey: json.bucketKey };
-    }
-    if (res.status === 429 && json && !json.ok) {
-      return {
-        mode: 'denied',
-        reason: String(json.reason || 'rate_limited'),
-        retryAfterMs: typeof json.retryAfterMs === 'number' ? json.retryAfterMs : 5000,
-      };
-    }
-    return { mode: 'fallback_local' };
-  } catch {
-    if (payload.signal?.aborted) {
-      throw createAbortError();
-    }
-    return { mode: 'fallback_local' };
-  } finally {
-    clearTimeout(timeout);
-    payload.signal?.removeEventListener('abort', onParentAbort);
+  const res = await postServerQuotaJson(
+    '/api/gemini/quota/reserve',
+    {
+      projectId: payload.projectId,
+      modelId: payload.modelId,
+      slotIndex: payload.slotIndex,
+      leaseId: payload.leaseId,
+      inputEstimated: payload.inputEstimated,
+    },
+    { timeoutMs: 1800, retries: 0, signal: payload.signal }
+  );
+  if (res.ok && res.data?.ok && typeof res.data.leaseId === 'string' && typeof res.data.bucketKey === 'string') {
+    return {
+      mode: 'granted',
+      leaseId: res.data.leaseId,
+      bucketKey: res.data.bucketKey,
+      coordinationMode: 'coordinated',
+    };
   }
+  if (res.status === 429 && res.data && !res.data.ok) {
+    return {
+      mode: 'denied',
+      reason: String(res.data.reason || 'rate_limited'),
+      retryAfterMs: typeof res.data.retryAfterMs === 'number' ? res.data.retryAfterMs : 5000,
+      coordinationMode: 'blocked',
+    };
+  }
+  return { mode: 'fallback_local', coordinationMode: 'degraded_local' };
+}
+
+async function confirmServerGeminiDispatch(
+  payload: Record<string, unknown>,
+  signal?: AbortSignal
+): Promise<{ ok: boolean; status: number; coordinationMode: CoordinationMode }> {
+  const res = await postServerQuotaJson('/api/gemini/quota/dispatch', payload, {
+    timeoutMs: 1800,
+    retries: 1,
+    signal,
+  });
+  if (res.ok) return { ok: true, status: res.status, coordinationMode: 'coordinated' };
+  if (res.status === 404 || res.status === 409 || res.status === 429) {
+    return { ok: false, status: res.status, coordinationMode: 'blocked' };
+  }
+  return { ok: false, status: res.status, coordinationMode: 'degraded_local' };
+}
+
+async function releaseServerGeminiLease(payload: Record<string, unknown>): Promise<void> {
+  await postServerQuotaJson('/api/gemini/quota/release', payload, { timeoutMs: 1800, retries: 1 });
+}
+
+async function settleServerGeminiLease(payload: Record<string, unknown>): Promise<void> {
+  await postServerQuotaJson('/api/gemini/quota/settle', payload, { timeoutMs: 2200, retries: 1 });
 }
 
 function makeOperationId(prefix: string): string {
@@ -1155,6 +1206,7 @@ export async function callCoarenaWithFailover({
           : provider;
       let effectiveServerLeaseId = geminiLease.leaseId;
       let effectiveServerBucketKey = geminiLease.bucketKey;
+      let coordinationMode: CoordinationMode = 'degraded_local';
 
       // Authoritative backend reservation in browser mode (prevents multi-tab race bursts)
       if (provider === 'gemini') {
@@ -1166,9 +1218,24 @@ export async function callCoarenaWithFailover({
           inputEstimated: estimatedGeminiTokens,
           signal,
         });
+        coordinationMode = srvReserve.coordinationMode;
         if (srvReserve.mode === 'denied') {
           geminiLease.settle('aborted_before_dispatch');
           rateLease.release();
+          recordProviderRequestMetric({
+            modelId: effectiveModel,
+            slotId: `slot-${candidate.slotIndex}`,
+            projectId: slotProjectId,
+            operation: artifactType,
+            attempt: waitRound * Math.max(1, plannedAttempts.length) + pIdx + 1,
+            isRetry: waitRound > 0 || pIdx > 0,
+            durationMs: 0,
+            ok: false,
+            statusCode: 429,
+            errorCode: srvReserve.reason,
+            estimatedInputTokens: estimatedGeminiTokens,
+            coordinationMode: 'blocked',
+          });
           if (
             srvReserve.retryAfterMs < Infinity &&
             (geminiRetryWaitMs === null || srvReserve.retryAfterMs < geminiRetryWaitMs)
@@ -1198,7 +1265,26 @@ export async function callCoarenaWithFailover({
         dailyExhausted?: boolean;
         errorMsg?: string;
       }) => {
-        if (provider !== 'gemini') return;
+        if (provider !== 'gemini') {
+          recordProviderRequestMetric({
+            modelId: effectiveModel,
+            slotId: `slot-${candidate.slotIndex}`,
+            projectId: slotProjectId,
+            operation: artifactType,
+            attempt: attemptNumber,
+            isRetry: attemptNumber > 1,
+            durationMs: params.latencyMs,
+            ok: params.outcome === 'success',
+            statusCode: params.httpStatus,
+            errorCode: params.retryReason,
+            estimatedInputTokens: estimatedGeminiTokens,
+            actualInputTokens: params.usage?.metadataSource === 'provider' ? params.usage.inputActual : undefined,
+            actualOutputTokens: params.usage?.metadataSource === 'provider' ? params.usage.outputActual : undefined,
+            actualThinkingTokens: params.usage?.metadataSource === 'provider' ? params.usage.thinkingActual : undefined,
+            coordinationMode,
+          });
+          return;
+        }
         if (!leaseSettled) {
           geminiLease.settle(params.outcome, params.usage);
           leaseSettled = true;
@@ -1209,6 +1295,23 @@ export async function callCoarenaWithFailover({
           params.outcome === 'aborted_before_dispatch' || params.outcome === 'aborted_after_dispatch'
             ? 'aborted'
             : params.outcome;
+        recordProviderRequestMetric({
+          modelId: effectiveModel,
+          slotId: `slot-${candidate.slotIndex}`,
+          projectId: slotProjectId,
+          operation: artifactType,
+          attempt: attemptNumber,
+          isRetry: attemptNumber > 1,
+          durationMs: params.latencyMs,
+          ok: params.outcome === 'success',
+          statusCode: params.httpStatus,
+          errorCode: params.retryReason,
+          estimatedInputTokens: estimatedGeminiTokens,
+          actualInputTokens: traceUsage.metadataSource === 'provider' ? traceUsage.inputActual : undefined,
+          actualOutputTokens: traceUsage.metadataSource === 'provider' ? traceUsage.outputActual : undefined,
+          actualThinkingTokens: traceUsage.metadataSource === 'provider' ? traceUsage.thinkingActual : undefined,
+          coordinationMode,
+        });
         recordGeminiRequestTrace({
           operationId: effectiveOperationId,
           requestId: params.requestId || effectiveServerLeaseId || makeTraceId('req'),
@@ -1224,7 +1327,17 @@ export async function callCoarenaWithFailover({
           retryReason: params.retryReason,
           httpStatus: params.httpStatus,
         });
-        syncServerQuotaEvent('/api/gemini/quota/settle', {
+        if (params.outcome === 'aborted_before_dispatch' && !leaseDispatched) {
+          void releaseServerGeminiLease({
+            bucketKey: effectiveServerBucketKey,
+            projectId: slotProjectId,
+            slotIndex: candidate.slotIndex,
+            modelId: effectiveModel,
+            leaseId: effectiveServerLeaseId,
+          });
+          return;
+        }
+        void settleServerGeminiLease({
           bucketKey: effectiveServerBucketKey,
           projectId: slotProjectId,
           slotIndex: candidate.slotIndex,
@@ -1286,16 +1399,32 @@ export async function callCoarenaWithFailover({
           const endpoint = reqStream ? '/api/coarena/chat/stream' : '/api/coarena/chat';
           if (provider === 'gemini' && !leaseDispatched) {
             throwIfAborted(signal);
+            if (coordinationMode === 'coordinated') {
+              const dispatchAck = await confirmServerGeminiDispatch(
+                {
+                  bucketKey: effectiveServerBucketKey,
+                  projectId: slotProjectId,
+                  slotIndex: candidate.slotIndex,
+                  modelId: effectiveModel,
+                  leaseId: effectiveServerLeaseId,
+                  inputEstimated: estimatedGeminiTokens,
+                },
+                signal
+              );
+              if (!dispatchAck.ok && dispatchAck.coordinationMode === 'blocked') {
+                await releaseServerGeminiLease({
+                  bucketKey: effectiveServerBucketKey,
+                  projectId: slotProjectId,
+                  slotIndex: candidate.slotIndex,
+                  modelId: effectiveModel,
+                  leaseId: effectiveServerLeaseId,
+                });
+                throw new Error(`Server quota dispatch rejected (HTTP ${dispatchAck.status})`);
+              }
+              coordinationMode = dispatchAck.coordinationMode;
+            }
             leaseDispatched = true;
             geminiLease.markDispatched();
-            syncServerQuotaEvent('/api/gemini/quota/dispatch', {
-              bucketKey: effectiveServerBucketKey,
-              projectId: slotProjectId,
-              slotIndex: candidate.slotIndex,
-              modelId: effectiveModel,
-              leaseId: effectiveServerLeaseId,
-              inputEstimated: estimatedGeminiTokens,
-            });
           }
           const response = await fetch(endpoint, {
             method: 'POST',
@@ -5496,6 +5625,7 @@ export async function generateStudyGuide(params: {
   signal?: AbortSignal;
   forceRegenerate?: boolean;
   useLegacyCouncil?: boolean;
+  verifySemanticsAfterRepair?: boolean;
   onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
   onActiveSlotChange: (idx: number) => void;
@@ -5506,20 +5636,27 @@ export async function generateStudyGuide(params: {
 }): Promise<StudyGuideData> {
   throwIfAborted(params.signal);
   const currentMaterialFp = computeMaterialFingerprint(params.studySet);
+  const initialKgFp = params.studySet.knowledgeGraph
+    ? computeKnowledgeGraphContentFingerprint(params.studySet.knowledgeGraph)
+    : 'no_kg';
   const sgCacheDesc = {
     materialFingerprint: currentMaterialFp,
     artifactType: 'study_guide' as const,
     promptVersion: ARTIFACT_PROMPT_VERSIONS.study_guide,
     schemaVersion: KG_SCHEMA_VERSION,
     modelId: params.model,
-    dependencyFingerprint: params.studySet.knowledgeGraph
-      ? `${params.studySet.knowledgeGraph.id || 'kg'}:v${params.studySet.knowledgeGraph.version || 0}`
-      : 'no_kg',
+    dependencyFingerprint: initialKgFp,
     configSignature: buildArtifactConfigSignature({
       language: params.studySet.language,
       explanationLanguage: params.studySet.explanationLanguage,
       subjectFocus: params.studySet.subjectFocus,
-      mode: params.useLegacyCouncil ? 'legacy' : 'unified_v3',
+      mode: params.useLegacyCouncil ? 'legacy' : 'unified_v31',
+      rubricVersion: ARTIFACT_PROMPT_VERSIONS.unified_evaluation,
+      segmentationConfig: {
+        batchTokenBudget: 7000,
+        structuredSegmentTokenBudget: 18000,
+        multiSegmentMaxChars: 18000,
+      },
     }),
   };
 
@@ -5532,6 +5669,7 @@ export async function generateStudyGuide(params: {
         knowledgeGraph: params.studySet.knowledgeGraph,
       })
     ) {
+      recordCacheEvent(true);
       params.onTraceEvent?.({
         id: makeTraceId(),
         timestamp: Date.now(),
@@ -5543,6 +5681,7 @@ export async function generateStudyGuide(params: {
     }
     const cachedSg = sharedArtifactCache.get<StudyGuideData>(sgCacheDesc);
     if (cachedSg) {
+      recordCacheEvent(true);
       const stats = sharedArtifactCache.getStats();
       params.onTraceEvent?.({
         id: makeTraceId(),
@@ -5554,6 +5693,7 @@ export async function generateStudyGuide(params: {
       });
       return cachedSg;
     }
+    recordCacheEvent(false);
   }
 
   const sgBudget = computeAdaptiveSegmentBudget(params.studySet, {
@@ -6026,6 +6166,8 @@ export async function generateStudyGuide(params: {
     let repairedNodeIds: string[] = [];
     let postRepairVerified = false;
     let remainingRepairIssues: string[] = [];
+    let semanticStatus: 'pending' | 'passed' | 'needs_review' | 'failed' | 'unavailable' | undefined;
+    let semanticNote: string | undefined;
     let evaluationSummary;
     const evalCacheDesc = {
       materialFingerprint: currentMaterialFp,
@@ -6033,12 +6175,22 @@ export async function generateStudyGuide(params: {
       promptVersion: ARTIFACT_PROMPT_VERSIONS.unified_evaluation,
       schemaVersion: KG_SCHEMA_VERSION,
       modelId: params.model,
-      dependencyFingerprint: `${allSections.length}:${initialOverview.length}:${
-        params.studySet.knowledgeGraph?.nodes?.length || 0
-      }`,
+      dependencyFingerprint: computeContentFingerprint({
+        sourceSample: sourceExcerptForEval,
+        knowledgeGraph: activeKgForRepair
+          ? computeKnowledgeGraphContentFingerprint(activeKgForRepair)
+          : 'no_kg',
+        studyGuide: computeStudyGuideContentFingerprint({
+          overview: initialOverview,
+          sections: allSections,
+          conceptConnections: dedupedConnections,
+        }),
+        rubricVersion: ARTIFACT_PROMPT_VERSIONS.unified_evaluation,
+      }),
       configSignature: buildArtifactConfigSignature({
         language: params.studySet.language,
         subjectFocus: params.studySet.subjectFocus,
+        rubricVersion: ARTIFACT_PROMPT_VERSIONS.unified_evaluation,
       }),
     };
 
@@ -6051,6 +6203,9 @@ export async function generateStudyGuide(params: {
             usedSlotIndex: number;
           }>(evalCacheDesc)
         : null;
+      if (!params.forceRegenerate) {
+        recordCacheEvent(Boolean(cachedEval));
+      }
 
       const evalRes =
         cachedEval ??
@@ -6150,6 +6305,24 @@ export async function generateStudyGuide(params: {
         });
         postRepairVerified = postVal.verified;
         remainingRepairIssues = postVal.remainingHighIssuesForTargets;
+        if (postVal.verified && params.verifySemanticsAfterRepair) {
+          const semRes = await runTargetedSemanticVerification({
+            sourceExcerpt: sourceExcerptForEval,
+            knowledgeGraph: activeKgForRepair,
+            sections: finalSections,
+            repairedSectionIndices: repairedIndices,
+            repairedNodeIds,
+            language: params.studySet.language === 'en' ? 'en' : 'id',
+            callAgent: unifiedCallAgent,
+          });
+          semanticStatus = semRes.semanticStatus;
+          semanticNote = semRes.note;
+        } else {
+          semanticStatus = 'pending';
+          semanticNote = postVal.verified
+            ? 'Integritas struktural pasca-perbaikan lulus; verifikasi semantik terarah belum dijalankan.'
+            : 'Perbaikan belum lulus integritas struktural; verifikasi semantik menunggu.';
+        }
         params.onTraceEvent?.({
           id: makeTraceId(),
           timestamp: Date.now(),
@@ -6158,7 +6331,7 @@ export async function generateStudyGuide(params: {
           artifactType: 'audit',
           slotIndex: evalRes.usedSlotIndex,
           modelId: evalRes.modelId,
-          title: `Re-validasi Pasca-Perbaikan: ${postVal.verified ? 'TERVERIFIKASI' : 'UNVERIFIED'}`,
+          title: `Re-validasi Pasca-Perbaikan: ${postVal.verified ? 'STRUKTURAL LULUS' : 'UNVERIFIED'} (semantik: ${semanticStatus})`,
           detail:
             postVal.remainingHighIssuesForTargets.length > 0
               ? `Isu tersisa: ${postVal.remainingHighIssuesForTargets.join(', ')}`
@@ -6167,8 +6340,12 @@ export async function generateStudyGuide(params: {
       }
     } catch (evalErr) {
       if (isAbortError(evalErr, params.signal)) throw evalErr;
+      semanticStatus = 'unavailable';
+      semanticNote = 'Evaluasi kualitas terpadu dilewati karena gangguan sementara.';
       evaluationSummary = {
         overallStatus: 'unverified' as const,
+        structuralStatus: 'passed' as const,
+        semanticStatus: 'unavailable' as const,
         knowledgeGraph: { status: 'unverified' as const, issues: [] },
         studyGuide: { status: 'unverified' as const, issues: [] },
         crossArtifact: { status: 'unverified' as const, issues: [] },
@@ -6193,6 +6370,8 @@ export async function generateStudyGuide(params: {
         repairedNodeIds,
         postRepairVerified,
         remainingRepairIssues,
+        semanticStatus,
+        semanticNote,
         authorSlot: lastUsedSlot,
         authorModel: lastModelId,
         evaluatorModelId: evalModelId,
@@ -6214,6 +6393,15 @@ export async function generateStudyGuide(params: {
         sectionId: sec.sectionId || `sec-${idx + 1}`,
       }));
 
+  const studyGuideContentFp = computeStudyGuideContentFingerprint({
+    overview: councilResult.overview,
+    sections: boundSections,
+    conceptConnections: councilResult.conceptConnections,
+  });
+  const persistedKgContentFp = persistedKg
+    ? persistedKg.contentFingerprint || computeKnowledgeGraphContentFingerprint(persistedKg)
+    : undefined;
+
   const studyGuideResult: StudyGuideData = {
     overview: councilResult.overview,
     conceptConnections: councilResult.conceptConnections,
@@ -6222,6 +6410,8 @@ export async function generateStudyGuide(params: {
     materialFingerprint: fingerprint,
     graphId: persistedKg?.id,
     graphVersion: persistedKg?.version,
+    graphContentFingerprint: persistedKgContentFp,
+    contentFingerprint: studyGuideContentFp,
     processingManifest: guideManifest,
     isPartialCoverage: guideManifest.isPartial,
     missingCoverageNotes: guideManifest.isPartial
@@ -6695,6 +6885,12 @@ export async function generateKnowledgeGraph(params: {
       language: params.studySet.language,
       explanationLanguage: params.studySet.explanationLanguage,
       subjectFocus: params.studySet.subjectFocus,
+      segmentationConfig: {
+        batchTokenBudget: 7000,
+        structuredSegmentTokenBudget: 18000,
+        multiSegmentMaxChars: 18000,
+      },
+      consolidationConfig: { version: 'v31_metadata_preserving' },
     }),
   };
 
@@ -6705,10 +6901,12 @@ export async function generateKnowledgeGraph(params: {
       evaluateKnowledgeGraphReadiness(params.studySet.knowledgeGraph, params.studySet).readinessStatus ===
         'ready'
     ) {
+      recordCacheEvent(true);
       return params.studySet.knowledgeGraph;
     }
     const cachedKg = sharedArtifactCache.get<KnowledgeGraphData>(kgCacheDesc);
     if (cachedKg) {
+      recordCacheEvent(true);
       const stats = sharedArtifactCache.getStats();
       params.onTraceEvent?.({
         id: makeTraceId(),
@@ -6720,6 +6918,7 @@ export async function generateKnowledgeGraph(params: {
       });
       return cachedKg;
     }
+    recordCacheEvent(false);
   }
 
   params.onProgress?.('Mendekomposisi struktur materi & mengekstrak entitas Knowledge Graph 4-Layer...');
@@ -6892,6 +7091,10 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
             configSignature: buildArtifactConfigSignature({
               language: params.studySet.language,
               subjectFocus: params.studySet.subjectFocus,
+              segmentationConfig: {
+                maxCharsPerSegment: kgBudget.maxCharsPerSegment,
+                overlapChars: kgBudget.overlapChars,
+              },
             }),
           }
         : null;
@@ -6899,6 +7102,7 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
       if (chunkCacheDesc && !params.forceRegenerate) {
         const cachedChunk = sharedArtifactCache.get<Partial<KnowledgeGraphData>>(chunkCacheDesc);
         if (cachedChunk) {
+          recordCacheEvent(true);
           chunkCacheHits += 1;
           chunkResultByIndex.set(chunkIndex, {
             chunkIndex,
@@ -6908,6 +7112,7 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           });
           return;
         }
+        recordCacheEvent(false);
       }
 
       if (segments.length > 1) {
@@ -7210,7 +7415,8 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
         try {
           const prompt = buildKgConflictResolutionPrompt(
             conflicts,
-            params.studySet.language === 'en' ? 'en' : 'id'
+            params.studySet.language === 'en' ? 'en' : 'id',
+            validation.graph
           );
           const resolveRes = await callCoarenaWithFailover({
             slots: coordinator.getSlots(),
@@ -7267,6 +7473,7 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
       ...params.studySet,
       knowledgeGraph: validation.graph,
     });
+    validation.graph.contentFingerprint = computeKnowledgeGraphContentFingerprint(validation.graph);
 
     if (!isManifestPartial) {
       sharedArtifactCache.set(kgCacheDesc, validation.graph);

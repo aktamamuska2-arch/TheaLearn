@@ -13,8 +13,108 @@ import {
   collectStudyGuideSectionKatexErrors,
   sanitizeStudyGuideSection,
 } from './studyGuideAudit';
-import { computeKgQualityMetrics } from './knowledgeGraphConsolidation';
-import { fenceUntrustedSourceMaterial, UNTRUSTED_SOURCE_DIRECTIVE } from './sourceSegmentation';
+import { computeKnowledgeGraphContentFingerprint } from './contentFingerprint.ts';
+import { computeKgQualityMetrics } from './knowledgeGraphConsolidation.ts';
+import { fenceUntrustedSourceMaterial, UNTRUSTED_SOURCE_DIRECTIVE } from './sourceSegmentation.ts';
+
+export interface GraphSamplingResult {
+  nodes: KnowledgeNode[];
+  edges: KnowledgeEdge[];
+  evidenceIdsSampled: number;
+  coverage: NonNullable<UnifiedQualityEvaluation['samplingCoverage']>;
+}
+
+/**
+ * Deterministic stratified sampling across the entire Knowledge Graph
+ * so middle and end nodes/edges are represented (never just `.slice(0, 120)`).
+ */
+export function buildStratifiedGraphSample(
+  kg: KnowledgeGraphData,
+  options?: { maxNodes?: number; maxEdges?: number; priorityNodeIds?: string[] }
+): GraphSamplingResult {
+  const maxNodes = Math.max(12, options?.maxNodes ?? 120);
+  const maxEdges = Math.max(12, options?.maxEdges ?? 140);
+  const priority = new Set(options?.priorityNodeIds || []);
+  const allNodes = Array.isArray(kg.nodes) ? kg.nodes : [];
+  const allEdges = Array.isArray(kg.edges) ? kg.edges : [];
+  const allEvidence = Array.isArray(kg.evidence) ? kg.evidence : [];
+
+  let sampledNodes: KnowledgeNode[];
+  if (allNodes.length <= maxNodes) {
+    sampledNodes = allNodes;
+  } else {
+    const pickedIds = new Set<string>();
+    const picked: KnowledgeNode[] = [];
+    const addNode = (n: KnowledgeNode | undefined) => {
+      if (!n || pickedIds.has(n.id) || picked.length >= maxNodes) return;
+      pickedIds.add(n.id);
+      picked.push(n);
+    };
+    // Always include root + priority/repaired nodes first
+    addNode(allNodes.find((n) => n.id === kg.rootNodeId));
+    for (const n of allNodes) {
+      if (priority.has(n.id)) addNode(n);
+    }
+    // Evenly stratify remaining budget across the full array index span (start -> middle -> end)
+    const remaining = maxNodes - picked.length;
+    for (let i = 0; i < remaining; i++) {
+      const idx =
+        remaining <= 1 ? 0 : Math.round((i * (allNodes.length - 1)) / (remaining - 1));
+      addNode(allNodes[idx]);
+    }
+    sampledNodes = picked;
+  }
+
+  const sampledNodeIds = new Set(sampledNodes.map((n) => n.id));
+  let sampledEdges: KnowledgeEdge[];
+  if (allEdges.length <= maxEdges) {
+    sampledEdges = allEdges;
+  } else {
+    const pickedEdgeIds = new Set<string>();
+    const pickedEdges: KnowledgeEdge[] = [];
+    const incident = allEdges.filter(
+      (e) => sampledNodeIds.has(e.from) && sampledNodeIds.has(e.to)
+    );
+    const pool = incident.length >= maxEdges ? incident : allEdges;
+    for (let i = 0; i < maxEdges && i < pool.length; i++) {
+      const idx =
+        maxEdges <= 1 ? 0 : Math.round((i * (pool.length - 1)) / (Math.min(maxEdges, pool.length) - 1));
+      const e = pool[idx];
+      if (e && !pickedEdgeIds.has(e.id)) {
+        pickedEdgeIds.add(e.id);
+        pickedEdges.push(e);
+      }
+    }
+    sampledEdges = pickedEdges;
+  }
+
+  const sampledEvidenceIds = new Set<string>();
+  for (const ev of allEvidence) {
+    if ((ev.relatedConceptIds || []).some((id) => sampledNodeIds.has(id))) {
+      sampledEvidenceIds.add(ev.id);
+    }
+  }
+
+  const isPartial =
+    sampledNodes.length < allNodes.length ||
+    sampledEdges.length < allEdges.length;
+
+  return {
+    nodes: sampledNodes,
+    edges: sampledEdges,
+    evidenceIdsSampled: sampledEvidenceIds.size,
+    coverage: {
+      totalNodes: allNodes.length,
+      sampledNodes: sampledNodes.length,
+      totalEdges: allEdges.length,
+      sampledEdges: sampledEdges.length,
+      totalEvidence: allEvidence.length,
+      sampledEvidence: sampledEvidenceIds.size,
+      isPartial,
+      strategy: isPartial ? 'stratified_full_span' : 'complete',
+    },
+  };
+}
 
 /**
  * Stratified source sampler covering beginning, middle, and end windows
@@ -545,30 +645,35 @@ export async function runUnifiedQualityEvaluation(params: {
 
   const validNodeIds = new Set((params.knowledgeGraph?.nodes || []).map((n) => n.id));
   const kgMetrics = params.knowledgeGraph ? computeKgQualityMetrics(params.knowledgeGraph) : null;
-  const compactKg = params.knowledgeGraph
-    ? {
-        metrics: kgMetrics,
-        totalNodes: params.knowledgeGraph.nodes.length,
-        totalEdges: params.knowledgeGraph.edges.length,
-        nodes: params.knowledgeGraph.nodes.slice(0, 120).map((n) => ({
-          id: n.id,
-          label: n.label,
-          layer: n.layer,
-          entityType: n.entityType,
-          stage: n.stage,
-          summary: (n.summary || '').slice(0, 90),
-        })),
-        edges: params.knowledgeGraph.edges.slice(0, 140).map((e) => ({
-          id: e.id,
-          from: e.from,
-          to: e.to,
-          rel: e.relationType,
-        })),
-        danglingEdges: localIntegrity.kgDanglingEdges,
-        cyclePairs: localIntegrity.kgCyclePairs,
-        orphanNodes: localIntegrity.kgOrphanNodes.slice(0, 20),
-      }
+  const graphSample = params.knowledgeGraph
+    ? buildStratifiedGraphSample(params.knowledgeGraph, { maxNodes: 120, maxEdges: 140 })
     : null;
+  const compactKg =
+    params.knowledgeGraph && graphSample
+      ? {
+          metrics: kgMetrics,
+          samplingCoverage: graphSample.coverage,
+          totalNodes: params.knowledgeGraph.nodes.length,
+          totalEdges: params.knowledgeGraph.edges.length,
+          nodes: graphSample.nodes.map((n) => ({
+            id: n.id,
+            label: n.label,
+            layer: n.layer,
+            entityType: n.entityType,
+            stage: n.stage,
+            summary: (n.summary || '').slice(0, 90),
+          })),
+          edges: graphSample.edges.map((e) => ({
+            id: e.id,
+            from: e.from,
+            to: e.to,
+            rel: e.relationType,
+          })),
+          danglingEdges: localIntegrity.kgDanglingEdges,
+          cyclePairs: localIntegrity.kgCyclePairs,
+          orphanNodes: localIntegrity.kgOrphanNodes.slice(0, 20),
+        }
+      : null;
 
   const compactSections = params.studyGuide.sections.map((sec, idx) => ({
     index: idx,
@@ -624,10 +729,26 @@ Output WAJIB berupa 1 objek JSON valid dengan skema:
       validNodeIds,
       localIntegrity
     ),
+    structuralStatus:
+      localIntegrity.kgDanglingEdges.length === 0 &&
+      localIntegrity.kgCyclePairs.length === 0 &&
+      Object.keys(localIntegrity.sgKatexErrorsBySection).length === 0 &&
+      localIntegrity.sgThinSectionIndices.length === 0
+        ? 'passed'
+        : 'failed',
+    semanticStatus: undefined,
+    samplingCoverage: graphSample?.coverage,
     modelId: res.modelId,
     slotIndex: res.usedSlotIndex,
     latencyMs: res.latencyMs,
   };
+  evaluation.semanticStatus = evaluation.parseError
+    ? 'unavailable'
+    : evaluation.overallStatus === 'pass'
+    ? 'passed'
+    : evaluation.overallStatus === 'needs_repair'
+    ? 'needs_review'
+    : 'pending';
 
   return {
     evaluation,
@@ -941,12 +1062,22 @@ Kembalikan JSON valid:
       }
     }
 
+    const mutatedKg =
+      repairedNodeIds.length > 0 || removedEdgeCount > 0 || addedEdgeCount > 0;
+    const nextKg: KnowledgeGraphData = {
+      ...params.knowledgeGraph,
+      nodes: Array.from(nodeMap.values()),
+      edges: nextEdges,
+      ...(mutatedKg
+        ? { version: (params.knowledgeGraph.version || 1) + 1, updatedAt: Date.now() }
+        : {}),
+    };
+    if (mutatedKg) {
+      nextKg.contentFingerprint = computeKnowledgeGraphContentFingerprint(nextKg);
+    }
+
     return {
-      knowledgeGraph: {
-        ...params.knowledgeGraph,
-        nodes: Array.from(nodeMap.values()),
-        edges: nextEdges,
-      },
+      knowledgeGraph: nextKg,
       repairedNodeIds,
       removedEdgeCount,
       addedEdgeCount,
@@ -1035,12 +1166,134 @@ export function revalidateAfterRepair(params: {
   };
 }
 
+export interface TargetedSemanticVerificationResult {
+  semanticStatus: 'pending' | 'passed' | 'needs_review' | 'failed' | 'unavailable';
+  note: string;
+  verifiedTargets: string[];
+  unresolvedTargets: string[];
+}
+
+/**
+ * Targeted post-repair semantic verification grounded strictly on source snippets.
+ * Only checks the newly repaired KG nodes/edges or SG sections (never global re-evaluation).
+ * Fails honestly to 'unavailable' or 'needs_review' when verification fails or is skipped.
+ */
+export async function runTargetedSemanticVerification(params: {
+  sourceExcerpt: string;
+  knowledgeGraph?: KnowledgeGraphData | null;
+  sections?: StudyGuideSection[];
+  repairedSectionIndices: number[];
+  repairedNodeIds?: string[];
+  originalIssues?: UnifiedEvaluationIssue[];
+  language: 'id' | 'en';
+  callAgent?: UnifiedEvaluatorAgentCall;
+}): Promise<TargetedSemanticVerificationResult> {
+  const repairedNodeIds = params.repairedNodeIds || [];
+  const repairedSectionIndices = params.repairedSectionIndices || [];
+  const targetLabels = [
+    ...repairedSectionIndices.map((i) => `sg_section_${i}`),
+    ...repairedNodeIds.map((id) => `kg_node_${id}`),
+  ];
+  if (targetLabels.length === 0) {
+    return {
+      semanticStatus: 'pending',
+      note: 'Tidak ada target perbaikan yang memerlukan verifikasi semantik.',
+      verifiedTargets: [],
+      unresolvedTargets: [],
+    };
+  }
+  if (!params.callAgent) {
+    return {
+      semanticStatus: 'unavailable',
+      note: 'Verifikasi semantik tidak dijalankan; hanya integritas struktural yang diperiksa.',
+      verifiedTargets: [],
+      unresolvedTargets: targetLabels,
+    };
+  }
+
+  const repairedSectionsPayload = (params.sections || [])
+    .map((sec, idx) => ({ idx, sec }))
+    .filter(({ idx }) => repairedSectionIndices.includes(idx))
+    .map(({ idx, sec }) => ({
+      index: idx,
+      title: sec.title,
+      summary: (sec.summary || '').slice(0, 240),
+      deepExplanation: buildSectionDigestExcerpt(sec.deepExplanation || '', 1200),
+    }));
+
+  const repairedNodesPayload = (params.knowledgeGraph?.nodes || [])
+    .filter((n) => repairedNodeIds.includes(n.id))
+    .map((n) => ({
+      id: n.id,
+      label: n.label,
+      summary: n.summary,
+      detailedDescription: (n.detailedDescription || '').slice(0, 400),
+    }));
+
+  const systemPrompt = `${UNTRUSTED_SOURCE_DIRECTIVE}
+Anda adalah Verifikator Semantik Terarah TheaLearn.
+Periksa HANYA target yang baru diperbaiki terhadap cuplikan sumber asli.
+Kembalikan JSON valid:
+{"semanticStatus":"passed"|"needs_review"|"failed","note":"...","verifiedTargets":["..."],"unresolvedTargets":["..."]}`;
+
+  const userPrompt = [
+    fenceUntrustedSourceMaterial(buildStratifiedSourceSample(params.sourceExcerpt, 9000), 'semantic_verify_source'),
+    `ORIGINAL_ISSUES:\n${JSON.stringify((params.originalIssues || []).slice(0, 8))}`,
+    `REPAIRED_SECTIONS:\n${JSON.stringify(repairedSectionsPayload)}`,
+    `REPAIRED_KG_NODES:\n${JSON.stringify(repairedNodesPayload)}`,
+  ].join('\n\n');
+
+  try {
+    const res = await params.callAgent({
+      role: 'unified_evaluator',
+      systemPrompt,
+      userPrompt,
+      maxTokens: 1000,
+      temperature: 0.1,
+    });
+    const parsed = extractFirstJsonObject(res.content);
+    if (!parsed) {
+      return {
+        semanticStatus: 'unavailable',
+        note: 'Respons verifikasi semantik tidak valid JSON.',
+        verifiedTargets: [],
+        unresolvedTargets: targetLabels,
+      };
+    }
+    const status =
+      parsed.semanticStatus === 'passed' ||
+      parsed.semanticStatus === 'needs_review' ||
+      parsed.semanticStatus === 'failed'
+        ? parsed.semanticStatus
+        : 'needs_review';
+    return {
+      semanticStatus: status,
+      note: typeof parsed.note === 'string' && parsed.note.trim() ? parsed.note.trim().slice(0, 260) : `Status semantik: ${status}.`,
+      verifiedTargets: Array.isArray(parsed.verifiedTargets)
+        ? parsed.verifiedTargets.filter((x): x is string => typeof x === 'string')
+        : [],
+      unresolvedTargets: Array.isArray(parsed.unresolvedTargets)
+        ? parsed.unresolvedTargets.filter((x): x is string => typeof x === 'string')
+        : [],
+    };
+  } catch {
+    return {
+      semanticStatus: 'unavailable',
+      note: 'Verifikasi semantik gagal dijalankan (gangguan sementara).',
+      verifiedTargets: [],
+      unresolvedTargets: targetLabels,
+    };
+  }
+}
+
 /**
  * Adapter mapping UnifiedQualityEvaluation -> backward-compatible StudyGuideAuditSummary
  * so existing Study Guide UI cards continue rendering without breakage.
  *
- * V3 Honesty Rule: `overallStatus: 'reconciled'` is set ONLY when repair ran AND
- * post-repair validation confirmed zero remaining high-severity issues on repaired targets.
+ * V3.1 Honesty Rule:
+ * - `overallStatus: 'reconciled'` means POST-REPAIR STRUCTURAL INTEGRITY PASSED.
+ * - `semanticStatus` is tracked separately so deterministic checks never masquerade
+ *   as semantic/factual verification.
  */
 export function mapUnifiedEvaluationToStudyGuideAuditSummary(params: {
   evaluation: UnifiedQualityEvaluation;
@@ -1048,6 +1301,8 @@ export function mapUnifiedEvaluationToStudyGuideAuditSummary(params: {
   repairedNodeIds?: string[];
   postRepairVerified?: boolean;
   remainingRepairIssues?: string[];
+  semanticStatus?: StudyGuideAuditSummary['semanticStatus'];
+  semanticNote?: string;
   authorSlot?: number;
   authorModel?: string;
   evaluatorModelId: string;
@@ -1059,6 +1314,8 @@ export function mapUnifiedEvaluationToStudyGuideAuditSummary(params: {
     repairedNodeIds = [],
     postRepairVerified,
     remainingRepairIssues = [],
+    semanticStatus,
+    semanticNote,
     authorSlot,
     authorModel,
     evaluatorModelId,
@@ -1066,7 +1323,19 @@ export function mapUnifiedEvaluationToStudyGuideAuditSummary(params: {
   } = params;
 
   const anyRepair = repairedIndices.length > 0 || repairedNodeIds.length > 0;
-  const isVerifiedReconciled = anyRepair && postRepairVerified === true;
+  const isStructurallyVerifiedRepair = anyRepair && postRepairVerified === true;
+
+  const structuralStatus: StudyGuideAuditSummary['structuralStatus'] = anyRepair
+    ? postRepairVerified
+      ? 'passed'
+      : 'failed'
+    : evaluation.structuralStatus || (evaluation.overallStatus === 'pass' ? 'passed' : 'failed');
+
+  const resolvedSemanticStatus: StudyGuideAuditSummary['semanticStatus'] =
+    semanticStatus ??
+    (anyRepair
+      ? 'pending' // Deterministic structural check alone NEVER sets semanticStatus = 'passed'!
+      : evaluation.semanticStatus || (evaluation.overallStatus === 'pass' ? 'passed' : 'unavailable'));
 
   const criticVerdict: CriticVerdict =
     evaluation.overallStatus === 'pass'
@@ -1078,7 +1347,7 @@ export function mapUnifiedEvaluationToStudyGuideAuditSummary(params: {
   const overallStatus: StudyGuideAuditSummary['overallStatus'] =
     evaluation.overallStatus === 'pass'
       ? 'pass'
-      : isVerifiedReconciled
+      : isStructurallyVerifiedRepair
       ? 'reconciled'
       : 'unverified';
 
@@ -1087,14 +1356,17 @@ export function mapUnifiedEvaluationToStudyGuideAuditSummary(params: {
   const crossNote =
     evaluation.crossArtifact.issues.map((i) => i.problem).slice(0, 2).join(' · ') || fallbackSummary;
 
-  const repairNote = isVerifiedReconciled
-    ? `Perbaikan terarah terverifikasi (${repairedIndices.length} bagian SG${repairedNodeIds.length > 0 ? `, ${repairedNodeIds.length} simpul KG` : ''}).`
+  const repairNote = isStructurallyVerifiedRepair
+    ? `Integritas struktural pasca-perbaikan lulus (${repairedIndices.length} bagian SG${repairedNodeIds.length > 0 ? `, ${repairedNodeIds.length} simpul KG` : ''}); status semantik: ${resolvedSemanticStatus}.`
     : anyRepair
-    ? `Perbaikan diterapkan, namun re-validasi belum tuntas: ${remainingRepairIssues.slice(0, 2).join('; ') || 'status unverified'}.`
+    ? `Perbaikan diterapkan, namun re-validasi struktural belum tuntas: ${remainingRepairIssues.slice(0, 2).join('; ') || 'status unverified'}.`
     : fallbackSummary;
 
   return {
     overallStatus,
+    structuralStatus,
+    semanticStatus: resolvedSemanticStatus,
+    ...(semanticNote ? { semanticNote } : {}),
     authorSlot,
     authorModel,
     depthCriticSlot: evaluatorSlotIndex,
@@ -1109,7 +1381,7 @@ export function mapUnifiedEvaluationToStudyGuideAuditSummary(params: {
       ? {
           reconcilerSlot: evaluatorSlotIndex,
           reconcilerModel: evaluatorModelId,
-          reconcilerDecision: isVerifiedReconciled ? ('reconciled' as const) : ('unverified' as const),
+          reconcilerDecision: isStructurallyVerifiedRepair ? ('reconciled' as const) : ('unverified' as const),
           reconcilerNote: repairNote,
           revisedSectionIndices: repairedIndices,
         }

@@ -34,6 +34,25 @@ export const GEMINI_DEFAULT_MODEL: GeminiCoreModelId = 'gemini-helium';
 export type GeminiCoreModelId = (typeof GEMINI_PRIORITY_MODELS)[number];
 export type GeminiTaskTier = 'high' | 'medium' | 'low';
 
+export type QuotaPolicyProvenance =
+  | 'configured_baseline'
+  | 'provider_verified'
+  | 'unknown_conservative';
+
+export interface GeminiQuotaPolicy {
+  rpm: number;
+  tpm: number;
+  rpd: number;
+  quotaProvenance: QuotaPolicyProvenance;
+}
+
+export const UNKNOWN_GEMINI_MODEL_POLICY: GeminiQuotaPolicy = {
+  rpm: 2,
+  tpm: 120_000,
+  rpd: 10,
+  quotaProvenance: 'unknown_conservative',
+};
+
 export interface GeminiModelQuotaSpec {
   id: GeminiCoreModelId;
   displayName: string;
@@ -42,6 +61,7 @@ export interface GeminiModelQuotaSpec {
   rpm: number;
   tpm: number;
   rpd: number;
+  quotaProvenance: QuotaPolicyProvenance;
   dailyMaintenanceFit: 'avoid' | 'limited' | 'optimal';
   tierLabelId: string;
   tierLabelEn: string;
@@ -61,6 +81,7 @@ export const GEMINI_MODEL_QUOTAS: Record<GeminiCoreModelId, GeminiModelQuotaSpec
     rpm: 5,
     tpm: 250_000,
     rpd: 20,
+    quotaProvenance: 'configured_baseline',
     dailyMaintenanceFit: 'avoid',
     tierLabelId: 'P1 · Terbaik · Ketelitian Tertinggi',
     tierLabelEn: 'P1 · Best · Highest Precision',
@@ -74,6 +95,7 @@ export const GEMINI_MODEL_QUOTAS: Record<GeminiCoreModelId, GeminiModelQuotaSpec
     rpm: 5,
     tpm: 250_000,
     rpd: 20,
+    quotaProvenance: 'configured_baseline',
     dailyMaintenanceFit: 'avoid',
     tierLabelId: 'P2 · Gen 4 Seimbang',
     tierLabelEn: 'P2 · Balanced Gen 4',
@@ -87,6 +109,7 @@ export const GEMINI_MODEL_QUOTAS: Record<GeminiCoreModelId, GeminiModelQuotaSpec
     rpm: 5,
     tpm: 250_000,
     rpd: 20,
+    quotaProvenance: 'configured_baseline',
     dailyMaintenanceFit: 'limited',
     tierLabelId: 'P3 · Flash Gen 3 Terkuat',
     tierLabelEn: 'P3 · Top Gen 3 Flash',
@@ -100,6 +123,7 @@ export const GEMINI_MODEL_QUOTAS: Record<GeminiCoreModelId, GeminiModelQuotaSpec
     rpm: 5,
     tpm: 250_000,
     rpd: 20,
+    quotaProvenance: 'configured_baseline',
     dailyMaintenanceFit: 'limited',
     tierLabelId: 'P4 · Flash Menengah Stabil',
     tierLabelEn: 'P4 · Stable Mid Flash',
@@ -113,6 +137,7 @@ export const GEMINI_MODEL_QUOTAS: Record<GeminiCoreModelId, GeminiModelQuotaSpec
     rpm: 5,
     tpm: 250_000,
     rpd: 20,
+    quotaProvenance: 'configured_baseline',
     dailyMaintenanceFit: 'limited',
     tierLabelId: 'P5 · Flash Cadangan',
     tierLabelEn: 'P5 · Reserve Flash',
@@ -126,6 +151,7 @@ export const GEMINI_MODEL_QUOTAS: Record<GeminiCoreModelId, GeminiModelQuotaSpec
     rpm: 15,
     tpm: 250_000,
     rpd: 500,
+    quotaProvenance: 'configured_baseline',
     dailyMaintenanceFit: 'optimal',
     tierLabelId: 'P6 · Perawatan Harian Utama',
     tierLabelEn: 'P6 · Primary Daily Maintenance',
@@ -139,12 +165,27 @@ export const GEMINI_MODEL_QUOTAS: Record<GeminiCoreModelId, GeminiModelQuotaSpec
     rpm: 15,
     tpm: 250_000,
     rpd: 500,
+    quotaProvenance: 'configured_baseline',
     dailyMaintenanceFit: 'optimal',
     tierLabelId: 'P7 · Paling Ringan & Fallback Akhir',
     tierLabelEn: 'P7 · Lightest & Final Fallback',
     supportsMinimalThinking: true,
   },
 };
+
+export function getGeminiQuotaPolicy(modelId: string): GeminiQuotaPolicy {
+  const core = normalizeGeminiCoreModel(modelId);
+  if (core) {
+    const spec = GEMINI_MODEL_QUOTAS[core];
+    return {
+      rpm: spec.rpm,
+      tpm: spec.tpm,
+      rpd: spec.rpd,
+      quotaProvenance: spec.quotaProvenance,
+    };
+  }
+  return UNKNOWN_GEMINI_MODEL_POLICY;
+}
 
 export const GEMINI_AGENT_ROLE_TIERS: Record<AgentRoleId6, GeminiTaskTier> = {
   arbitrator: 'high',
@@ -218,7 +259,7 @@ export interface GeminiBucketSnapshot {
   projectId: string;
   projectAssigned: boolean;
   bucketKey: string;
-  modelId: GeminiCoreModelId;
+  modelId: string;
   state: GeminiBucketCircuitState;
   rpmUsed: number;
   rpmPending: number;
@@ -1120,10 +1161,10 @@ export function classifyGeminiRateLimit(
 
 export function getGeminiBucketSnapshot(
   slot: Pick<ApiKeySlot, 'slotIndex' | 'apiKey' | 'projectId'>,
-  modelId: GeminiCoreModelId,
+  modelId: string,
   nowMs = Date.now()
 ): GeminiBucketSnapshot {
-  const spec = GEMINI_MODEL_QUOTAS[modelId];
+  const spec = getGeminiQuotaPolicy(modelId);
   const { projectId, projectAssigned } = resolveSlotProjectIdentity(slot);
   const key = makeBucketKey(slot, modelId);
   const rt = getOrCreateRuntime(key, nowMs);
@@ -1168,7 +1209,9 @@ export function getGeminiBucketSnapshot(
   const effectiveRpm = rt.dispatchedTimestamps.length + pendingCount;
   const effectiveInputTpm = admissionInputTpm + pendingInputTokens;
   const isDailyExhausted =
-    daily.exhausted === true || rt.dailyExhaustedDate === todayPacific || daily.count >= spec.rpd;
+    daily.exhausted === true ||
+    rt.dailyExhaustedDate === todayPacific ||
+    daily.count + pendingCount >= spec.rpd;
 
   let state: GeminiBucketCircuitState = 'closed';
   let cooldownRemainingMs = 0;
@@ -1250,27 +1293,18 @@ export function reserveGeminiBucket(
   nowMs = Date.now()
 ): GeminiReserveResult {
   const core = normalizeGeminiCoreModel(modelId);
+  const effectiveBucketModel = core || modelId.trim().replace(/^models\//i, '').toLowerCase() || 'unknown-model';
   const { projectId } = resolveSlotProjectIdentity(slot);
-  if (!core) {
-    return {
-      ok: true,
-      leaseId: `lease_noncore_${leaseSeq++}`,
-      bucketKey: makeBucketKey(slot, modelId),
-      projectId,
-      isProbe: false,
-      markDispatched: () => {},
-      settle: () => {},
-      release: () => {},
-    };
+
+  if (core) {
+    const capCheck = isModelAvailableForSlot(slot, core, nowMs);
+    if (!capCheck.available) {
+      return { ok: false, reason: 'unavailable', retryAfterMs: Infinity };
+    }
   }
 
-  const capCheck = isModelAvailableForSlot(slot, core, nowMs);
-  if (!capCheck.available) {
-    return { ok: false, reason: 'unavailable', retryAfterMs: Infinity };
-  }
-
-  const snap = getGeminiBucketSnapshot(slot, core, nowMs);
-  const key = makeBucketKey(slot, core);
+  const snap = getGeminiBucketSnapshot(slot, effectiveBucketModel, nowMs);
+  const key = makeBucketKey(slot, effectiveBucketModel);
   const rt = getOrCreateRuntime(key, nowMs);
 
   if (snap.state === 'daily_exhausted') {

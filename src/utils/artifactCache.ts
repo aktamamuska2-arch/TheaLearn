@@ -1,3 +1,5 @@
+import { canonicalSerialize, sha256Hex } from './contentFingerprint.ts';
+
 /**
  * Artifact-level cache keying & invalidation helpers for incremental AI orchestration.
  *
@@ -35,34 +37,27 @@ export interface ArtifactCacheEntry<T> {
   updatedAt: number;
 }
 
+export const ARTIFACT_CACHE_NAMESPACE = 'artcache_v31';
+
 export const ARTIFACT_PROMPT_VERSIONS: Record<CacheableArtifactType, string> = {
-  knowledge_graph: 'kg_prompt_v4_adaptive_hybrid',
-  kg_chunk: 'kg_chunk_v4_map',
-  study_guide: 'sg_prompt_v4_kg_anchored',
-  unified_evaluation: 'eval_prompt_v2_holistic',
+  knowledge_graph: 'kg_prompt_v4_1_adaptive_hybrid',
+  kg_chunk: 'kg_chunk_v4_1_map',
+  study_guide: 'sg_prompt_v4_1_kg_anchored',
+  unified_evaluation: 'eval_prompt_v2_1_holistic',
 };
 
-function hashFnv64(input: string): string {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b9;
-  for (let i = 0; i < input.length; i++) {
-    const ch = input.charCodeAt(i);
-    h1 ^= ch;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= ch ^ (i & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
-}
-
 export function buildArtifactCacheKey(descriptor: ArtifactCacheDescriptor): string {
-  const mat = (descriptor.materialFingerprint || '').trim();
-  const cfg = (descriptor.configSignature || 'default').trim();
-  const dep = (descriptor.dependencyFingerprint || '').trim();
-  const mod = (descriptor.modelId || '').trim().toLowerCase();
-  const extra = `${cfg}|dep:${dep}|m:${mod}`;
-  const cfgHash = extra === 'default|dep:|m:' ? 'default' : hashFnv64(extra);
-  return `artcache::${descriptor.artifactType}::s${descriptor.schemaVersion}::${descriptor.promptVersion}::${cfgHash}::${mat}`;
+  const canonical = canonicalSerialize({
+    ns: ARTIFACT_CACHE_NAMESPACE,
+    artifactType: descriptor.artifactType,
+    schemaVersion: descriptor.schemaVersion,
+    promptVersion: descriptor.promptVersion,
+    materialFingerprint: (descriptor.materialFingerprint || '').trim(),
+    configSignature: (descriptor.configSignature || 'default').trim(),
+    dependencyFingerprint: (descriptor.dependencyFingerprint || '').trim(),
+    modelId: (descriptor.modelId || '').trim().toLowerCase(),
+  });
+  return `${ARTIFACT_CACHE_NAMESPACE}::${descriptor.artifactType}::s${descriptor.schemaVersion}::${descriptor.promptVersion}::${sha256Hex(canonical)}`;
 }
 
 export function buildArtifactConfigSignature(config: {
@@ -71,13 +66,19 @@ export function buildArtifactConfigSignature(config: {
   subjectFocus?: string;
   graphFingerprint?: string;
   mode?: string;
+  rubricVersion?: string;
+  segmentationConfig?: string | Record<string, unknown>;
+  consolidationConfig?: string | Record<string, unknown>;
 }): string {
-  return JSON.stringify({
+  return canonicalSerialize({
     l: config.language || 'auto',
     e: config.explanationLanguage || 'auto',
     s: config.subjectFocus || 'general',
     g: config.graphFingerprint || '',
     m: config.mode || 'standard',
+    r: config.rubricVersion || '',
+    seg: config.segmentationConfig || '',
+    con: config.consolidationConfig || '',
   });
 }
 
@@ -93,6 +94,12 @@ export function isArtifactCacheEntryValid<T>(
   if (entry.descriptor.schemaVersion !== expected.schemaVersion) return false;
   if (entry.descriptor.promptVersion !== expected.promptVersion) return false;
   if (entry.descriptor.materialFingerprint !== expected.materialFingerprint) return false;
+  if ((entry.descriptor.dependencyFingerprint || '') !== (expected.dependencyFingerprint || '')) {
+    return false;
+  }
+  if ((entry.descriptor.modelId || '').toLowerCase() !== (expected.modelId || '').toLowerCase()) {
+    return false;
+  }
   if (options?.maxAgeMs && options.maxAgeMs > 0) {
     const nowMs = options.nowMs ?? Date.now();
     if (nowMs - entry.updatedAt > options.maxAgeMs) return false;

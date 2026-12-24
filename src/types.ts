@@ -863,6 +863,9 @@ export interface StudyGuideAuditSummary {
   reconcilerDecision?: 'not_required' | 'reconciled' | 'unverified';
   reconcilerNote?: string;
   revisedSectionIndices?: number[];
+  structuralStatus?: 'passed' | 'failed';
+  semanticStatus?: 'pending' | 'passed' | 'needs_review' | 'failed' | 'unavailable';
+  semanticNote?: string;
   auditedAt?: number;
 }
 
@@ -923,6 +926,8 @@ export interface StudyGuideData {
   materialFingerprint?: string;
   graphId?: string;
   graphVersion?: number;
+  graphContentFingerprint?: string;
+  contentFingerprint?: string;
   architectSlot?: number;
   architectModelId?: string;
   auditSummary?: StudyGuideAuditSummary;
@@ -1224,6 +1229,7 @@ export interface KnowledgeGraphData {
   schemaVersion?: number;
   migratedFromSchemaVersion?: number;
   sourceFingerprint?: string;
+  contentFingerprint?: string;
   version?: number;
   pipelineStage?: 'extracted' | 'validated' | 'reconciled' | 'ready' | 'fallback';
   staleArtifacts?: {
@@ -2329,6 +2335,18 @@ export interface UnifiedQualityEvaluation {
   };
   summary?: string;
   parseError?: boolean;
+  structuralStatus?: 'passed' | 'failed';
+  semanticStatus?: 'pending' | 'passed' | 'needs_review' | 'failed' | 'unavailable';
+  samplingCoverage?: {
+    totalNodes: number;
+    sampledNodes: number;
+    totalEdges: number;
+    sampledEdges: number;
+    totalEvidence: number;
+    sampledEvidence: number;
+    isPartial: boolean;
+    strategy: string;
+  };
   evaluatedAt: number;
   modelId?: string;
   slotIndex?: number;
