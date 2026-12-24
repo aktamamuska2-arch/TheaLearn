@@ -206,7 +206,11 @@ export class ServerQuotaLedger {
     return rec;
   }
 
-  private normalizeIdentity(rawBucketKey: unknown, rawProjectId: unknown, rawModelId: unknown): {
+  private normalizeIdentity(
+    rawProjectId: unknown,
+    rawModelId: unknown,
+    rawSlotIndex?: unknown
+  ): {
     bucketKey: string;
     projectId: string;
     modelId: string;
@@ -214,15 +218,17 @@ export class ServerQuotaLedger {
     const modelRaw = typeof rawModelId === 'string' ? rawModelId.trim().replace(/^models\//i, '').toLowerCase() : '';
     if (!modelRaw || modelRaw.length > 80) return null;
     const modelId = normalizeGeminiCoreModel(modelRaw) || modelRaw;
+    const explicitProject = normalizeProjectId(typeof rawProjectId === 'string' ? rawProjectId : '');
     const safeProject =
-      normalizeProjectId(typeof rawProjectId === 'string' ? rawProjectId : '') ||
-      'unassigned';
-    const rawKey = typeof rawBucketKey === 'string' ? rawBucketKey.trim().slice(0, 180) : '';
-    const safeBucketKey =
-      rawKey && !/(aq\.|aiza|sk-|gsk_)/i.test(rawKey)
-        ? rawKey
-        : `project:${safeProject}::${modelId}`;
-    return { bucketKey: safeBucketKey, projectId: safeProject, modelId };
+      explicitProject ||
+      (typeof rawSlotIndex === 'number' && Number.isFinite(rawSlotIndex) && rawSlotIndex > 0
+        ? `unassigned-slot-${Math.floor(rawSlotIndex)}`
+        : 'unassigned');
+    // Authoritative server-derived bucket key: never trust a client-supplied raw bucketKey
+    const bucketKey = explicitProject
+      ? `project:${safeProject}::${modelId}`
+      : `unassigned:${safeProject}::${modelId}`;
+    return { bucketKey, projectId: safeProject, modelId };
   }
 
   async getState(nowMs = Date.now()) {
@@ -241,9 +247,10 @@ export class ServerQuotaLedger {
   }
 
   async reserve(input: {
-    bucketKey: string;
+    bucketKey?: string;
     projectId: string;
     modelId: string;
+    slotIndex?: number;
     leaseId?: string;
     inputEstimated?: number;
     nowMs?: number;
@@ -251,7 +258,7 @@ export class ServerQuotaLedger {
     return this.withLock(() => {
       const nowMs = input.nowMs ?? Date.now();
       this.pruneForDay(this.state, nowMs);
-      const id = this.normalizeIdentity(input.bucketKey, input.projectId, input.modelId);
+      const id = this.normalizeIdentity(input.projectId, input.modelId, input.slotIndex);
       if (!id) {
         return { ok: false as const, reason: 'invalid_identity' as const, retryAfterMs: 0 };
       }
@@ -312,9 +319,10 @@ export class ServerQuotaLedger {
   }
 
   async dispatch(input: {
-    bucketKey: string;
+    bucketKey?: string;
     projectId: string;
     modelId: string;
+    slotIndex?: number;
     leaseId: string;
     inputEstimated?: number;
     nowMs?: number;
@@ -322,7 +330,7 @@ export class ServerQuotaLedger {
     return this.withLock(() => {
       const nowMs = input.nowMs ?? Date.now();
       this.pruneForDay(this.state, nowMs);
-      const id = this.normalizeIdentity(input.bucketKey, input.projectId, input.modelId);
+      const id = this.normalizeIdentity(input.projectId, input.modelId, input.slotIndex);
       if (!id) return { ok: false as const };
       const bucket = this.getOrCreateBucket(id.bucketKey, id.projectId, id.modelId, nowMs);
       const leaseId = String(input.leaseId || '').slice(0, 80);
@@ -349,9 +357,10 @@ export class ServerQuotaLedger {
   }
 
   async settle(input: {
-    bucketKey: string;
+    bucketKey?: string;
     projectId: string;
     modelId: string;
+    slotIndex?: number;
     leaseId: string;
     outcome: 'success' | 'failed' | 'aborted_before_dispatch' | 'aborted_after_dispatch' | 'uncertain';
     usage?: unknown;
@@ -365,7 +374,7 @@ export class ServerQuotaLedger {
     return this.withLock(() => {
       const nowMs = input.nowMs ?? Date.now();
       this.pruneForDay(this.state, nowMs);
-      const id = this.normalizeIdentity(input.bucketKey, input.projectId, input.modelId);
+      const id = this.normalizeIdentity(input.projectId, input.modelId, input.slotIndex);
       if (!id) return { ok: false as const };
       const bucket = this.getOrCreateBucket(id.bucketKey, id.projectId, id.modelId, nowMs);
       const leaseId = String(input.leaseId || '').slice(0, 80);

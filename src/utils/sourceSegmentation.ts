@@ -538,39 +538,55 @@ export function buildProcessingManifest(params: {
   };
 }
 
+export type AdaptivePipelineStrategy =
+  | 'batch_first'
+  | 'structured_segment'
+  | 'hierarchical_map_reduce';
+
 export interface AdaptiveSegmentBudget {
   mode: 'single_batch' | 'multi_segment';
+  strategy: AdaptivePipelineStrategy;
   totalSourceChars: number;
   estimatedInputTokens: number;
   maxCharsPerSegment: number;
   overlapChars: number;
+  requiresConditionalConflictPass: boolean;
   reason: string;
 }
 
 /**
- * Adaptive segmentation strategy (batch-first).
- * Small-to-medium study materials stay in ONE unified request so AI sees
- * the full context across chapters without splitting/merge overhead or cross-chunk drift.
- * Genuinely large documents split cleanly along chapter/page boundaries.
+ * 3-tier Adaptive Hybrid segmentation strategy:
+ * 1. batch_first (<= ~7K est. tokens / 28K chars): 1 unified call, zero overlap/merge overhead.
+ * 2. structured_segment (<= ~18K est. tokens / 72K chars): heading/page-aware ~15K-char segments, deterministic merge.
+ * 3. hierarchical_map_reduce (> ~18K est. tokens): ~18K-char map chunks, deterministic reduce + conditional LLM conflict pass.
  */
 export function computeAdaptiveSegmentBudget(
   studySet: Pick<StudySet, 'title' | 'promptTopic' | 'materials'>,
   options?: {
     batchTokenBudget?: number;
+    structuredSegmentTokenBudget?: number;
     multiSegmentMaxChars?: number;
     charsPerToken?: number;
   }
 ): AdaptiveSegmentBudget {
   const charsPerToken = Math.max(2.5, options?.charsPerToken ?? 4);
-  const batchTokenBudget = Math.max(2000, options?.batchTokenBudget ?? 9000);
+  const batchTokenBudget = Math.max(2000, options?.batchTokenBudget ?? 7000);
+  const structuredTokenBudget = Math.max(
+    batchTokenBudget + 2000,
+    options?.structuredSegmentTokenBudget ?? 18000
+  );
   const batchMaxChars = Math.round(batchTokenBudget * charsPerToken);
+  const structuredMaxChars = Math.round(structuredTokenBudget * charsPerToken);
   const multiSegmentMaxChars = Math.max(6000, options?.multiSegmentMaxChars ?? 18000);
 
   let totalSourceChars = (studySet.title || '').length + (studySet.promptTopic || '').length;
   for (const mat of studySet.materials || []) {
     totalSourceChars += (mat.content || '').length;
     for (const pn of mat.pageNotes || []) {
-      totalSourceChars += (pn.rawText || '').length + (pn.aiSummaryNote || '').length + (pn.scribbleTranscript || '').length;
+      totalSourceChars +=
+        (pn.rawText || '').length +
+        (pn.aiSummaryNote || '').length +
+        (pn.scribbleTranscript || '').length;
     }
   }
 
@@ -579,21 +595,39 @@ export function computeAdaptiveSegmentBudget(
   if (totalSourceChars <= batchMaxChars) {
     return {
       mode: 'single_batch',
+      strategy: 'batch_first',
       totalSourceChars,
       estimatedInputTokens,
       maxCharsPerSegment: Math.max(batchMaxChars + 2000, 12000),
       overlapChars: 0,
-      reason: `Batch-first: ${estimatedInputTokens} est. token <= budget ${batchTokenBudget} token.`,
+      requiresConditionalConflictPass: false,
+      reason: `batch_first: ${estimatedInputTokens} est. token <= ${batchTokenBudget} token (1 panggilan utuh).`,
+    };
+  }
+
+  if (totalSourceChars <= structuredMaxChars) {
+    const structuredChunkChars = Math.min(multiSegmentMaxChars, 15000);
+    return {
+      mode: 'multi_segment',
+      strategy: 'structured_segment',
+      totalSourceChars,
+      estimatedInputTokens,
+      maxCharsPerSegment: structuredChunkChars,
+      overlapChars: 320,
+      requiresConditionalConflictPass: false,
+      reason: `structured_segment: ${estimatedInputTokens} est. token (${structuredChunkChars} char/segmen, merge deterministik).`,
     };
   }
 
   return {
     mode: 'multi_segment',
+    strategy: 'hierarchical_map_reduce',
     totalSourceChars,
     estimatedInputTokens,
     maxCharsPerSegment: multiSegmentMaxChars,
     overlapChars: 420,
-    reason: `Dokumen besar (${estimatedInputTokens} est. token > ${batchTokenBudget} token); dibagi per batas halaman/bab (${multiSegmentMaxChars} char/segmen).`,
+    requiresConditionalConflictPass: true,
+    reason: `hierarchical_map_reduce: ${estimatedInputTokens} est. token > ${structuredTokenBudget} token (${multiSegmentMaxChars} char/segmen + reduce & resolusi konflik kondisional).`,
   };
 }
 

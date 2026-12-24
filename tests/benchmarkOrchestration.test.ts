@@ -1,104 +1,67 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { StudySet } from '../src/types.ts';
-import {
-  buildCanonicalSourceSegments,
-  computeAdaptiveSegmentBudget,
-} from '../src/utils/sourceSegmentation.ts';
+import { runPipelineBenchmark } from '../src/utils/pipelineBenchmark.ts';
 
 /**
- * Reproducible OFFLINE simulated comparison harness (Old vs New orchestration).
- * NOTE: Measures deterministic request counts & estimated input tokens using offline pipeline math.
- * Live upstream Gemini API latency/cost/quality metrics are NOT measured here.
+ * Instrumented OFFLINE mocked-provider benchmark across 6 scenarios
+ * (short, medium, long, dense_conceptual, repeated, slightly_modified).
+ * NOTE: Live upstream Gemini API latency/cost/quota savings are NOT measured here.
  */
-function makeBenchStudySet(chars: number): StudySet {
-  const unit = 'Konsep turunan mengukur laju perubahan sesaat suatu fungsi terhadap variabel bebasnya. ';
-  const body = unit.repeat(Math.ceil(chars / unit.length)).slice(0, chars);
-  return {
-    id: 'bench',
-    title: 'Benchmark Calculus',
-    promptTopic: 'Derivatives',
-    subjectFocus: 'mathematics',
-    language: 'id',
-    explanationLanguage: 'id',
-    optionCount: 4,
-    materials: [{ id: 'm1', title: 'Lecture', sourceType: 'paste', content: body, charCount: body.length, createdAt: 0 }],
-    questions: [],
-    mistakes: [],
-    flashcards: [],
-    updatedAt: 0,
-    barBaseTarget: 20,
-    barCompleted: 0,
-    barRemedialAdded: 0,
-    barChecklistStatuses: {},
-    completedStarChecklists: [],
-    feynmanSessions: {},
-    studyGuide: null,
-    mindMap: null,
-    knowledgeGraph: null,
-    weakSpotAnalysis: null,
-    level: 1,
-    xpPercent: 0,
-    masteryStars: 0,
-    likertLevel: 3,
-    enabledIndicators: [],
-  };
-}
+test('instrumented benchmark verifies Adaptive Hybrid V3 across 6 scenarios vs V2 baseline', async () => {
+  const reports = await runPipelineBenchmark();
+  assert.equal(reports.length, 6);
 
-function simulatePipeline(studySet: StudySet, scenario: 'clean' | 'single_issue') {
-  // Old pipeline: fixed ~9,200/10,000 char segments + 2 KG verifiers + 2 SG critics + conditional 1 chief editor
-  const oldKgSegs = buildCanonicalSourceSegments(studySet, { maxCharsPerSegment: 10000, overlapChars: 350 });
-  const oldSgSegs = buildCanonicalSourceSegments(studySet, { maxCharsPerSegment: 9200, overlapChars: 350 });
-  const oldCalls =
-    oldKgSegs.length +
-    2 + // KG Agent Verifier A + B
-    oldSgSegs.length +
-    2 + // SG Depth Critic + Pedagogy Critic
-    (scenario === 'single_issue' ? 1 : 0); // Chief Editor
+  const byId = new Map(reports.map((r) => [r.scenario, r]));
+  const shortRep = byId.get('short')!;
+  const mediumRep = byId.get('medium')!;
+  const longRep = byId.get('long')!;
+  const denseRep = byId.get('dense_conceptual')!;
+  const repeatedRep = byId.get('repeated')!;
+  const modifiedRep = byId.get('slightly_modified')!;
 
-  // New pipeline: adaptive batch-first segmentation + deferred KG semantic eval + 1 Unified Evaluator + bounded Targeted Repair
-  const kgBudget = computeAdaptiveSegmentBudget(studySet, { batchTokenBudget: 9500, multiSegmentMaxChars: 18000 });
-  const sgBudget = computeAdaptiveSegmentBudget(studySet, { batchTokenBudget: 9000, multiSegmentMaxChars: 18000 });
-  const newKgSegs = buildCanonicalSourceSegments(studySet, {
-    maxCharsPerSegment: kgBudget.maxCharsPerSegment,
-    overlapChars: kgBudget.overlapChars,
-  });
-  const newSgSegs = buildCanonicalSourceSegments(studySet, {
-    maxCharsPerSegment: sgBudget.maxCharsPerSegment,
-    overlapChars: sgBudget.overlapChars,
-  });
-  const newCalls =
-    newKgSegs.length +
-    newSgSegs.length +
-    1 + // Unified Quality Evaluation (covers KG + SG + cross-artifact)
-    (scenario === 'single_issue' ? 1 : 0); // Bounded Targeted Repair
+  // Short doc uses batch_first and beats V2 baseline
+  assert.equal(shortRep.runs.adaptive_hybrid_v3.kgStrategySelected, 'batch_first');
+  assert.ok(shortRep.runs.adaptive_hybrid_v3.requests < shortRep.runs.v2_baseline.requests);
 
-  return {
-    oldKgSegs: oldKgSegs.length,
-    oldSgSegs: oldSgSegs.length,
-    oldCalls,
-    newKgSegs: newKgSegs.length,
-    newSgSegs: newSgSegs.length,
-    newCalls,
-    callReductionPct: Math.round(((oldCalls - newCalls) / oldCalls) * 100),
-  };
-}
+  // Medium doc uses structured_segment and verifies repair honestly
+  assert.equal(mediumRep.runs.adaptive_hybrid_v3.kgStrategySelected, 'structured_segment');
+  assert.equal(mediumRep.runs.adaptive_hybrid_v3.postRepairStatus, 'reconciled');
+  assert.ok(mediumRep.runs.adaptive_hybrid_v3.requests < mediumRep.runs.v2_baseline.requests);
 
-test('offline benchmark confirms V2 reduces LLM call count on typical and multi-chapter docs', () => {
-  const typicalClean = simulatePipeline(makeBenchStudySet(18_000), 'clean');
-  const typicalRepair = simulatePipeline(makeBenchStudySet(18_000), 'single_issue');
-  const largeClean = simulatePipeline(makeBenchStudySet(48_000), 'clean');
+  // Long doc uses hierarchical_map_reduce cleanly with zero broken edges/cycles
+  assert.equal(longRep.runs.adaptive_hybrid_v3.kgStrategySelected, 'hierarchical_map_reduce');
+  assert.equal(longRep.runs.adaptive_hybrid_v3.kgBrokenEdgeRate, 0);
+  assert.equal(longRep.runs.adaptive_hybrid_v3.kgCycleCount, 0);
 
-  // 18K chars (~4.5K tokens): old with 350-char overlap splits SG into 3 segments -> 2+2+3+2 = 9 calls; new = 1+1+1 = 3 calls (-67%)
-  assert.equal(typicalClean.oldCalls, 9);
-  assert.equal(typicalClean.newCalls, 3);
-  assert.ok(typicalClean.newCalls < typicalClean.oldCalls);
+  // Dense conceptual doc triggers conditional conflict resolution and eliminates contradiction cycle
+  assert.equal(denseRep.runs.adaptive_hybrid_v3.conflictPassTriggered, true);
+  assert.equal(denseRep.runs.adaptive_hybrid_v3.kgCycleCount, 0);
 
-  // 18K chars with 1 issue: old = 10 calls; new = 4 calls (-60%)
-  assert.equal(typicalRepair.oldCalls, 10);
-  assert.equal(typicalRepair.newCalls, 4);
+  // Repeated doc hits full cache with 0 LLM requests
+  assert.equal(repeatedRep.runs.adaptive_hybrid_v3.requests, 0);
+  assert.equal(repeatedRep.runs.adaptive_hybrid_v3.postRepairStatus, 'cache_hit');
 
-  // 48K chars (~12K tokens): old splits aggressively; new uses fewer segments + unified eval
-  assert.ok(largeClean.newCalls < largeClean.oldCalls);
-  assert.ok(largeClean.callReductionPct >= 40);
+  // Slightly modified doc reuses unchanged KG chunk caches instead of re-extracting every chunk
+  assert.ok(modifiedRep.runs.adaptive_hybrid_v3.cacheHits >= 1);
+  assert.ok(modifiedRep.runs.adaptive_hybrid_v3.requests < modifiedRep.runs.v2_baseline.requests);
+
+  // Print deterministic summary for inspection
+  console.log(
+    JSON.stringify(
+      reports.map((r) => ({
+        scenario: r.scenario,
+        sourceChars: r.sourceChars,
+        v2Reqs: r.runs.v2_baseline.requests,
+        batchFirstReqs: r.runs.batch_first.requests,
+        v3Reqs: r.runs.adaptive_hybrid_v3.requests,
+        v3CacheHits: r.runs.adaptive_hybrid_v3.cacheHits,
+        v3Strategy: r.runs.adaptive_hybrid_v3.kgStrategySelected,
+        v3ConflictPass: r.runs.adaptive_hybrid_v3.conflictPassTriggered,
+        v3Status: r.runs.adaptive_hybrid_v3.postRepairStatus,
+        deltaVsV2Pct: r.v3VsV2RequestDeltaPct,
+      })),
+      null,
+      2
+    )
+  );
 });

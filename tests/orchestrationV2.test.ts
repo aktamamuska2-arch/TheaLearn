@@ -229,9 +229,18 @@ test('parseUnifiedQualityEvaluation is fail-closed on malformed JSON and filters
   assert.equal(valid.repairPlan.required, true);
   assert.deepEqual(valid.repairPlan.targetedSectionIndices, [0]);
 
+  const mappedUnverified = mapUnifiedEvaluationToStudyGuideAuditSummary({
+    evaluation: valid,
+    repairedIndices: [0],
+    evaluatorModelId: 'gemini-3.5-flash',
+    evaluatorSlotIndex: 2,
+  });
+  assert.equal(mappedUnverified.overallStatus, 'unverified');
+
   const mapped = mapUnifiedEvaluationToStudyGuideAuditSummary({
     evaluation: valid,
     repairedIndices: [0],
+    postRepairVerified: true,
     evaluatorModelId: 'gemini-3.5-flash',
     evaluatorSlotIndex: 2,
   });

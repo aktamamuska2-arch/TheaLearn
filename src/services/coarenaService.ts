@@ -164,9 +164,22 @@ import {
   extractNormalizedUsage,
   type NormalizedTokenUsage,
 } from '../utils/geminiQuotaTime';
-import { canReusePersistedStudyGuide } from '../utils/artifactCache';
 import {
+  ARTIFACT_PROMPT_VERSIONS,
+  buildArtifactConfigSignature,
+  canReusePersistedStudyGuide,
+  sharedArtifactCache,
+} from '../utils/artifactCache';
+import {
+  applyKgConflictResolution,
+  buildKgConflictResolutionPrompt,
+  detectAmbiguousGraphConflicts,
+} from '../utils/knowledgeGraphConsolidation';
+import {
+  buildStratifiedSourceSample,
   mapUnifiedEvaluationToStudyGuideAuditSummary,
+  revalidateAfterRepair,
+  runTargetedKnowledgeGraphRepair,
   runTargetedStudyGuideRepair,
   runUnifiedQualityEvaluation,
 } from '../utils/unifiedQualityEvaluator';
@@ -389,6 +402,67 @@ function syncServerQuotaEvent(endpoint: string, payload: Record<string, unknown>
     }).catch(() => undefined);
   } catch {
     // Best-effort sync; local router remains authoritative in offline/test contexts
+  }
+}
+
+async function acquireServerGeminiReservation(payload: {
+  projectId: string;
+  modelId: string;
+  slotIndex: number;
+  leaseId: string;
+  inputEstimated: number;
+  signal?: AbortSignal;
+}): Promise<
+  | { mode: 'granted'; leaseId: string; bucketKey: string }
+  | { mode: 'denied'; reason: string; retryAfterMs: number }
+  | { mode: 'fallback_local' }
+> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') {
+    return { mode: 'fallback_local' };
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 1800);
+  const onParentAbort = () => controller.abort();
+  payload.signal?.addEventListener('abort', onParentAbort, { once: true });
+  try {
+    const res = await fetch('/api/gemini/quota/reserve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projectId: payload.projectId,
+        modelId: payload.modelId,
+        slotIndex: payload.slotIndex,
+        leaseId: payload.leaseId,
+        inputEstimated: payload.inputEstimated,
+      }),
+      signal: controller.signal,
+    });
+    const json = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      leaseId?: string;
+      bucketKey?: string;
+      reason?: string;
+      retryAfterMs?: number;
+    } | null;
+    if (res.ok && json?.ok && json.leaseId && json.bucketKey) {
+      return { mode: 'granted', leaseId: json.leaseId, bucketKey: json.bucketKey };
+    }
+    if (res.status === 429 && json && !json.ok) {
+      return {
+        mode: 'denied',
+        reason: String(json.reason || 'rate_limited'),
+        retryAfterMs: typeof json.retryAfterMs === 'number' ? json.retryAfterMs : 5000,
+      };
+    }
+    return { mode: 'fallback_local' };
+  } catch {
+    if (payload.signal?.aborted) {
+      throw createAbortError();
+    }
+    return { mode: 'fallback_local' };
+  } finally {
+    clearTimeout(timeout);
+    payload.signal?.removeEventListener('abort', onParentAbort);
   }
 }
 
@@ -1079,6 +1153,36 @@ export async function callCoarenaWithFailover({
         provider === 'gemini'
           ? geminiLease.projectId || resolveSlotProjectIdentity(candidate).projectId
           : provider;
+      let effectiveServerLeaseId = geminiLease.leaseId;
+      let effectiveServerBucketKey = geminiLease.bucketKey;
+
+      // Authoritative backend reservation in browser mode (prevents multi-tab race bursts)
+      if (provider === 'gemini') {
+        const srvReserve = await acquireServerGeminiReservation({
+          projectId: slotProjectId,
+          modelId: effectiveModel,
+          slotIndex: candidate.slotIndex,
+          leaseId: geminiLease.leaseId,
+          inputEstimated: estimatedGeminiTokens,
+          signal,
+        });
+        if (srvReserve.mode === 'denied') {
+          geminiLease.settle('aborted_before_dispatch');
+          rateLease.release();
+          if (
+            srvReserve.retryAfterMs < Infinity &&
+            (geminiRetryWaitMs === null || srvReserve.retryAfterMs < geminiRetryWaitMs)
+          ) {
+            geminiRetryWaitMs = srvReserve.retryAfterMs;
+          }
+          continue;
+        }
+        if (srvReserve.mode === 'granted') {
+          effectiveServerLeaseId = srvReserve.leaseId;
+          effectiveServerBucketKey = srvReserve.bucketKey;
+        }
+      }
+
       const attemptNumber = waitRound * Math.max(1, plannedAttempts.length) + pIdx + 1;
       let leaseDispatched = false;
       let leaseSettled = false;
@@ -1107,7 +1211,7 @@ export async function callCoarenaWithFailover({
             : params.outcome;
         recordGeminiRequestTrace({
           operationId: effectiveOperationId,
-          requestId: params.requestId || geminiLease.leaseId || makeTraceId('req'),
+          requestId: params.requestId || effectiveServerLeaseId || makeTraceId('req'),
           artifactType,
           projectId: slotProjectId,
           slotIndex: candidate.slotIndex,
@@ -1121,10 +1225,11 @@ export async function callCoarenaWithFailover({
           httpStatus: params.httpStatus,
         });
         syncServerQuotaEvent('/api/gemini/quota/settle', {
-          bucketKey: geminiLease.bucketKey,
+          bucketKey: effectiveServerBucketKey,
           projectId: slotProjectId,
+          slotIndex: candidate.slotIndex,
           modelId: effectiveModel,
-          leaseId: geminiLease.leaseId,
+          leaseId: effectiveServerLeaseId,
           outcome: params.outcome,
           usage: params.usage,
           inputEstimated: estimatedGeminiTokens,
@@ -1133,7 +1238,7 @@ export async function callCoarenaWithFailover({
           errorMsg: params.errorMsg,
           trace: {
             operationId: effectiveOperationId,
-            requestId: params.requestId || geminiLease.leaseId,
+            requestId: params.requestId || effectiveServerLeaseId,
             artifactType,
             slotIndex: candidate.slotIndex,
             attemptNumber,
@@ -1184,10 +1289,11 @@ export async function callCoarenaWithFailover({
             leaseDispatched = true;
             geminiLease.markDispatched();
             syncServerQuotaEvent('/api/gemini/quota/dispatch', {
-              bucketKey: geminiLease.bucketKey,
+              bucketKey: effectiveServerBucketKey,
               projectId: slotProjectId,
+              slotIndex: candidate.slotIndex,
               modelId: effectiveModel,
-              leaseId: geminiLease.leaseId,
+              leaseId: effectiveServerLeaseId,
               inputEstimated: estimatedGeminiTokens,
             });
           }
@@ -5400,28 +5506,68 @@ export async function generateStudyGuide(params: {
 }): Promise<StudyGuideData> {
   throwIfAborted(params.signal);
   const currentMaterialFp = computeMaterialFingerprint(params.studySet);
-  if (
-    !params.forceRegenerate &&
-    params.studySet.studyGuide &&
-    canReusePersistedStudyGuide({
-      studyGuide: params.studySet.studyGuide,
-      liveMaterialFingerprint: currentMaterialFp,
-      knowledgeGraph: params.studySet.knowledgeGraph,
-    })
-  ) {
-    params.onTraceEvent?.({
-      id: makeTraceId(),
-      timestamp: Date.now(),
-      phase: 'complete',
-      artifactType: 'study_guide',
-      title: 'Study Guide diambil dari cache artefak valid (0 panggilan AI)',
-    });
-    return params.studySet.studyGuide;
+  const sgCacheDesc = {
+    materialFingerprint: currentMaterialFp,
+    artifactType: 'study_guide' as const,
+    promptVersion: ARTIFACT_PROMPT_VERSIONS.study_guide,
+    schemaVersion: KG_SCHEMA_VERSION,
+    modelId: params.model,
+    dependencyFingerprint: params.studySet.knowledgeGraph
+      ? `${params.studySet.knowledgeGraph.id || 'kg'}:v${params.studySet.knowledgeGraph.version || 0}`
+      : 'no_kg',
+    configSignature: buildArtifactConfigSignature({
+      language: params.studySet.language,
+      explanationLanguage: params.studySet.explanationLanguage,
+      subjectFocus: params.studySet.subjectFocus,
+      mode: params.useLegacyCouncil ? 'legacy' : 'unified_v3',
+    }),
+  };
+
+  if (!params.forceRegenerate) {
+    if (
+      params.studySet.studyGuide &&
+      canReusePersistedStudyGuide({
+        studyGuide: params.studySet.studyGuide,
+        liveMaterialFingerprint: currentMaterialFp,
+        knowledgeGraph: params.studySet.knowledgeGraph,
+      })
+    ) {
+      params.onTraceEvent?.({
+        id: makeTraceId(),
+        timestamp: Date.now(),
+        phase: 'complete',
+        artifactType: 'study_guide',
+        title: 'Study Guide diambil dari cache persisten (0 panggilan AI)',
+      });
+      return params.studySet.studyGuide;
+    }
+    const cachedSg = sharedArtifactCache.get<StudyGuideData>(sgCacheDesc);
+    if (cachedSg) {
+      const stats = sharedArtifactCache.getStats();
+      params.onTraceEvent?.({
+        id: makeTraceId(),
+        timestamp: Date.now(),
+        phase: 'complete',
+        artifactType: 'study_guide',
+        title: 'Study Guide diambil dari cache sesi (0 panggilan AI)',
+        detail: `Cache hits: ${stats.hits}/${stats.hits + stats.misses}`,
+      });
+      return cachedSg;
+    }
   }
 
   const sgBudget = computeAdaptiveSegmentBudget(params.studySet, {
-    batchTokenBudget: 9000,
+    batchTokenBudget: 7000,
+    structuredSegmentTokenBudget: 18000,
     multiSegmentMaxChars: 18000,
+  });
+  params.onTraceEvent?.({
+    id: makeTraceId(),
+    timestamp: Date.now(),
+    phase: 'architect',
+    artifactType: 'study_guide',
+    title: `Strategi Study Guide: ${sgBudget.strategy}`,
+    detail: sgBudget.reason,
   });
   const canonicalSegments: CanonicalSourceSegment[] = buildCanonicalSourceSegments(params.studySet, {
     maxCharsPerSegment: sgBudget.maxCharsPerSegment,
@@ -5871,25 +6017,64 @@ export async function generateStudyGuide(params: {
       };
     };
 
-    const sourceExcerptForEval = segments.join('\n\n').slice(0, 12000);
+    const sourceExcerptForEval = buildStratifiedSourceSample(segments, 14000);
     let evalModelId = lastModelId;
     let evalSlotIndex = depthCriticSlotIdx;
     let finalSections = allSections;
+    let activeKgForRepair = params.studySet.knowledgeGraph;
     let repairedIndices: number[] = [];
+    let repairedNodeIds: string[] = [];
+    let postRepairVerified = false;
+    let remainingRepairIssues: string[] = [];
     let evaluationSummary;
+    const evalCacheDesc = {
+      materialFingerprint: currentMaterialFp,
+      artifactType: 'unified_evaluation' as const,
+      promptVersion: ARTIFACT_PROMPT_VERSIONS.unified_evaluation,
+      schemaVersion: KG_SCHEMA_VERSION,
+      modelId: params.model,
+      dependencyFingerprint: `${allSections.length}:${initialOverview.length}:${
+        params.studySet.knowledgeGraph?.nodes?.length || 0
+      }`,
+      configSignature: buildArtifactConfigSignature({
+        language: params.studySet.language,
+        subjectFocus: params.studySet.subjectFocus,
+      }),
+    };
 
     try {
-      const evalRes = await runUnifiedQualityEvaluation({
-        sourceExcerpt: sourceExcerptForEval,
-        knowledgeGraph: params.studySet.knowledgeGraph,
-        studyGuide: {
-          overview: initialOverview,
-          sections: allSections,
-          conceptConnections: dedupedConnections.length > 0 ? dedupedConnections : undefined,
-        },
-        language: params.studySet.language === 'en' ? 'en' : 'id',
-        callAgent: unifiedCallAgent,
-      });
+      const cachedEval = !params.forceRegenerate
+        ? sharedArtifactCache.get<{
+            evaluation: Awaited<ReturnType<typeof runUnifiedQualityEvaluation>>['evaluation'];
+            localIntegrity: Awaited<ReturnType<typeof runUnifiedQualityEvaluation>>['localIntegrity'];
+            modelId: string;
+            usedSlotIndex: number;
+          }>(evalCacheDesc)
+        : null;
+
+      const evalRes =
+        cachedEval ??
+        (await runUnifiedQualityEvaluation({
+          sourceExcerpt: sourceExcerptForEval,
+          knowledgeGraph: activeKgForRepair,
+          studyGuide: {
+            overview: initialOverview,
+            sections: allSections,
+            conceptConnections: dedupedConnections.length > 0 ? dedupedConnections : undefined,
+          },
+          language: params.studySet.language === 'en' ? 'en' : 'id',
+          callAgent: unifiedCallAgent,
+        }));
+
+      if (!cachedEval && evalRes.evaluation.overallStatus === 'pass') {
+        sharedArtifactCache.set(evalCacheDesc, {
+          evaluation: evalRes.evaluation,
+          localIntegrity: evalRes.localIntegrity,
+          modelId: evalRes.modelId,
+          usedSlotIndex: evalRes.usedSlotIndex,
+        });
+      }
+
       evalModelId = evalRes.modelId;
       evalSlotIndex = evalRes.usedSlotIndex;
       evaluationSummary = evalRes.evaluation;
@@ -5902,12 +6087,43 @@ export async function generateStudyGuide(params: {
         artifactType: 'audit',
         slotIndex: evalRes.usedSlotIndex,
         modelId: evalRes.modelId,
-        latencyMs: evalRes.latencyMs,
-        title: `Evaluator Kualitas Terpadu: ${evalRes.evaluation.overallStatus.toUpperCase()}`,
+        latencyMs:
+          'latencyMs' in evalRes && typeof evalRes.latencyMs === 'number'
+            ? evalRes.latencyMs
+            : undefined,
+        title: `Evaluator Kualitas Terpadu${cachedEval ? ' (cache)' : ''}: ${evalRes.evaluation.overallStatus.toUpperCase()}`,
         detail: evalRes.evaluation.summary,
       });
 
-      if (evalRes.evaluation.repairPlan.required && evalRes.evaluation.repairPlan.targetedSectionIndices.length > 0) {
+      const hasSgRepairTargets =
+        evalRes.evaluation.repairPlan.required &&
+        evalRes.evaluation.repairPlan.targetedSectionIndices.length > 0;
+      const hasKgRepairTargets =
+        Boolean(activeKgForRepair) &&
+        evalRes.evaluation.repairPlan.required &&
+        evalRes.evaluation.repairPlan.targetedNodeIds.length > 0;
+
+      if (hasKgRepairTargets && activeKgForRepair) {
+        params.onProgress?.(
+          `Perbaikan Terarah Knowledge Graph (${evalRes.evaluation.repairPlan.targetedNodeIds.length} simpul)...`
+        );
+        const kgRepairRes = await runTargetedKnowledgeGraphRepair({
+          knowledgeGraph: activeKgForRepair,
+          repairPlan: evalRes.evaluation.repairPlan,
+          issues: evalRes.evaluation.knowledgeGraph.issues,
+          sourceExcerpt: sourceExcerptForEval,
+          language: params.studySet.language === 'en' ? 'en' : 'id',
+          maxNodesToRepair: 4,
+          callAgent: unifiedCallAgent,
+        });
+        if (kgRepairRes.repairedNodeIds.length > 0 || kgRepairRes.removedEdgeCount > 0 || kgRepairRes.addedEdgeCount > 0) {
+          activeKgForRepair = kgRepairRes.knowledgeGraph;
+          repairedNodeIds = kgRepairRes.repairedNodeIds;
+          params.studySet.knowledgeGraph = kgRepairRes.knowledgeGraph;
+        }
+      }
+
+      if (hasSgRepairTargets) {
         params.onProgress?.(
           `Perbaikan Terarah pada ${evalRes.evaluation.repairPlan.targetedSectionIndices.length} bagian yang ditandai...`
         );
@@ -5922,6 +6138,32 @@ export async function generateStudyGuide(params: {
         });
         finalSections = repairRes.sections;
         repairedIndices = repairRes.repairedIndices;
+      }
+
+      if (repairedIndices.length > 0 || repairedNodeIds.length > 0) {
+        const postVal = revalidateAfterRepair({
+          beforeIntegrity: evalRes.localIntegrity,
+          knowledgeGraph: activeKgForRepair,
+          studyGuide: { overview: initialOverview, sections: finalSections },
+          repairedSectionIndices: repairedIndices,
+          repairedNodeIds,
+        });
+        postRepairVerified = postVal.verified;
+        remainingRepairIssues = postVal.remainingHighIssuesForTargets;
+        params.onTraceEvent?.({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'arbitrator',
+          operationId: sgOpId,
+          artifactType: 'audit',
+          slotIndex: evalRes.usedSlotIndex,
+          modelId: evalRes.modelId,
+          title: `Re-validasi Pasca-Perbaikan: ${postVal.verified ? 'TERVERIFIKASI' : 'UNVERIFIED'}`,
+          detail:
+            postVal.remainingHighIssuesForTargets.length > 0
+              ? `Isu tersisa: ${postVal.remainingHighIssuesForTargets.join(', ')}`
+              : `Target tuntas: ${postVal.resolvedTargets.join(', ')}`,
+        });
       }
     } catch (evalErr) {
       if (isAbortError(evalErr, params.signal)) throw evalErr;
@@ -5948,6 +6190,9 @@ export async function generateStudyGuide(params: {
       auditSummary: mapUnifiedEvaluationToStudyGuideAuditSummary({
         evaluation: evaluationSummary,
         repairedIndices,
+        repairedNodeIds,
+        postRepairVerified,
+        remainingRepairIssues,
         authorSlot: lastUsedSlot,
         authorModel: lastModelId,
         evaluatorModelId: evalModelId,
@@ -6001,6 +6246,10 @@ export async function generateStudyGuide(params: {
       ...params.studySet,
       studyGuide: studyGuideResult,
     });
+  }
+
+  if (!guideManifest.isPartial) {
+    sharedArtifactCache.set(sgCacheDesc, studyGuideResult);
   }
 
   return studyGuideResult;
@@ -6420,6 +6669,7 @@ export async function generateKnowledgeGraph(params: {
   model: string;
   slotModelOverrides?: SlotModelOverrides;
   signal?: AbortSignal;
+  forceRegenerate?: boolean;
   verifyWithLegacyAgents?: boolean;
   onSlotMutate?: SlotMutateFn;
   onSlotsChange: (s: ApiKeySlot[]) => void;
@@ -6435,13 +6685,41 @@ export async function generateKnowledgeGraph(params: {
   }
 
   const currentFingerprint = computeMaterialFingerprint(params.studySet);
-  // Reusable graph cache: reuse when complete & ready (partial/stale/fallback graphs can be upgraded on explicit call)
-  if (
-    params.studySet.knowledgeGraph &&
-    evaluateKnowledgeGraphReadiness(params.studySet.knowledgeGraph, params.studySet).readinessStatus ===
-      'ready'
-  ) {
-    return params.studySet.knowledgeGraph;
+  const kgCacheDesc = {
+    materialFingerprint: currentFingerprint,
+    artifactType: 'knowledge_graph' as const,
+    promptVersion: ARTIFACT_PROMPT_VERSIONS.knowledge_graph,
+    schemaVersion: KG_SCHEMA_VERSION,
+    modelId: params.model,
+    configSignature: buildArtifactConfigSignature({
+      language: params.studySet.language,
+      explanationLanguage: params.studySet.explanationLanguage,
+      subjectFocus: params.studySet.subjectFocus,
+    }),
+  };
+
+  // Reusable graph cache: check persisted ready graph and in-session artifact cache
+  if (!params.forceRegenerate) {
+    if (
+      params.studySet.knowledgeGraph &&
+      evaluateKnowledgeGraphReadiness(params.studySet.knowledgeGraph, params.studySet).readinessStatus ===
+        'ready'
+    ) {
+      return params.studySet.knowledgeGraph;
+    }
+    const cachedKg = sharedArtifactCache.get<KnowledgeGraphData>(kgCacheDesc);
+    if (cachedKg) {
+      const stats = sharedArtifactCache.getStats();
+      params.onTraceEvent?.({
+        id: makeTraceId(),
+        timestamp: Date.now(),
+        phase: 'complete',
+        artifactType: 'knowledge_graph',
+        title: 'Knowledge Graph diambil dari cache sesi (0 panggilan AI)',
+        detail: `Cache hits: ${stats.hits}/${stats.hits + stats.misses}`,
+      });
+      return cachedKg;
+    }
   }
 
   params.onProgress?.('Mendekomposisi struktur materi & mengekstrak entitas Knowledge Graph 4-Layer...');
@@ -6484,8 +6762,17 @@ export async function generateKnowledgeGraph(params: {
 
   try {
     const kgBudget = computeAdaptiveSegmentBudget(params.studySet, {
-      batchTokenBudget: 9500,
+      batchTokenBudget: 7000,
+      structuredSegmentTokenBudget: 18000,
       multiSegmentMaxChars: 18000,
+    });
+    params.onTraceEvent?.({
+      id: makeTraceId(),
+      timestamp: Date.now(),
+      phase: 'architect',
+      artifactType: 'knowledge_graph',
+      title: `Strategi KG: ${kgBudget.strategy}`,
+      detail: kgBudget.reason,
     });
     const canonicalSegments: CanonicalSourceSegment[] = buildCanonicalSourceSegments(
       params.studySet,
@@ -6584,20 +6871,50 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
 - Do NOT output markdown code fences or conversational text.`;
 
     const chunkResultByIndex = new Map<number, ExtractedGraphChunkInput>();
+    let chunkCacheHits = 0;
     let lastModelId: string | undefined = params.model;
     const concurrency = Math.min(2, segments.length);
     let nextIdx = 0;
 
     const extractChunk = async (chunkIndex: number): Promise<void> => {
       throwIfAborted(params.signal);
+      const seg = canonicalSegments[chunkIndex];
+      const segMaterialId = seg?.materialId;
+      const chunkMatId =
+        segMaterialId && segMaterialId !== 'topic_only' ? segMaterialId : singleMaterialId;
+      const chunkCacheDesc = seg?.contentFingerprint
+        ? {
+            materialFingerprint: seg.contentFingerprint,
+            artifactType: 'kg_chunk' as const,
+            promptVersion: ARTIFACT_PROMPT_VERSIONS.kg_chunk,
+            schemaVersion: KG_SCHEMA_VERSION,
+            modelId: params.model,
+            configSignature: buildArtifactConfigSignature({
+              language: params.studySet.language,
+              subjectFocus: params.studySet.subjectFocus,
+            }),
+          }
+        : null;
+
+      if (chunkCacheDesc && !params.forceRegenerate) {
+        const cachedChunk = sharedArtifactCache.get<Partial<KnowledgeGraphData>>(chunkCacheDesc);
+        if (cachedChunk) {
+          chunkCacheHits += 1;
+          chunkResultByIndex.set(chunkIndex, {
+            chunkIndex,
+            ok: true,
+            data: cachedChunk,
+            sourceMaterialId: chunkMatId,
+          });
+          return;
+        }
+      }
+
       if (segments.length > 1) {
         params.onProgress?.(
           `Mengekstrak Knowledge Graph segmen ${chunkIndex + 1}/${segments.length}...`
         );
       }
-      const segMaterialId = canonicalSegments[chunkIndex]?.materialId;
-      const chunkMatId =
-        segMaterialId && segMaterialId !== 'topic_only' ? segMaterialId : singleMaterialId;
       try {
         const result = await callCoarenaWithFailover({
           slots: coordinator.getSlots(),
@@ -6638,6 +6955,9 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           const salvagedEdges = salvageArrayItems<KnowledgeEdge>(result.content, 'edges');
           const salvagedEvidence = salvageArrayItems<KnowledgeEvidence>(result.content, 'evidence');
           rawParsed = { nodes: salvagedNodes, edges: salvagedEdges, evidence: salvagedEvidence };
+        }
+        if (chunkCacheDesc && (rawParsed.nodes?.length || 0) > 0) {
+          sharedArtifactCache.set(chunkCacheDesc, rawParsed);
         }
         chunkResultByIndex.set(chunkIndex, {
           chunkIndex,
@@ -6878,6 +7198,64 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
       }
     }
 
+    // V3 Conditional Ambiguity Resolution for hierarchical_map_reduce:
+    // Invoke 1 compact LLM call ONLY when deterministic conflict detection finds ambiguous duplicates/contradictions.
+    if (kgBudget.requiresConditionalConflictPass && !params.verifyWithLegacyAgents) {
+      const conflicts = detectAmbiguousGraphConflicts(validation.graph);
+      if (conflicts.ambiguousCount > 0) {
+        throwIfAborted(params.signal);
+        params.onProgress?.(
+          `Menyelesaikan ${conflicts.ambiguousCount} kandidat konflik/duplikat Knowledge Graph...`
+        );
+        try {
+          const prompt = buildKgConflictResolutionPrompt(
+            conflicts,
+            params.studySet.language === 'en' ? 'en' : 'id'
+          );
+          const resolveRes = await callCoarenaWithFailover({
+            slots: coordinator.getSlots(),
+            activeSlotIndex: auditorSlot,
+            model: params.model,
+            slotModelOverrides: params.slotModelOverrides,
+            artifactType: 'audit',
+            taskTier: 'low',
+            temperature: 0.1,
+            maxTokens: 1600,
+            useJsonMode: true,
+            reasoningMode: 'disabled',
+            stream: false,
+            signal: params.signal,
+            onSlotMutate: params.onSlotMutate,
+            _slotCoordinator: coordinator,
+            messages: [
+              { role: 'system', content: prompt.systemPrompt },
+              { role: 'user', content: prompt.userPrompt },
+            ],
+            onSlotsChange: params.onSlotsChange,
+            onActiveSlotChange: params.onActiveSlotChange,
+            onRotationNotice: params.onRotationNotice,
+          });
+          const patch = parseJsonResilient<{
+            mergeNodes?: Array<{ keepId: string; dropId: string; reason?: string }>;
+            removeEdgeIds?: string[];
+          }>(resolveRes.content);
+          const applied = applyKgConflictResolution(validation.graph, patch);
+          if (applied.mergedNodes > 0 || applied.removedEdges > 0) {
+            validation = { graph: applied.graph };
+            coverageAudit = auditKnowledgeGraphCoverage(validation.graph, outlines, context);
+            coverageAudit.reconciledIssues = [
+              ...(coverageAudit.reconciledIssues || []),
+              `Resolusi konflik kondisional: menggabungkan ${applied.mergedNodes} duplikat & menghapus ${applied.removedEdges} tepi kontradiktif.`,
+            ];
+            validation.graph.coverageAudit = coverageAudit;
+          }
+        } catch (conflictErr) {
+          if (isAbortError(conflictErr, params.signal)) throw conflictErr;
+          // Preserve deterministic merged graph cleanly
+        }
+      }
+    }
+
     // Cross-artifact consistency check, readiness evaluation & mark ready/partial
     const isManifestPartial = Boolean(validation.graph.processingManifest?.isPartial);
     validation.graph.pipelineStage = isManifestPartial ? 'validated' : 'ready';
@@ -6890,6 +7268,11 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
       knowledgeGraph: validation.graph,
     });
 
+    if (!isManifestPartial) {
+      sharedArtifactCache.set(kgCacheDesc, validation.graph);
+    }
+
+    const cacheStats = sharedArtifactCache.getStats();
     params.onTraceEvent?.({
       id: makeTraceId(),
       timestamp: Date.now(),
@@ -6897,7 +7280,7 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
       agentRole: 'editorial_critic',
       slotIndex: auditorSlot,
       title: `Audit Final Knowledge Graph: Skor ${coverageAudit.coverageScorePercent}% (${coverageAudit.overallStatus.toUpperCase()})`,
-      detail: coverageAudit.notes,
+      detail: `${coverageAudit.notes} · Strategi: ${kgBudget.strategy} · Segmen cache hit: ${chunkCacheHits}/${segments.length} (total hit: ${cacheStats.hits})`,
     });
 
     return validation.graph;

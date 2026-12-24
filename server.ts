@@ -1561,9 +1561,9 @@ async function startServer() {
     }
     try {
       const result = await sharedServerQuotaLedger.reserve({
-        bucketKey: typeof body.bucketKey === 'string' ? body.bucketKey : '',
         projectId: typeof body.projectId === 'string' ? body.projectId : '',
         modelId: body.modelId,
+        slotIndex: typeof body.slotIndex === 'number' ? body.slotIndex : undefined,
         leaseId: typeof body.leaseId === 'string' ? body.leaseId : undefined,
         inputEstimated: typeof body.inputEstimated === 'number' ? body.inputEstimated : undefined,
       });
@@ -1581,9 +1581,9 @@ async function startServer() {
     }
     try {
       const result = await sharedServerQuotaLedger.dispatch({
-        bucketKey: typeof body.bucketKey === 'string' ? body.bucketKey : '',
         projectId: typeof body.projectId === 'string' ? body.projectId : '',
         modelId: body.modelId,
+        slotIndex: typeof body.slotIndex === 'number' ? body.slotIndex : undefined,
         leaseId: body.leaseId,
         inputEstimated: typeof body.inputEstimated === 'number' ? body.inputEstimated : undefined,
       });
@@ -1614,9 +1614,9 @@ async function startServer() {
     }
     try {
       const result = await sharedServerQuotaLedger.settle({
-        bucketKey: typeof body.bucketKey === 'string' ? body.bucketKey : '',
         projectId: typeof body.projectId === 'string' ? body.projectId : '',
         modelId: body.modelId,
+        slotIndex: typeof body.slotIndex === 'number' ? body.slotIndex : undefined,
         leaseId: body.leaseId,
         outcome: body.outcome,
         usage: body.usage,
@@ -1690,12 +1690,43 @@ async function startServer() {
         }
 
         const liveIds: string[] = [];
-        const pageItems = Array.isArray((pager as { page?: Array<{ name?: string }> }).page)
-          ? (pager as { page: Array<{ name?: string }> }).page
-          : [];
-        for (const item of pageItems) {
-          const cleanId = typeof item?.name === 'string' ? item.name.replace(/^models\//i, '').trim() : '';
+        const supportsTextGeneration = (item: Record<string, unknown>): boolean => {
+          const actions = Array.isArray(item.supportedActions)
+            ? item.supportedActions
+            : Array.isArray(item.supportedGenerationMethods)
+            ? item.supportedGenerationMethods
+            : null;
+          if (!actions || actions.length === 0) return true;
+          return actions.some((a) => {
+            const s = String(a || '').toLowerCase();
+            return s.includes('generatecontent') || s.includes('interaction') || s.includes('chat');
+          });
+        };
+
+        const rawModels: Array<Record<string, unknown>> = [];
+        const pagerPage = (pager as unknown as { page?: unknown }).page;
+        try {
+          if (pager && typeof (pager as AsyncIterable<unknown>)[Symbol.asyncIterator] === 'function') {
+            for await (const modelItem of pager as unknown as AsyncIterable<Record<string, unknown>>) {
+              if (modelItem && typeof modelItem === 'object') rawModels.push(modelItem);
+              if (rawModels.length >= 200) break;
+            }
+          } else if (Array.isArray(pagerPage)) {
+            rawModels.push(...(pagerPage as Array<Record<string, unknown>>));
+          }
+        } catch {
+          if (Array.isArray(pagerPage)) {
+            rawModels.push(...(pagerPage as Array<Record<string, unknown>>));
+          }
+        }
+
+        for (const item of rawModels) {
+          const rawName = typeof item?.name === 'string' ? item.name : '';
+          const cleanId = rawName.replace(/^models\//i, '').trim();
           if (!cleanId || GEMINI_NON_CHAT_MODEL_RE.test(cleanId)) {
+            continue;
+          }
+          if (!supportsTextGeneration(item)) {
             continue;
           }
           liveIds.push(cleanId);

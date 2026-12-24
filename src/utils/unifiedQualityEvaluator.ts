@@ -1,6 +1,8 @@
 import type {
   CriticVerdict,
+  KnowledgeEdge,
   KnowledgeGraphData,
+  KnowledgeNode,
   StudyGuideAuditSummary,
   StudyGuideData,
   StudyGuideSection,
@@ -11,7 +13,77 @@ import {
   collectStudyGuideSectionKatexErrors,
   sanitizeStudyGuideSection,
 } from './studyGuideAudit';
+import { computeKgQualityMetrics } from './knowledgeGraphConsolidation';
 import { fenceUntrustedSourceMaterial, UNTRUSTED_SOURCE_DIRECTIVE } from './sourceSegmentation';
+
+/**
+ * Stratified source sampler covering beginning, middle, and end windows
+ * so evaluation and repair never have a "page 1 only" blind spot.
+ */
+export function buildStratifiedSourceSample(
+  input: string | string[],
+  maxChars = 14000
+): string {
+  const safeMax = Math.max(1200, Math.floor(maxChars));
+  if (Array.isArray(input)) {
+    const clean = input.map((s) => String(s || '').trim()).filter(Boolean);
+    if (clean.length === 0) return '';
+    const joined = clean.join('\n\n');
+    if (joined.length <= safeMax) return joined;
+
+    // Pick evenly spaced representative segments across the entire document
+    const sampleCount = Math.min(clean.length, Math.max(3, Math.min(7, Math.ceil(safeMax / 2400))));
+    const perSegBudget = Math.max(400, Math.floor((safeMax - sampleCount * 36) / sampleCount));
+    const chosenIndices = new Set<number>();
+    for (let i = 0; i < sampleCount; i++) {
+      const idx =
+        sampleCount === 1
+          ? 0
+          : Math.round((i * (clean.length - 1)) / (sampleCount - 1));
+      chosenIndices.add(idx);
+    }
+    const ordered = Array.from(chosenIndices).sort((a, b) => a - b);
+    return ordered
+      .map((idx) => {
+        const seg = clean[idx];
+        const slice =
+          seg.length <= perSegBudget
+            ? seg
+            : `${seg.slice(0, Math.floor(perSegBudget * 0.6))}\n...\n${seg.slice(
+                seg.length - Math.floor(perSegBudget * 0.35)
+              )}`;
+        return `[Sample Segmen ${idx + 1}/${clean.length}]\n${slice}`;
+      })
+      .join('\n\n')
+      .slice(0, safeMax);
+  }
+
+  const text = String(input || '').trim();
+  if (text.length <= safeMax) return text;
+  const separator = '\n\n[...bagian tengah/lain disampling secara stratifikasi...]\n\n';
+  const usable = Math.max(600, safeMax - separator.length * 2);
+  const startLen = Math.floor(usable * 0.38);
+  const midLen = Math.floor(usable * 0.3);
+  const endLen = usable - startLen - midLen;
+  const midStart = Math.max(startLen, Math.floor((text.length - midLen) / 2));
+  return (
+    text.slice(0, startLen).trim() +
+    separator +
+    text.slice(midStart, midStart + midLen).trim() +
+    separator +
+    text.slice(text.length - endLen).trim()
+  );
+}
+
+function buildSectionDigestExcerpt(text: string, maxChars = 1100): string {
+  const clean = String(text || '').trim();
+  if (clean.length <= maxChars) return clean;
+  const head = Math.floor(maxChars * 0.45);
+  const mid = Math.floor(maxChars * 0.25);
+  const tail = maxChars - head - mid;
+  const midStart = Math.floor((clean.length - mid) / 2);
+  return `${clean.slice(0, head)} [...] ${clean.slice(midStart, midStart + mid)} [...] ${clean.slice(clean.length - tail)}`;
+}
 
 export interface DeterministicArtifactIntegrity {
   kgDanglingEdges: string[];
@@ -472,29 +544,42 @@ export async function runUnifiedQualityEvaluation(params: {
   });
 
   const validNodeIds = new Set((params.knowledgeGraph?.nodes || []).map((n) => n.id));
+  const kgMetrics = params.knowledgeGraph ? computeKgQualityMetrics(params.knowledgeGraph) : null;
   const compactKg = params.knowledgeGraph
     ? {
-        nodes: params.knowledgeGraph.nodes.slice(0, 45).map((n) => ({
+        metrics: kgMetrics,
+        totalNodes: params.knowledgeGraph.nodes.length,
+        totalEdges: params.knowledgeGraph.edges.length,
+        nodes: params.knowledgeGraph.nodes.slice(0, 120).map((n) => ({
           id: n.id,
           label: n.label,
           layer: n.layer,
           entityType: n.entityType,
           stage: n.stage,
+          summary: (n.summary || '').slice(0, 90),
         })),
-        edgeCount: params.knowledgeGraph.edges.length,
+        edges: params.knowledgeGraph.edges.slice(0, 140).map((e) => ({
+          id: e.id,
+          from: e.from,
+          to: e.to,
+          rel: e.relationType,
+        })),
         danglingEdges: localIntegrity.kgDanglingEdges,
         cyclePairs: localIntegrity.kgCyclePairs,
+        orphanNodes: localIntegrity.kgOrphanNodes.slice(0, 20),
       }
     : null;
 
   const compactSections = params.studyGuide.sections.map((sec, idx) => ({
     index: idx,
     title: sec.title,
-    summary: (sec.summary || '').slice(0, 180),
+    summary: (sec.summary || '').slice(0, 240),
     explanationChars: (sec.deepExplanation || '').length,
-    explanationPreview: (sec.deepExplanation || '').slice(0, 600),
-    hasWorkedExample: (sec.workedExamples || []).length > 0,
-    pitfallCount: (sec.commonPitfalls || []).length,
+    explanationExcerpt: buildSectionDigestExcerpt(sec.deepExplanation || '', 1100),
+    keyPoints: (sec.keyPoints || []).slice(0, 8).map((kp) => String(kp).slice(0, 90)),
+    workedExamples: (sec.workedExamples || []).slice(0, 3).map((ex) => (ex.problemOrCase || '').slice(0, 110)),
+    pitfalls: (sec.commonPitfalls || []).slice(0, 4).map((p) => (p.misconception || '').slice(0, 100)),
+    glossaryTerms: (sec.glossary || []).slice(0, 8).map((g) => g.term),
     katexErrors: localIntegrity.sgKatexErrorsBySection[idx] || [],
   }));
 
@@ -502,7 +587,7 @@ export async function runUnifiedQualityEvaluation(params: {
   const systemPrompt = `${UNTRUSTED_SOURCE_DIRECTIVE}
 Anda adalah Evaluator Kualitas Terpadu (1 panggilan) untuk Knowledge Graph & Study Guide TheaLearn.
 Tugas Anda:
-1. Periksa akurasi substansi & hierarki Knowledge Graph (jika tersedia).
+1. Periksa akurasi substansi, duplikasi, tepi kontradiktif, dan hierarki Knowledge Graph (jika tersedia).
 2. Periksa kedalaman penjelasan, keakuratan rumus/LaTeX, contoh kerja, dan miskonsepsi Study Guide.
 3. Periksa konsistensi lintas artefak (apakah konsep inti KG tercakup dalam Study Guide).
 4. Jika ada bagian bermasalah, buat repairPlan terarah (maksimal 4 target spesifik) TANPA meminta regenerasi penuh.
@@ -516,8 +601,9 @@ Output WAJIB berupa 1 objek JSON valid dengan skema:
   "summary": "${isId ? 'Ringkasan 1 kalimat dalam Bahasa Indonesia.' : 'One-sentence summary in English.'}"
 }`;
 
+  const stratifiedSource = buildStratifiedSourceSample(params.sourceExcerpt, 14000);
   const userPrompt = [
-    fenceUntrustedSourceMaterial(params.sourceExcerpt.slice(0, 12000), 'source_excerpt'),
+    fenceUntrustedSourceMaterial(stratifiedSource, 'source_excerpt_stratified'),
     `LOCAL_INTEGRITY_PRECHECK:\n${JSON.stringify(localIntegrity)}`,
     compactKg ? `KNOWLEDGE_GRAPH:\n${JSON.stringify(compactKg)}` : 'KNOWLEDGE_GRAPH: null',
     `STUDY_GUIDE_SECTIONS:\n${JSON.stringify(compactSections)}`,
@@ -693,18 +779,294 @@ Kembalikan JSON:
 }
 
 /**
+ * Bounded Targeted Repair for Knowledge Graph nodes & edges.
+ * Patches only flagged node IDs / dangling or contradictory links, and strictly
+ * rejects dangling edges or prerequisite cycles before committing.
+ */
+export async function runTargetedKnowledgeGraphRepair(params: {
+  knowledgeGraph: KnowledgeGraphData;
+  repairPlan: UnifiedQualityEvaluation['repairPlan'];
+  issues?: UnifiedEvaluationIssue[];
+  sourceExcerpt: string;
+  language: 'id' | 'en';
+  alreadyRepairedNodeIds?: Set<string>;
+  maxNodesToRepair?: number;
+  callAgent: UnifiedEvaluatorAgentCall;
+}): Promise<{
+  knowledgeGraph: KnowledgeGraphData;
+  repairedNodeIds: string[];
+  removedEdgeCount: number;
+  addedEdgeCount: number;
+  skippedReason?: string;
+}> {
+  const maxNodes = Math.max(1, Math.min(4, params.maxNodesToRepair ?? 4));
+  const seen = params.alreadyRepairedNodeIds || new Set<string>();
+  const validNodeIds = new Set(params.knowledgeGraph.nodes.map((n) => n.id));
+  const targetIds = (params.repairPlan?.targetedNodeIds || [])
+    .filter((id) => validNodeIds.has(id) && !seen.has(id))
+    .slice(0, maxNodes);
+
+  if (targetIds.length === 0) {
+    return {
+      knowledgeGraph: params.knowledgeGraph,
+      repairedNodeIds: [],
+      removedEdgeCount: 0,
+      addedEdgeCount: 0,
+      skippedReason: 'no_kg_targets',
+    };
+  }
+
+  const targetNodes = params.knowledgeGraph.nodes.filter((n) => targetIds.includes(n.id));
+  const relatedEdges = params.knowledgeGraph.edges.filter(
+    (e) => targetIds.includes(e.from) || targetIds.includes(e.to)
+  );
+  const relevantIssues = (params.issues || []).filter((i) => i.nodeId && targetIds.includes(i.nodeId));
+
+  const systemPrompt = `${UNTRUSTED_SOURCE_DIRECTIVE}
+Anda adalah Editor Perbaikan Terarah Knowledge Graph TheaLearn.
+Perbaiki HANYA simpul/relasi yang ditandai tanpa menghapus simpul root atau membuat siklus prasyarat.
+Bahasa: ${params.language === 'id' ? 'Bahasa Indonesia' : 'English'}.
+Kembalikan JSON valid:
+{
+  "patchedNodes": [{ "id": "...", "label": "...", "summary": "...", "detailedDescription": "..." }],
+  "removeEdgeIds": ["..."],
+  "addEdges": [{ "id": "...", "from": "...", "to": "...", "relationType": "RELATED_TO", "layer": "conceptual", "label": "..." }]
+}`;
+
+  const userPrompt = [
+    fenceUntrustedSourceMaterial(buildStratifiedSourceSample(params.sourceExcerpt, 8000), 'kg_repair_source'),
+    `ISSUES:\n${JSON.stringify(relevantIssues)}`,
+    `TARGET_NODES:\n${JSON.stringify(targetNodes)}`,
+    `RELATED_EDGES:\n${JSON.stringify(relatedEdges)}`,
+    `VALID_NODE_IDS:\n${JSON.stringify(Array.from(validNodeIds).slice(0, 120))}`,
+  ].join('\n\n');
+
+  try {
+    const res = await params.callAgent({
+      role: 'targeted_repair',
+      systemPrompt,
+      userPrompt,
+      maxTokens: 2400,
+      temperature: 0.15,
+    });
+    const parsed = extractFirstJsonObject(res.content);
+    if (!parsed) {
+      return {
+        knowledgeGraph: params.knowledgeGraph,
+        repairedNodeIds: [],
+        removedEdgeCount: 0,
+        addedEdgeCount: 0,
+        skippedReason: 'invalid_repair_json',
+      };
+    }
+
+    const nodeMap = new Map<string, KnowledgeNode>(
+      params.knowledgeGraph.nodes.map((n) => [n.id, n])
+    );
+    const repairedNodeIds: string[] = [];
+
+    if (Array.isArray(parsed.patchedNodes)) {
+      for (const raw of parsed.patchedNodes) {
+        if (!raw || typeof raw !== 'object') continue;
+        const p = raw as Partial<KnowledgeNode>;
+        if (typeof p.id !== 'string' || !targetIds.includes(p.id)) continue;
+        const orig = nodeMap.get(p.id);
+        if (!orig) continue;
+        nodeMap.set(p.id, {
+          ...orig,
+          label: typeof p.label === 'string' && p.label.trim() ? p.label.trim() : orig.label,
+          summary: typeof p.summary === 'string' && p.summary.trim() ? p.summary.trim() : orig.summary,
+          detailedDescription:
+            typeof p.detailedDescription === 'string' && p.detailedDescription.trim()
+              ? p.detailedDescription.trim()
+              : orig.detailedDescription,
+        });
+        repairedNodeIds.push(p.id);
+      }
+    }
+
+    const removeSet = new Set(
+      Array.isArray(parsed.removeEdgeIds)
+        ? parsed.removeEdgeIds.filter((x): x is string => typeof x === 'string')
+        : []
+    );
+    const nextEdges: KnowledgeEdge[] = params.knowledgeGraph.edges.filter(
+      (e) => !removeSet.has(e.id) && validNodeIds.has(e.from) && validNodeIds.has(e.to)
+    );
+    const removedEdgeCount = params.knowledgeGraph.edges.length - nextEdges.length;
+
+    let addedEdgeCount = 0;
+    if (Array.isArray(parsed.addEdges)) {
+      const existingKeys = new Set(nextEdges.map((e) => `${e.from}::${e.relationType}::${e.to}`));
+      for (const raw of parsed.addEdges.slice(0, 8)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const e = raw as Partial<KnowledgeEdge>;
+        if (
+          typeof e.from !== 'string' ||
+          typeof e.to !== 'string' ||
+          e.from === e.to ||
+          !validNodeIds.has(e.from) ||
+          !validNodeIds.has(e.to)
+        ) {
+          continue;
+        }
+        const rel = typeof e.relationType === 'string' ? e.relationType : 'RELATED_TO';
+        const key = `${e.from}::${rel}::${e.to}`;
+        if (existingKeys.has(key)) continue;
+
+        const candidateEdge: KnowledgeEdge = {
+          id: typeof e.id === 'string' && e.id.trim() ? e.id.trim() : `kg_repair_${nextEdges.length + 1}`,
+          from: e.from,
+          to: e.to,
+          relationType: rel as KnowledgeEdge['relationType'],
+          layer: e.layer === 'hierarchy' || e.layer === 'learning_dependency' ? e.layer : 'conceptual',
+          label: typeof e.label === 'string' ? e.label.trim() : rel.toLowerCase(),
+          extractionMethod: 'inferred',
+          confidence: 0.7,
+        };
+
+        // Guard: reject any candidate edge that introduces a prerequisite cycle
+        const trialIntegrity = runLocalArtifactIntegrityChecks({
+          knowledgeGraph: {
+            ...params.knowledgeGraph,
+            nodes: Array.from(nodeMap.values()),
+            edges: [...nextEdges, candidateEdge],
+          },
+        });
+        if (trialIntegrity.kgCyclePairs.length > 0) continue;
+
+        nextEdges.push(candidateEdge);
+        existingKeys.add(key);
+        addedEdgeCount += 1;
+      }
+    }
+
+    return {
+      knowledgeGraph: {
+        ...params.knowledgeGraph,
+        nodes: Array.from(nodeMap.values()),
+        edges: nextEdges,
+      },
+      repairedNodeIds,
+      removedEdgeCount,
+      addedEdgeCount,
+    };
+  } catch {
+    return {
+      knowledgeGraph: params.knowledgeGraph,
+      repairedNodeIds: [],
+      removedEdgeCount: 0,
+      addedEdgeCount: 0,
+      skippedReason: 'repair_call_failed',
+    };
+  }
+}
+
+export interface PostRepairValidationResult {
+  verified: boolean;
+  before: DeterministicArtifactIntegrity;
+  after: DeterministicArtifactIntegrity;
+  remainingHighIssuesForTargets: string[];
+  resolvedTargets: string[];
+}
+
+/**
+ * Mandatory deterministic post-repair re-validation.
+ * Ensures `reconciled` is only reported when repaired targets have zero remaining
+ * high-severity deterministic defects (KaTeX, thin sections, dangling edges, cycles).
+ */
+export function revalidateAfterRepair(params: {
+  beforeIntegrity: DeterministicArtifactIntegrity;
+  knowledgeGraph?: KnowledgeGraphData | null;
+  studyGuide?: Pick<StudyGuideData, 'sections' | 'overview'> | null;
+  repairedSectionIndices: number[];
+  repairedNodeIds?: string[];
+}): PostRepairValidationResult {
+  const after = runLocalArtifactIntegrityChecks({
+    knowledgeGraph: params.knowledgeGraph,
+    studyGuide: params.studyGuide,
+  });
+
+  const remainingHighIssuesForTargets: string[] = [];
+  const resolvedTargets: string[] = [];
+
+  for (const idx of params.repairedSectionIndices) {
+    const katexLeft = after.sgKatexErrorsBySection[idx]?.length || 0;
+    const stillThin = after.sgThinSectionIndices.includes(idx);
+    if (katexLeft > 0) {
+      remainingHighIssuesForTargets.push(`sg_section_${idx}:katex_errors(${katexLeft})`);
+    }
+    if (stillThin) {
+      remainingHighIssuesForTargets.push(`sg_section_${idx}:thin_section`);
+    }
+    if (katexLeft === 0 && !stillThin) {
+      resolvedTargets.push(`sg_section_${idx}`);
+    }
+  }
+
+  for (const nodeId of params.repairedNodeIds || []) {
+    const stillDangling = after.kgDanglingEdges.some((d) => d.includes(nodeId));
+    const stillCycle = after.kgCyclePairs.some((c) => c.includes(nodeId));
+    if (stillDangling) {
+      remainingHighIssuesForTargets.push(`kg_node_${nodeId}:dangling_edge`);
+    }
+    if (stillCycle) {
+      remainingHighIssuesForTargets.push(`kg_node_${nodeId}:prereq_cycle`);
+    }
+    if (!stillDangling && !stillCycle) {
+      resolvedTargets.push(`kg_node_${nodeId}`);
+    }
+  }
+
+  const anyRepairApplied =
+    params.repairedSectionIndices.length > 0 || (params.repairedNodeIds || []).length > 0;
+  const verified =
+    anyRepairApplied &&
+    remainingHighIssuesForTargets.length === 0 &&
+    after.kgDanglingEdges.length <= params.beforeIntegrity.kgDanglingEdges.length &&
+    after.kgCyclePairs.length <= params.beforeIntegrity.kgCyclePairs.length;
+
+  return {
+    verified,
+    before: params.beforeIntegrity,
+    after,
+    remainingHighIssuesForTargets,
+    resolvedTargets,
+  };
+}
+
+/**
  * Adapter mapping UnifiedQualityEvaluation -> backward-compatible StudyGuideAuditSummary
  * so existing Study Guide UI cards continue rendering without breakage.
+ *
+ * V3 Honesty Rule: `overallStatus: 'reconciled'` is set ONLY when repair ran AND
+ * post-repair validation confirmed zero remaining high-severity issues on repaired targets.
  */
 export function mapUnifiedEvaluationToStudyGuideAuditSummary(params: {
   evaluation: UnifiedQualityEvaluation;
   repairedIndices: number[];
+  repairedNodeIds?: string[];
+  postRepairVerified?: boolean;
+  remainingRepairIssues?: string[];
   authorSlot?: number;
   authorModel?: string;
   evaluatorModelId: string;
   evaluatorSlotIndex: number;
 }): StudyGuideAuditSummary {
-  const { evaluation, repairedIndices, authorSlot, authorModel, evaluatorModelId, evaluatorSlotIndex } = params;
+  const {
+    evaluation,
+    repairedIndices,
+    repairedNodeIds = [],
+    postRepairVerified,
+    remainingRepairIssues = [],
+    authorSlot,
+    authorModel,
+    evaluatorModelId,
+    evaluatorSlotIndex,
+  } = params;
+
+  const anyRepair = repairedIndices.length > 0 || repairedNodeIds.length > 0;
+  const isVerifiedReconciled = anyRepair && postRepairVerified === true;
 
   const criticVerdict: CriticVerdict =
     evaluation.overallStatus === 'pass'
@@ -716,7 +1078,7 @@ export function mapUnifiedEvaluationToStudyGuideAuditSummary(params: {
   const overallStatus: StudyGuideAuditSummary['overallStatus'] =
     evaluation.overallStatus === 'pass'
       ? 'pass'
-      : repairedIndices.length > 0
+      : isVerifiedReconciled
       ? 'reconciled'
       : 'unverified';
 
@@ -724,6 +1086,12 @@ export function mapUnifiedEvaluationToStudyGuideAuditSummary(params: {
   const sgNote = evaluation.studyGuide.issues.map((i) => i.problem).slice(0, 3).join(' · ') || fallbackSummary;
   const crossNote =
     evaluation.crossArtifact.issues.map((i) => i.problem).slice(0, 2).join(' · ') || fallbackSummary;
+
+  const repairNote = isVerifiedReconciled
+    ? `Perbaikan terarah terverifikasi (${repairedIndices.length} bagian SG${repairedNodeIds.length > 0 ? `, ${repairedNodeIds.length} simpul KG` : ''}).`
+    : anyRepair
+    ? `Perbaikan diterapkan, namun re-validasi belum tuntas: ${remainingRepairIssues.slice(0, 2).join('; ') || 'status unverified'}.`
+    : fallbackSummary;
 
   return {
     overallStatus,
@@ -737,12 +1105,12 @@ export function mapUnifiedEvaluationToStudyGuideAuditSummary(params: {
     pedagogyCriticModel: evaluatorModelId,
     pedagogyVerdict: criticVerdict,
     pedagogyNote: crossNote,
-    ...(repairedIndices.length > 0
+    ...(anyRepair
       ? {
           reconcilerSlot: evaluatorSlotIndex,
           reconcilerModel: evaluatorModelId,
-          reconcilerDecision: 'reconciled' as const,
-          reconcilerNote: `Perbaikan terarah diterapkan pada ${repairedIndices.length} bagian.`,
+          reconcilerDecision: isVerifiedReconciled ? ('reconciled' as const) : ('unverified' as const),
+          reconcilerNote: repairNote,
           revisedSectionIndices: repairedIndices,
         }
       : {

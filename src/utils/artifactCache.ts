@@ -13,6 +13,7 @@
 
 export type CacheableArtifactType =
   | 'knowledge_graph'
+  | 'kg_chunk'
   | 'study_guide'
   | 'unified_evaluation';
 
@@ -22,6 +23,8 @@ export interface ArtifactCacheDescriptor {
   promptVersion: string;
   schemaVersion: number;
   configSignature?: string;
+  modelId?: string;
+  dependencyFingerprint?: string;
 }
 
 export interface ArtifactCacheEntry<T> {
@@ -33,9 +36,10 @@ export interface ArtifactCacheEntry<T> {
 }
 
 export const ARTIFACT_PROMPT_VERSIONS: Record<CacheableArtifactType, string> = {
-  knowledge_graph: 'kg_prompt_v3_batch_first',
-  study_guide: 'sg_prompt_v3_kg_anchored',
-  unified_evaluation: 'eval_prompt_v1_unified',
+  knowledge_graph: 'kg_prompt_v4_adaptive_hybrid',
+  kg_chunk: 'kg_chunk_v4_map',
+  study_guide: 'sg_prompt_v4_kg_anchored',
+  unified_evaluation: 'eval_prompt_v2_holistic',
 };
 
 function hashFnv64(input: string): string {
@@ -54,7 +58,10 @@ function hashFnv64(input: string): string {
 export function buildArtifactCacheKey(descriptor: ArtifactCacheDescriptor): string {
   const mat = (descriptor.materialFingerprint || '').trim();
   const cfg = (descriptor.configSignature || 'default').trim();
-  const cfgHash = cfg === 'default' ? 'default' : hashFnv64(cfg);
+  const dep = (descriptor.dependencyFingerprint || '').trim();
+  const mod = (descriptor.modelId || '').trim().toLowerCase();
+  const extra = `${cfg}|dep:${dep}|m:${mod}`;
+  const cfgHash = extra === 'default|dep:|m:' ? 'default' : hashFnv64(extra);
   return `artcache::${descriptor.artifactType}::s${descriptor.schemaVersion}::${descriptor.promptVersion}::${cfgHash}::${mat}`;
 }
 
@@ -95,12 +102,14 @@ export function isArtifactCacheEntryValid<T>(
 
 /**
  * Lightweight bounded in-memory artifact cache (LRU-like eviction by oldest updatedAt).
- * Used to avoid redundant KG/SG/evaluation calls within a session while respecting
- * schema, prompt, and material fingerprint invalidation.
+ * Used to avoid redundant KG/chunk/SG/evaluation calls within a session while respecting
+ * schema, prompt, model, dependency, and material fingerprint invalidation.
  */
 export class BoundedArtifactCache {
   private readonly store = new Map<string, ArtifactCacheEntry<unknown>>();
   private readonly maxEntries: number;
+  private hits = 0;
+  private misses = 0;
 
   constructor(maxEntries = 32) {
     this.maxEntries = Math.max(4, maxEntries);
@@ -114,8 +123,13 @@ export class BoundedArtifactCache {
     const entry = this.store.get(key) as ArtifactCacheEntry<T> | undefined;
     if (!isArtifactCacheEntryValid(entry, descriptor, options)) {
       if (entry) this.store.delete(key);
+      this.misses += 1;
       return null;
     }
+    // Refresh recency for LRU eviction
+    this.store.delete(key);
+    this.store.set(key, entry);
+    this.hits += 1;
     return entry.value;
   }
 
@@ -160,14 +174,29 @@ export class BoundedArtifactCache {
     return removed;
   }
 
+  getStats(): { size: number; maxEntries: number; hits: number; misses: number; hitRate: number } {
+    const total = this.hits + this.misses;
+    return {
+      size: this.store.size,
+      maxEntries: this.maxEntries,
+      hits: this.hits,
+      misses: this.misses,
+      hitRate: total > 0 ? this.hits / total : 0,
+    };
+  }
+
   clear(): void {
     this.store.clear();
+    this.hits = 0;
+    this.misses = 0;
   }
 
   size(): number {
     return this.store.size;
   }
 }
+
+export const sharedArtifactCache = new BoundedArtifactCache(64);
 
 /**
  * Helper to check whether an existing persisted Study Guide can be reused cleanly
