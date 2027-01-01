@@ -1,0 +1,1287 @@
+# PROMPT 2 — THEALEARN CONTROLLED REFACTORING & REGRESSION-PROTECTED IMPLEMENTATION
+
+## Project: TheaLearn
+## Reference Document: `Doc/THEALEARN_COMPREHENSIVE_REPOSITORY_AUDIT.md`
+
+Kamu sekarang memasuki tahap implementasi berdasarkan hasil Independent Repository Audit.
+
+Pada tahap sebelumnya, kamu telah melakukan audit terhadap repositori TheaLearn dan menghasilkan dokumen:
+
+`Doc/THEALEARN_COMPREHENSIVE_REPOSITORY_AUDIT.md`
+
+Dokumen tersebut berisi inventaris repositori, temuan teknis, technical debt register, rekomendasi arsitektur, file-level migration mapping, serta phased refactoring roadmap.
+
+Sekarang tugasmu adalah **melakukan refactoring aktual terhadap kode TheaLearn secara sistematis, bertahap, dan terverifikasi**.
+
+Kamu tidak lagi hanya bertugas sebagai auditor. Kamu bertindak sebagai Software Architect sekaligus Senior Full-Stack Engineer yang bertanggung jawab atas kualitas implementasi.
+
+Namun, jangan mengartikan tugas ini sebagai izin untuk menulis ulang seluruh aplikasi.
+
+Tujuan kita adalah memperbaiki struktur internal dan maintainability TheaLearn tanpa menghilangkan kemampuan yang sudah tersedia, mengubah perilaku fitur secara tidak sengaja, atau merusak integritas data.
+
+---
+
+# 1. MANDAT UTAMA
+
+Terapkan arsitektur **Pragmatic Modular Monolith** pada stack yang sudah ada:
+
+- React 19.
+- Vite.
+- Express.
+- TypeScript.
+- Browser-based local-first persistence.
+- Node.js v22 native TypeScript type-stripping.
+
+Pertahankan teknologi yang sudah ada kecuali ditemukan masalah konkret yang tidak dapat diselesaikan secara proporsional tanpa perubahan teknologi.
+
+Jangan melakukan:
+
+- Migrasi ke Angular.
+- Migrasi ke Next.js.
+- Migrasi ke framework lain hanya demi restrukturisasi.
+- Implementasi Micro-Frontend.
+- Pemisahan menjadi microservices.
+- Pemindahan data ke cloud database.
+- Penambahan Redux, Zustand, atau state manager lain tanpa kebutuhan yang terbukti.
+- Pembuatan enterprise dependency injection framework.
+- Implementasi CQRS atau event bus global tanpa kebutuhan nyata.
+- Rewrite besar-besaran.
+- Penghapusan fitur yang sudah tersedia.
+
+Arsitektur yang ingin dicapai adalah aplikasi personal yang modular, mudah dipahami, mudah diuji, dan mudah dikembangkan.
+
+**Jangan membuat sistem lebih kompleks daripada masalah yang sedang diselesaikan.**
+
+---
+
+# 2. SUMBER KEBENARAN DAN VALIDASI ULANG
+
+Gunakan dokumen audit sebagai blueprint awal, bukan sebagai pengganti pemeriksaan kode aktual.
+
+Sebelum menyentuh source code:
+
+1. Baca kembali `Doc/THEALEARN_COMPREHENSIVE_REPOSITORY_AUDIT.md` secara lengkap.
+2. Periksa struktur repository yang sedang aktif.
+3. Pastikan versi file dan implementasi masih sesuai dengan temuan audit.
+4. Temukan kembali function, class, interface, dan simbol yang disebutkan dalam audit.
+5. Periksa apakah terdapat perubahan kode sejak audit dilakukan.
+6. Identifikasi dependency yang akan terdampak oleh setiap perubahan.
+7. Periksa kondisi Git dan mekanisme backup.
+
+Jangan menggunakan nomor baris dari dokumen audit sebagai satu-satunya acuan. Cari kembali simbol dan implementasi aktual karena nomor baris dapat berubah.
+
+Jika temuan audit tidak lagi sesuai dengan kode terbaru, prioritaskan implementasi aktual.
+
+Bila menemukan persoalan baru yang lebih serius, tambahkan ke execution log dan evaluasi sebelum melanjutkan.
+
+### Aturan inspeksi lanjutan
+
+Audit sebelumnya mengungkapkan bahwa sejumlah file hanya diperiksa pada level metadata atau partial inspection.
+
+Sebelum memodifikasi sebuah modul, wajib membaca keseluruhan bagian relevan yang terdampak, termasuk:
+- Seluruh fungsi yang akan dipindahkan atau dipecah.
+- Seluruh import dan export.
+- Seluruh pemanggilnya.
+- Seluruh implementasi yang bergantung padanya.
+- Seluruh test yang menguji perilakunya.
+- Semua jalur runtime yang menggunakan modul tersebut.
+
+Jangan memindahkan atau memecah kode hanya berdasarkan nama file dan asumsi tanggung jawab.
+
+---
+
+# 3. SAFETY NET SEBELUM MODIFIKASI
+
+Ini merupakan prasyarat mutlak.
+
+Audit sebelumnya menemukan bahwa workspace tidak memiliki direktori `.git/`.
+
+Pastikan terlebih dahulu apakah repository Git tersedia pada workspace aktif.
+
+### A. Version control dan backup
+
+Jika Git belum tersedia:
+
+- Inisialisasi Git lokal apabila environment mendukung dan tidak mengganggu integrasi platform.
+- Buat checkpoint awal sebelum refactoring.
+- Pastikan file sensitif tidak ikut masuk ke commit.
+- Jangan mengubah konfigurasi Git global atau mengarang identitas pengguna.
+- Jika Git tidak dapat digunakan, buat snapshot backup yang dapat dipulihkan di luar source tree.
+
+Backup harus memperhatikan:
+- Source code.
+- Konfigurasi.
+- Test.
+- Dokumen yang berkaitan dengan implementasi.
+- Data runtime penting yang tidak boleh hilang.
+
+Jangan memasukkan API key, `.env` berisi secret, credential, atau file sensitif ke version control.
+
+Jangan menghapus atau memodifikasi data runtime pengguna hanya untuk membersihkan repository.
+
+### B. Baseline verification
+
+Jalankan kembali:
+
+- `node -v`
+- `npm -v`
+- `bun --version`
+- `npm run lint`
+- `npm test`
+- `npm run build`
+
+Jika menggunakan Bun sebagai package manager, jalankan ekuivalen script melalui `bun run`.
+
+Audit sebelumnya melaporkan:
+
+| Pemeriksaan | Baseline |
+|---|---|
+| Typecheck (`npm run lint`) | Lulus |
+| Test | 264/264 lulus |
+| Test suites | 54 |
+| Production build | Lulus |
+| Circular dependencies | 0 siklus |
+| Main bundle | Sekitar 4,4 MB sebelum gzip |
+
+Angka di atas adalah baseline historis yang harus diverifikasi kembali, bukan hasil yang boleh langsung diasumsikan.
+
+Catat:
+- Perintah yang dijalankan.
+- Versi runtime.
+- Jumlah test yang benar-benar ditemukan.
+- Jumlah test lulus dan gagal.
+- Build output.
+- Ukuran bundle.
+- Error dan warning yang ditemukan.
+
+**Seluruh test yang sudah ada harus tetap dipertahankan.** Test baru boleh ditambahkan, tetapi jangan menghapus assertion atau melemahkan test lama demi mendapatkan hasil hijau.
+
+---
+
+# 4. GLOBAL PRESERVATION CONTRACT
+
+Aturan berikut berlaku di semua fase.
+
+## A. Data preservation
+
+Jangan mengubah nama database IndexedDB berikut:
+
+- `thealearn_compressed_store_v1`
+- `thealearn_native_binaries_v1`
+- `thealearn_hierarchy_store_v1`
+
+Jangan mengubah:
+- 15 key `localStorage` yang sudah digunakan.
+- Struktur data StudySet.
+- ID dan relasi antarentitas.
+- OPFS directory `thealearn_blobs`.
+- Mekanisme `FileSystemFileHandle`.
+- Format compressed storage.
+- Skema Knowledge Graph.
+- Format export/import tanpa migrasi yang kompatibel.
+
+Data pengguna lama harus tetap dapat dibaca.
+
+Jangan menganggap perubahan internal TypeScript sebagai alasan untuk mengganti format persistensi.
+
+## B. Behavioral preservation
+
+Pertahankan:
+- Semua fitur yang sudah ada.
+- Seluruh business rules.
+- Formula dan algoritma deterministik.
+- Mekanisme adaptive learning.
+- Diagnosis kesalahan belajar.
+- Learning evidence.
+- Mastery analytics.
+- SM-2 retention.
+- Knowledge graph synchronization.
+- Assessment dan examination behavior.
+- XP dan scoring logic.
+- AI provider selection dan failover.
+- Prompt behavior.
+- Streaming dan cancellation.
+- API response contract.
+
+Refactoring berarti mengubah struktur internal sambil mempertahankan perilaku eksternal.
+
+Jika perubahan perilaku memang diperlukan, kategorikan sebagai bug fix atau behavior change dan sediakan test yang menjelaskan perubahan tersebut.
+
+## C. Backend compatibility
+
+Pertahankan:
+
+- Semua endpoint `/api/*`.
+- HTTP methods.
+- Request payload.
+- Response payload.
+- Status codes.
+- Headers.
+- Error formats.
+- Streaming protocol.
+- Cancellation behavior.
+- Rate limiting.
+- SSRF protection.
+- Secret redaction.
+- Quota ledger state machine.
+
+Pastikan `node server.ts` tetap dapat dijalankan menggunakan Node v22 native TypeScript type-stripping.
+
+Untuk modul yang diimpor langsung oleh Node:
+- Pertahankan ekstensi `.ts` eksplisit sesuai kebutuhan.
+- Jangan memperkenalkan TypeScript `enum`.
+- Jangan menggunakan parameter properties yang tidak didukung oleh native type stripping.
+- Jangan mengimpor API browser yang tidak tersedia di Node.
+- Jangan mengasumsikan `tsx` berhasil berarti native Node execution juga berhasil.
+
+---
+
+# 5. IMPLEMENTATION ROADMAP
+
+Kerjakan fase secara berurutan.
+
+**Jangan melompat ke fase berikutnya apabila acceptance criteria fase saat ini belum terpenuhi.**
+
+Kamu boleh melanjutkan secara mandiri ke fase berikutnya tanpa meminta persetujuan setiap kali apabila fase sebelumnya telah lolos seluruh pemeriksaan.
+
+Apabila terjadi kegagalan yang belum terselesaikan, berhenti pada checkpoint terakhir yang stabil. Jangan meninggalkan repository dalam keadaan setengah dimigrasikan.
+
+## PHASE 0 — SAFETY NET, BASELINE & CI CONSISTENCY
+
+### Tujuan
+Mempersiapkan lingkungan agar seluruh perubahan dapat diverifikasi dan dipulihkan.
+
+### A. Git dan snapshot
+Laksanakan mekanisme version control atau backup sesuai Bagian 3.
+
+### B. Perbaiki CI lockfile mismatch
+
+Temuan audit:
+- Repository menggunakan `bun.lock`.
+- `.github/workflows/ci.yml` menjalankan `npm ci`.
+- Tidak ditemukan `package-lock.json`.
+
+Evaluasi package manager yang menjadi sumber kebenaran.
+
+Karena repository saat audit menggunakan `bun.lock`, prioritaskan konsistensi workflow dengan Bun apabila konfigurasi aktual masih menunjukkan kondisi tersebut.
+
+Jika menggunakan Bun:
+- Pin versi Bun secara konsisten.
+- Gunakan instalasi frozen lockfile.
+- Jalankan script lint, test, dan build melalui Bun.
+- Jangan membuat dua lockfile yang berpotensi mengalami drift tanpa alasan yang jelas.
+
+CI harus dapat berjalan dari clean checkout.
+
+### C. Tambahkan regression tests
+
+Buat test yang mereproduksi tiga bug berikut sebelum memperbaiki implementasinya:
+
+1. TD-01: kegagalan membaca IndexedDB tidak boleh menyebabkan data asli tertimpa katalog default.
+2. TD-03: AI rewrite dari incorrect menjadi correct harus merekonsiliasi seluruh learning state terkait.
+3. TD-07: `customSubjectLabel` harus tetap utuh melalui export/import JSON.
+
+Test tersebut harus benar-benar menguji perilaku yang salah, bukan hanya memeriksa apakah sebuah function dipanggil.
+
+### D. Dokumentasi baseline lama
+
+Tandai `docs/roadmap/THEALEARN_ARCHITECTURE_BASELINE.md` sebagai historical snapshot apabila isinya memang sudah tidak sesuai kondisi aktual.
+
+Jangan menghapus dokumen roadmap atau laporan historis.
+
+### Acceptance criteria Phase 0
+
+- Snapshot pemulihan tersedia.
+- Tidak ada secret yang dimasukkan ke Git.
+- CI menggunakan package manager dan lockfile yang konsisten.
+- Test regresi baru dapat mereproduksi bug yang ditargetkan.
+- Test lama tetap utuh.
+- Tidak ada perubahan business logic selain yang benar-benar diperlukan untuk menulis test.
+
+Setelah seluruh pemeriksaan lolos, lanjutkan ke Phase 1.
+
+---
+
+## PHASE 1 — CRITICAL BUG FIXES & DATA INTEGRITY
+
+Fase ini lebih penting daripada pemindahan file atau restrukturisasi direktori.
+
+### TD-01 — IndexedDB Error Recovery
+
+Lokasi utama: `src/utils/storage.ts`
+
+Masalah yang ditemukan:
+
+`initAppStorage` berpotensi menjadikan `CATALOG_STUDY_SETS` sebagai cache ketika pembacaan IndexedDB mengalami error. Mutasi berikutnya kemudian berpotensi menyimpan katalog default dan menimpa data pengguna yang sebenarnya masih ada.
+
+Perbaiki dengan prinsip berikut:
+
+1. Bedakan secara tegas kondisi `missing`, `success`, dan `error`.
+2. Jangan menyamakan kegagalan membaca database dengan database yang benar-benar kosong.
+3. Jika IndexedDB gagal dibaca, jangan melakukan overwrite otomatis.
+4. Pertahankan data yang masih dapat dipulihkan dari sumber cadangan yang valid.
+5. Jika sumber data tidak dapat dipastikan, tampilkan kondisi recovery yang jelas dan cegah mutasi destruktif.
+6. Tambahkan penanganan transaksi `onabort`, `onerror`, dan `oncomplete` sesuai kebutuhan.
+7. Pastikan operasi write berjalan berurutan dan tidak saling menimpa karena race condition.
+8. Terapkan debounce atau write queue apabila sesuai dengan desain storage aktual.
+9. Pertahankan signature API yang digunakan komponen lain apabila memungkinkan.
+
+Buat regression test untuk:
+- IDB kosong.
+- IDB berhasil membaca data.
+- IDB gagal membaca data.
+- LocalStorage cache tersedia.
+- LocalStorage cache tidak tersedia.
+- Mutasi setelah kegagalan membaca.
+- Dua perubahan cepat yang menghasilkan write.
+- Transaksi yang di-abort.
+- Reload dan pemulihan setelah error.
+
+**Invarian utama:** kegagalan storage tidak boleh menyebabkan kehilangan data secara diam-diam.
+
+### TD-03 — AI Rewrite State Reconciliation
+
+Lokasi utama: `src/App.tsx`, khususnya handler `handleAnswerQuestion` pada alur `active_passive_rewrite`.
+
+Masalah yang ditemukan:
+
+Controller tidak didaftarkan dengan benar ke `abortSetOwnerRef`, dan perubahan hasil evaluasi AI dari salah menjadi benar berpotensi tidak merekonsiliasi state turunan P2–P7.
+
+Periksa keseluruhan flow sebelum mengubahnya.
+
+Perbaiki:
+- Ownership controller berdasarkan target StudySet.
+- Registrasi dan pembersihan AbortController.
+- Cancellation yang tidak boleh mengenai StudySet lain.
+- Transisi status jawaban.
+- Learning evidence.
+- Diagnoses.
+- Mastery records.
+- Retention states.
+- Knowledge graph.
+- `barRemedialAdded`.
+- XP dan mistake state jika berkaitan.
+
+Gunakan helper rekonsiliasi kanonis yang sudah ada apabila memungkinkan.
+
+Jangan membuat perhitungan ulang paralel yang berbeda dari aturan domain yang sekarang digunakan.
+
+Tambahkan regression tests untuk:
+- Jawaban salah kemudian diperbaiki menjadi benar.
+- Jawaban salah tetap salah.
+- Proses dibatalkan.
+- Dua StudySet memiliki proses aktif bersamaan.
+- Controller milik StudySet yang berbeda tidak saling membatalkan.
+- Seluruh state turunan konsisten sesudah evaluasi.
+
+### TD-07 — Export/Import Integrity
+
+Lokasi utama: `src/utils/exportImport.ts`.
+
+Perbaiki:
+- Kehilangan `customSubjectLabel`.
+- Round-trip seluruh field StudySet.
+- Validasi struktur import.
+- Proteksi zip-slip.
+- Validasi ukuran hasil dekompresi yang sebenarnya.
+- Batas jumlah file dan entry.
+- Penanganan ZIP yang memiliki metadata ukuran tidak valid atau dimanipulasi.
+- Risiko decompression bomb.
+- Potensi freeze main thread apabila ukuran file berada di luar batas aman.
+
+Jangan hanya mengandalkan `originalSize` dari ZIP header.
+
+Jika mekanisme dekompresi perlu diganti, evaluasi API `fflate` yang tersedia dan buat test untuk batas resource yang jelas.
+
+Jangan mengubah seluruh format export secara sepihak.
+
+Pastikan:
+- JSON export → import mempertahankan seluruh field.
+- ZIP export → import mempertahankan seluruh field.
+- File rusak ditolak dengan aman.
+- Import yang gagal tidak merusak StudySet yang sudah ada.
+- Tidak ada field yang hilang secara diam-diam.
+
+### TD-09 — Single Source of Truth
+
+Audit dan satukan duplikasi:
+- `DEFAULT_SLOT_MODEL_OVERRIDES`.
+- `VALID_SUBJECT_FOCUSES`.
+
+Jangan memindahkan konstanta ke lokasi yang menciptakan circular dependency.
+
+Tentukan lokasi berdasarkan tanggung jawab dan konsumsi aktual.
+
+### TD-06 — Bounded Upstream Response Reads
+
+Pada backend, temukan seluruh cabang yang melakukan pembacaan respons upstream tanpa batas, terutama tiga lokasi yang diidentifikasi audit.
+
+Gunakan mekanisme bounded response reading yang sesuai dengan arsitektur saat ini.
+
+Persyaratan:
+- Batas ukuran bytes harus benar-benar diterapkan pada body.
+- Jangan hanya mengandalkan header `Content-Length`.
+- Tangani body yang melebihi limit.
+- Batalkan pembacaan atau hentikan stream secara aman.
+- Hindari menyimpan respons besar seluruhnya di memori.
+- Jangan merusak format error dan respons yang diharapkan frontend.
+
+Verifikasi juga validasi `x-project-id` serta sanitasi error pada endpoint yang diidentifikasi audit jika implementasi aktual membenarkannya.
+
+### Error Boundary
+
+Tambahkan Root ErrorBoundary dan boundary tambahan pada area yang memiliki kompleksitas tinggi apabila sesuai.
+
+Pastikan fallback UI tidak menyebabkan hilangnya data pengguna.
+
+Error boundary bukan pengganti penanganan error asynchronous.
+
+### Acceptance criteria Phase 1
+
+- Seluruh test lama tetap lulus.
+- Seluruh regression test TD-01, TD-03, dan TD-07 lulus.
+- Tidak ada overwrite otomatis data IndexedDB ketika terjadi error pembacaan.
+- Tidak ada desinkronisasi learning state pada AI rewrite.
+- Seluruh field penting tetap terpelihara selama import/export.
+- Upstream response memiliki batas pembacaan yang nyata.
+- `npm run lint` atau ekuivalennya lulus.
+- `npm test` lulus.
+- `npm run build` lulus.
+- `node server.ts` dapat dijalankan jika backend berubah.
+
+Jangan lanjut ke Phase 2 apabila salah satu kriteria belum terpenuhi.
+
+---
+
+## PHASE 2 — SHARED BOUNDARY & BACKEND MODULARIZATION
+
+### Tujuan
+Memisahkan backend dari struktur frontend tanpa merusak kompatibilitas runtime.
+
+Target konseptual:
+
+- `shared/`
+- `server/`
+- `src/`
+
+Namun, jangan memindahkan file hanya agar cocok dengan diagram.
+
+### A. Shared runtime boundary
+
+Evaluasi modul berikut:
+- `customProvider.ts`
+- `customRateLimiter.ts`
+- `geminiQuotaTime.ts`
+- `geminiSmartRouter.ts`
+- `safeUrl.ts`
+- `abort.ts`
+
+Pindahkan ke `shared/` hanya jika telah terbukti benar-benar dapat digunakan oleh browser dan Node.
+
+Syarat:
+- Tidak mengimpor API DOM ke backend.
+- Tidak mengimpor modul Node-only ke browser.
+- Tidak ada circular dependency.
+- Tidak ada enum yang tidak kompatibel dengan native TS stripping.
+- Import backend mempertahankan ekstensi `.ts` yang diperlukan.
+- Public API dan behavior tetap konsisten.
+
+Sediakan re-export shim sementara pada path lama agar migrasi tidak harus mengubah seluruh konsumen sekaligus.
+
+Jangan hapus shim sebelum seluruh importer sudah dipindahkan dan diverifikasi.
+
+### B. Backend modularization
+
+Pecah `server.ts` berdasarkan tanggung jawab aktual, misalnya:
+
+- Bootstrap.
+- Middleware.
+- Health routes.
+- AI routes.
+- Quota routes.
+- Extraction routes.
+- Research routes.
+- Feedback routes.
+- Provider adapters.
+- SSRF guard.
+- Search channels.
+- File/document extractors.
+
+Jangan memaksakan struktur tersebut apabila suatu tanggung jawab lebih tepat ditempatkan di tempat lain.
+
+Perhatikan agar:
+- `server.ts` tetap berfungsi sebagai entry point.
+- Semua endpoint tetap tersedia.
+- Semua middleware bekerja dalam urutan yang benar.
+- Error handler tetap bekerja.
+- File upload tetap aman.
+- SSRF protection tetap aktif.
+- Redirect protection tetap aktif.
+- Rate limiter tetap berfungsi.
+- Secret redaction tetap berlaku.
+- Quota ledger tetap atomic.
+
+Jaga implementasi state machine `server/quotaLedger.ts`:
+
+`reserved → dispatched → settled/released/uncertain`
+
+Jangan mengubah semantik state atau atomic write `.tmp` + rename hanya untuk memperpendek kode.
+
+Periksa kembali file permission ledger. Jika mode `0600` memang merupakan persyaratan keamanan dan dokumentasi, pastikan implementasinya benar-benar menerapkannya.
+
+### C. HTTP integration tests
+
+Buat pengujian backend yang memeriksa:
+- Semua endpoint utama.
+- Status code.
+- Request validation.
+- Response shape.
+- Error handling.
+- Rate limiting.
+- SSRF rejection.
+- Redirect handling.
+- Upstream timeout.
+- Upstream body limit.
+- File upload size limit.
+- Streaming.
+- Cancellation.
+
+Gunakan test infrastructure yang tersedia. Jangan menambah framework pengujian besar tanpa kebutuhan.
+
+### Acceptance criteria Phase 2
+
+- `node server.ts` berhasil berjalan.
+- Semua endpoint mempertahankan kontrak lama.
+- Test backend dan SSRF lulus.
+- Quota ledger tetap atomik.
+- Shared imports kompatibel dengan browser dan Node.
+- Tidak ada circular dependency.
+- Tidak ada error baru pada typecheck, test, atau production build.
+
+---
+
+## PHASE 3 — AI INFRASTRUCTURE, GENERATION & RESEARCH MODULARIZATION
+
+### Tujuan
+Memisahkan mekanisme transport dan resilience dari logika generasi fitur pembelajaran.
+
+Modul utama:
+
+`src/services/coarenaService.ts`
+
+Audit menunjukkan file ini mencapai 8.727 baris dan mengandung banyak tanggung jawab.
+
+Jangan memecahnya berdasarkan potongan baris secara mekanis.
+
+### A. AI infrastructure separation
+
+Identifikasi dan pisahkan concern:
+
+1. Provider adapters.
+2. Request transport.
+3. Slot selection.
+4. Concurrency permits.
+5. Failover.
+6. Quota ledger client.
+7. Rate limiting.
+8. Streaming/SSE parser.
+9. Abort dan cancellation.
+10. JSON repair dan parsing.
+11. Response validation.
+12. Retry dan error normalization.
+
+Pemisahan harus mengikuti dependency direction yang jelas.
+
+### B. Feature generation
+
+Pisahkan logika generasi berdasarkan kemampuan yang benar-benar ada, seperti:
+
+- Question generation.
+- Study Guide generation.
+- Knowledge Graph generation.
+- Flashcard generation.
+- Tutor.
+- Feynman feedback.
+- OCR/document interpretation.
+- Prompt builders lainnya.
+
+Prompt engineering harus dipertahankan.
+
+Jangan menyederhanakan prompt, menghilangkan instruksi, mengubah schema output, atau mengubah parameter model selama pekerjaan ini hanya berupa refactoring.
+
+### C. Compatibility facade
+
+Pertahankan `coarenaService.ts` sebagai facade/re-export sementara jika diperlukan.
+
+Seluruh importer dan test lama harus tetap dapat berfungsi selama migrasi berlangsung.
+
+Hapus facade lama hanya apabila telah dibuktikan tidak lagi dibutuhkan.
+
+### D. Research orchestration
+
+Refactor `researchAgentService.ts` dan `runDeepResearchMission` berdasarkan tahapan yang benar-benar ada.
+
+Pisahkan:
+- Mission planning.
+- Search channel adapters.
+- Retrieval.
+- Evidence/source processing.
+- Synthesis.
+- Validation.
+- Result persistence.
+- StudySet conversion.
+
+Pertahankan urutan proses, source grounding, SSRF guard, dan output contract.
+
+Jangan mengasumsikan bahwa setiap tahapan harus menjadi class baru.
+
+### E. Frontend API client
+
+Pindahkan empat panggilan `fetch('/api/*')` yang ditemukan pada:
+- `ApiKeyManagerModal.tsx`.
+- `ProvideMaterialsModal.tsx`.
+
+ke satu lapisan API client yang konsisten.
+
+Lapisan ini harus menangani:
+- Request construction.
+- Response validation.
+- Error normalization.
+- Timeout jika diperlukan.
+- Cancellation.
+- Content type.
+
+Komponen UI tidak seharusnya mengandung transport logic yang tersebar.
+
+### Acceptance criteria Phase 3
+
+- Provider failover tetap berjalan.
+- Mekanisme 6-slot API tetap berfungsi.
+- Quota dan rate limit tetap konsisten.
+- Streaming masih kompatibel.
+- Cancellation tidak meninggalkan request yang berjalan tanpa kontrol.
+- Prompt dan output schema tidak berubah secara tidak sengaja.
+- Research workflow tetap menghasilkan output yang kompatibel.
+- Tidak ada `fetch('/api/')` langsung di komponen UI.
+- Seluruh regression tests dan test lama lulus.
+
+---
+
+## PHASE 4 — DOMAIN MODULARIZATION & TYPE BOUNDARIES
+
+### Tujuan
+Menyusun domain logic berdasarkan tanggung jawab yang jelas.
+
+Gunakan kandidat domain berikut sebagai titik awal:
+
+- STEM.
+- Assessment.
+- Knowledge Graph.
+- Study Guide.
+- Learning Science.
+- Quality Evaluation.
+
+Kelompokkan utilitas dan engine berdasarkan fungsi aktualnya.
+
+Jangan memindahkan semua file dari `src/utils/` sekaligus.
+
+### A. Domain purity
+
+Pertahankan prinsip:
+
+Domain logic sebaiknya bebas dari:
+- React.
+- DOM.
+- Express.
+- IndexedDB API.
+- OPFS API.
+- Provider SDK.
+- HTTP transport.
+
+Gunakan adapter pada infrastructure layer jika sebuah domain memerlukan akses ke layanan eksternal.
+
+Namun, jangan membuat abstraksi interface tambahan apabila tidak memberikan manfaat nyata.
+
+### B. Knowledge Graph
+
+Pecah `knowledgeGraph.ts` berdasarkan tanggung jawab aktual, misalnya:
+- Identity registry.
+- Schema dan types.
+- Validation.
+- Traversal.
+- Mapping.
+- Mastery bindings.
+- Migration.
+
+Pertahankan:
+- Canonical concept identity.
+- Edge integrity.
+- MindMap conversion.
+- Study Guide bindings.
+- Mastery synchronization.
+- Conflict resolution.
+
+Seluruh test yang berkaitan dengan Knowledge Graph harus tetap lulus.
+
+### C. Type boundaries
+
+Pecah `src/types.ts` secara bertahap berdasarkan kepemilikan domain.
+
+Pertahankan `src/types.ts` sebagai compatibility barrel sementara.
+
+Jangan membuat satu folder shared yang menampung semua tipe tanpa memperhatikan apakah tipe tersebut benar-benar digunakan lintas runtime.
+
+Bedakan:
+- Domain types.
+- Infrastructure types.
+- API DTOs.
+- UI-specific types.
+- Persisted data schemas.
+
+### D. Domain engine migration
+
+Pindahkan engine yang sudah teruji secara bertahap.
+
+Contoh:
+- `calculusEngine.ts`
+- `chemistryEngine.ts`
+- `matrixEngine.ts`
+- `englishEngine.ts`
+- `activeLearning.ts`
+- `learningDiagnosis.ts`
+- `learningEvidence.ts`
+- `masteryAnalytics.ts`
+- `knowledgeRetention.ts`
+- `questionAudit.ts`
+
+Jangan mengubah algoritma atau hasil perhitungan selama pemindahan.
+
+Setiap batch perpindahan harus diikuti pemeriksaan seluruh importer dan test terkait.
+
+### E. Orphan and test-only modules
+
+`aiResponseValidator.ts` dilaporkan tidak memiliki production importer.
+
+Jangan langsung menghapusnya.
+
+Periksa:
+- Apakah memang belum terintegrasi?
+- Apakah seharusnya menjadi bagian dari AI response pipeline?
+- Apakah masih menjadi kontrak yang diuji?
+- Apakah ada dynamic import?
+
+Putuskan berdasarkan bukti.
+
+`pipelineBenchmark.ts` merupakan kandidat pemindahan ke `tests/benchmarks/` atau `scripts/`.
+
+Pastikan seluruh test yang menggunakannya tetap terdeteksi oleh test runner setelah perpindahan.
+
+### Acceptance criteria Phase 4
+
+- Domain logic memiliki ownership yang jelas.
+- Importer lama tetap berfungsi melalui compatibility barrel jika diperlukan.
+- Tidak ada perubahan hasil algoritma.
+- Knowledge Graph test tetap lulus.
+- Seluruh test P0–P8 tetap lulus.
+- Zero circular dependencies dipertahankan.
+- Tidak ada file yang dihapus berdasarkan asumsi dead code.
+
+---
+
+## PHASE 5 — APPLICATION SHELL, STATE OWNERSHIP & UI DECOMPOSITION
+
+### Tujuan
+Mengurangi tanggung jawab `App.tsx` dan komponen besar dengan memindahkan logic ke tempat yang lebih tepat.
+
+### A. App.tsx
+
+Ekstrak tanggung jawab berdasarkan domain dan lifecycle.
+
+Kandidat:
+- StudySet management.
+- Storage hydration.
+- API slot management.
+- Quiz flow.
+- Learning recovery.
+- Adaptive learning.
+- Deep Research.
+- Modal state.
+- Navigation state.
+
+Gunakan custom hooks atau feature-level orchestration sesuai kebutuhan.
+
+`App.tsx` harus menjadi composition root yang menghubungkan aplikasi, bukan lokasi seluruh business logic.
+
+**Jangan menjadikan target jumlah baris sebagai acceptance criteria utama.**
+
+App.tsx yang memiliki 600 baris tetapi mengatur seluruh sistem tetap merupakan masalah arsitektur.
+
+### B. UI decomposition
+
+Refactor komponen besar seperti:
+
+- `ApiKeyManagerModal.tsx`
+- `SmartStudyView.tsx`
+- `ScientificGraphRenderer.tsx`
+- `StudyGuideView.tsx`
+- `DeepResearchView.tsx`
+- `TestView.tsx`
+- `ActiveLearningDrawer.tsx`
+- `InteractiveQuestionBody.tsx`
+- `ProvideMaterialsModal.tsx`
+- `QuestionLearningContextDrawer.tsx`
+
+Pecah berdasarkan:
+- Tanggung jawab.
+- Feature ownership.
+- State lifecycle.
+- Reusable UI.
+- Data transformation.
+- Event handling.
+
+Hindari membuat banyak file kecil yang saling bergantung dan tidak memiliki identitas tanggung jawab yang jelas.
+
+### C. State management
+
+Jangan menambahkan Redux/Zustand hanya karena `App.tsx` besar.
+
+Perbaiki:
+- State ownership.
+- Derived state.
+- Local state.
+- Persistence side effects.
+- Stale state.
+- Re-render boundaries.
+- Hook responsibilities.
+- Props interfaces.
+
+Gunakan React Context hanya apabila memberikan manfaat yang jelas untuk mengurangi prop drilling atau mengatur scope state.
+
+### D. Lazy loading and error isolation
+
+Audit dependency graph dan bundle composition sebelum melakukan code splitting.
+
+Gunakan `React.lazy` dan `Suspense` untuk modul yang memang cocok dimuat secara dinamis, misalnya:
+- Deep Research.
+- Excalidraw.
+- Heavy visualization panels.
+- PDF grounding interface.
+- 3D visualization.
+
+Pastikan dependency berat tidak tetap masuk ke initial bundle melalui import lain.
+
+Tambahkan fallback loading UI yang jelas.
+
+Jangan mengubah pengalaman pengguna atau menghilangkan fitur akibat lazy loading.
+
+Pertahankan asset handling khusus pada `vite.config.ts` sampai seluruh referensi asset yang bergantung padanya telah diperbaiki dan production build membuktikan semuanya tetap tersedia.
+
+### Acceptance criteria Phase 5
+
+- App shell lebih fokus pada komposisi aplikasi.
+- State ownership antarfitur lebih jelas.
+- Tidak ada perubahan interaksi UI yang tidak disengaja.
+- Modal, drawer, tab, keyboard interaction, dan navigation tetap berfungsi.
+- ErrorBoundary tidak menyebabkan seluruh aplikasi kehilangan akses ketika satu panel gagal.
+- Code splitting benar-benar mengurangi initial loading path.
+- Build production tetap berhasil.
+
+Tidak perlu mengejar ukuran bundle tertentu secara buta. Catat ukuran sebelum dan sesudah serta bukti bahwa modul berat telah dipisahkan dengan benar.
+
+---
+
+## PHASE 6 — TOOLING, STRICTNESS, DEPENDENCIES & FINAL HARDENING
+
+### A. TypeScript
+
+Audit konfigurasi TypeScript.
+
+Tingkatkan strictness secara bertahap:
+
+1. `strictNullChecks`.
+2. Perbaiki error yang relevan.
+3. Evaluasi `noUnusedLocals`.
+4. Evaluasi `noUnusedParameters`.
+5. Aktifkan `strict: true` apabila seluruh project memungkinkan.
+
+Jangan menambahkan `as any`, `@ts-ignore`, atau assertion berlebihan hanya untuk membuat compiler diam.
+
+Apabila frontend dan backend membutuhkan konfigurasi berbeda, pertimbangkan konfigurasi TypeScript terpisah.
+
+Tetap pertahankan kompatibilitas Node native type-stripping.
+
+### B. Dependency hygiene
+
+Audit ulang dependencies.
+
+Perbaiki penempatan package yang semestinya berada di `devDependencies`.
+
+Evaluasi:
+- `@types/katex`
+- `@types/multer`
+- `@types/pdf-parse`
+- `@types/three`
+- `@tailwindcss/vite`
+- `@vitejs/plugin-react`
+- `vite`
+- `autoprefixer`
+- `esbuild`
+
+Jangan menghapus package sebelum memastikan bahwa package tersebut tidak dibutuhkan secara langsung, transitive, maupun oleh tooling.
+
+### C. Security advisories
+
+Audit ulang advisories yang sebelumnya ditemukan pada:
+- `ws`
+- `lodash-es`
+- `nanoid`
+- `katex`
+
+Gunakan pembaruan yang kompatibel dan terukur.
+
+Jangan melakukan upgrade major besar tanpa pengujian.
+
+Jika suatu advisory tidak dapat diselesaikan tanpa breaking change, dokumentasikan:
+- Paket yang terdampak.
+- Jalur dependency.
+- Tingkat relevansi terhadap runtime.
+- Mitigasi yang tersedia.
+- Alasan belum diperbarui.
+
+### D. Performance and asset cleanup
+
+Evaluasi:
+- Initial bundle.
+- Lazy-loaded chunks.
+- PDF processing.
+- Visualization dependencies.
+- Storage serialization.
+- Write frequency.
+- ZIP processing.
+- Knowledge Graph migration cost.
+
+Jangan mengoptimalkan berdasarkan angka ukuran semata. Ukur dampaknya jika environment memungkinkan.
+
+Jangan menghapus plugin `copy-unbundled-src-assets` sebelum referensi `/src/assets/...` telah dimigrasikan dan diuji pada build produksi.
+
+### Acceptance criteria Phase 6
+
+- Typecheck berhasil dengan strictness sesuai target yang dapat dicapai.
+- Tidak ada dependency yang dihapus tanpa verifikasi.
+- Lockfile konsisten.
+- CI berjalan dari clean checkout.
+- Dependency advisories ditangani atau didokumentasikan.
+- Production build berhasil.
+- `node server.ts` tetap berfungsi.
+- Test lama dan baru tetap lulus.
+
+---
+
+# 6. GOLDEN WORKFLOWS — REGRESSION TEST CONTRACT
+
+Seluruh workflow berikut harus tetap berfungsi.
+
+Jadikan setiap workflow sebagai dasar pengujian sebelum dan sesudah refactoring.
+
+| No. | Golden workflow | Invarian utama |
+|---|---|---|
+| 1 | Bootstrap & First Run | Aplikasi dapat dimulai dengan storage kosong. |
+| 2 | IndexedDB Load/Save/Recovery | Error membaca database tidak menimpa data asli. |
+| 3 | Export/Import JSON & ZIP | Seluruh field StudySet tetap utuh. |
+| 4 | Material Ingestion | PDF, DOCX, teks, URL, dan YouTube diproses sesuai fitur yang ada. |
+| 5 | Knowledge Graph & MindMap Sync | Identity dan edge tetap konsisten. |
+| 6 | Study Guide Generation & Repair | Struktur dan kualitas output tetap sesuai kontrak. |
+| 7 | SmartStudy Answering & AI Rewrite | Learning evidence, mastery, retention, XP, dan KG sinkron. |
+| 8 | Adaptive Learning & SM-2 | Diagnosis dan jadwal review tetap benar. |
+| 9 | TestView Exam Session | Jawaban, skor, riwayat, dan mistake tersimpan. |
+| 10 | AI Slot Failover, Quota & Streaming | Failover, quota settlement, abort, dan streaming berfungsi. |
+| 11 | Deep Research Mission | Fetching aman, sumber diproses, dan output kompatibel. |
+| 12 | API Key Persistence | Pengaturan tersimpan dan secret tidak bocor ke log. |
+
+Jangan menganggap semua workflow telah teruji hanya karena unit test berhasil.
+
+Gunakan kategori:
+- Unit tested.
+- Integration tested.
+- Browser/E2E tested.
+- Manually verified.
+- Not verified.
+
+Jika tidak tersedia browser testing environment, dokumentasikan sebagai keterbatasan. Jangan mengarang hasil E2E.
+
+---
+
+# 7. PHASE GATES: WAJIB LULUS SETIAP FASE
+
+Setiap fase harus dilakukan dengan pola:
+
+1. Baca dan pahami modul terdampak.
+2. Identifikasi seluruh dependency.
+3. Buat perubahan sekecil mungkin.
+4. Tambahkan atau perbarui regression tests.
+5. Jalankan test terkait.
+6. Jalankan full test suite.
+7. Jalankan typecheck.
+8. Jalankan production build.
+9. Uji Node server apabila backend atau shared module terdampak.
+10. Evaluasi diff dan kemungkinan perubahan tidak disengaja.
+11. Simpan checkpoint.
+12. Baru lanjut ke fase berikutnya.
+
+### Perintah verifikasi minimum
+
+Sesuaikan dengan package manager yang telah ditetapkan, tetapi verifikasi setidaknya:
+
+- Typecheck.
+- Seluruh existing test.
+- Seluruh regression test baru.
+- Production build.
+- Node native TypeScript startup.
+- HTTP integration tests ketika backend berubah.
+- Circular dependency check.
+- Dependency audit pada fase tooling.
+
+Baseline test lama adalah 264/264. Jumlah test boleh bertambah, tetapi jangan sampai test lama hilang atau tidak lagi terdeteksi.
+
+### Apabila test gagal
+
+Jangan:
+
+- Menghapus test.
+- Mengubah expected result tanpa alasan.
+- Melemahkan assertion.
+- Mengabaikan error dengan `catch` kosong.
+- Menonaktifkan type checking.
+- Menyembunyikan warning.
+- Melanjutkan fase berikutnya dengan test yang gagal.
+
+Lakukan diagnosis dan perbaikan.
+
+Jika masalah tidak dapat diselesaikan dengan aman:
+- Hentikan perubahan pada unit tersebut.
+- Pulihkan checkpoint terakhir yang stabil.
+- Dokumentasikan blocker.
+- Jangan meninggalkan source code dalam keadaan setengah jadi.
+
+---
+
+# 8. ATURAN REFACTORING YANG HARUS DIPATUHI
+
+### 1. Prefer extraction over rewriting
+
+Jika suatu function sudah memiliki behavior yang benar tetapi berada di lokasi yang salah, ekstrak function tersebut terlebih dahulu.
+
+Jangan menulis ulang algoritmanya hanya untuk menyesuaikan gaya penulisan baru.
+
+### 2. Compatibility facade
+
+Gunakan barrel atau facade sementara untuk menjaga importer lama.
+
+Hapus hanya setelah seluruh importer dan test telah berpindah.
+
+### 3. No speculative abstraction
+
+Jangan membuat interface, factory, registry, service class, atau wrapper baru jika tidak ada kebutuhan nyata.
+
+### 4. No artificial file splitting
+
+Memecah satu file menjadi beberapa file tidak otomatis meningkatkan maintainability.
+
+Setiap modul baru harus memiliki tanggung jawab dan batas yang masuk akal.
+
+### 5. No silent deletion
+
+Setiap kandidat penghapusan harus diperiksa melalui:
+- Static imports.
+- Dynamic imports.
+- Runtime registration.
+- String-based references.
+- Test usage.
+- Config usage.
+- Public API.
+- Browser/server entrypoints.
+
+Jika masih tidak pasti, tandai sebagai deprecated atau investigasi lebih lanjut. Jangan langsung menghapusnya.
+
+### 6. Keep prompts and business rules stable
+
+Jangan mengubah prompt AI, scoring rules, adaptive learning formula, atau output schemas selama proses pemindahan kode kecuali ada bug konkret yang sedang diperbaiki.
+
+### 7. Preserve runtime boundaries
+
+Browser-only dan server-only dependency harus dipisahkan secara jelas.
+
+Shared module harus benar-benar aman digunakan oleh kedua runtime, bukan hanya karena TypeScript berhasil mengompilasinya.
+
+### 8. No hidden data migration
+
+Jangan menjalankan migrasi data otomatis tanpa:
+- Versi schema.
+- Backup atau recovery path.
+- Test data lama.
+- Test data baru.
+- Verifikasi lossless.
+- Rollback strategy yang jelas.
+
+---
+
+# 9. EXECUTION DOCUMENTATION
+
+Buat dan perbarui dokumen berikut di dalam folder `Doc/`.
+
+Jangan menimpa audit awal.
+
+### A. `Doc/REFACTOR_EXECUTION_LOG.md`
+
+Catat setiap fase:
+
+- Tanggal dan fase.
+- Tujuan.
+- File yang diubah.
+- Perubahan yang dilakukan.
+- Masalah yang ditemukan.
+- Alasan teknis.
+- Test yang ditambahkan.
+- Test yang dijalankan.
+- Hasil aktual.
+- Risiko yang masih tersisa.
+- Checkpoint atau commit reference.
+
+### B. `Doc/ARCHITECTURE_DECISIONS.md`
+
+Catat keputusan arsitektur penting:
+
+- Modul dan domain boundaries.
+- Dependency direction.
+- Shared runtime rules.
+- AI infrastructure boundaries.
+- Storage boundaries.
+- API client boundaries.
+- State ownership.
+- Alasan memilih atau menolak alternatif.
+
+### C. Update audit migration mapping
+
+Tambahkan status untuk setiap temuan TD-01 sampai TD-16:
+
+- Not started.
+- In progress.
+- Completed.
+- Deferred.
+- Rejected with reason.
+
+Jangan menandai suatu temuan completed hanya karena file telah dipindahkan. Harus ada bukti implementasi dan test.
+
+---
+
+# 10. FINAL VERIFICATION & DELIVERABLE
+
+Setelah semua fase yang memungkinkan telah selesai, lakukan audit ulang terhadap kondisi repository.
+
+Bandingkan kondisi sebelum dan sesudah refactoring.
+
+### A. Structural comparison
+
+Laporkan:
+- Struktur direktori sebelumnya.
+- Struktur direktori sekarang.
+- Modul yang berhasil dipisahkan.
+- Modul yang sengaja dipertahankan.
+- Compatibility facade yang masih tersisa.
+- Circular dependency status.
+- Dependency yang berubah.
+
+### B. Functional comparison
+
+Laporkan:
+- Seluruh fitur yang dipertahankan.
+- Regression tests yang ditambahkan.
+- Hasil golden workflows.
+- Perubahan behavior yang disengaja.
+- Area yang belum dapat diverifikasi.
+
+### C. Quality comparison
+
+Bandingkan:
+- Jumlah test dan hasilnya.
+- Typecheck.
+- Build time.
+- Initial bundle size.
+- Lazy-loaded chunk.
+- Dependency advisories.
+- Runtime startup.
+- Storage integrity safeguards.
+
+Jangan membuat klaim peningkatan performa tanpa pengukuran yang benar.
+
+### D. Final document
+
+Buat:
+
+`Doc/THEALEARN_REFACTORING_FINAL_REPORT.md`
+
+Dokumen harus berisi:
+
+1. Executive Summary.
+2. Final Architecture.
+3. Final Directory Structure.
+4. Completed Changes.
+5. Deferred Changes.
+6. Before/After Technical Debt Register.
+7. Test Results.
+8. Golden Workflow Verification.
+9. Data Integrity Verification.
+10. Backend and API Compatibility.
+11. Performance and Bundle Comparison.
+12. Dependency and Security Review.
+13. Known Limitations.
+14. Remaining Technical Debt.
+15. Recommended Next Steps.
+
+### E. Final response
+
+Setelah selesai, berikan ringkasan yang mencantumkan:
+
+- Fase yang berhasil diselesaikan.
+- Fase yang belum selesai.
+- Temuan paling penting selama implementasi.
+- Daftar modul utama yang berubah.
+- Hasil jumlah test dan build.
+- Apakah `node server.ts` masih berjalan.
+- Apakah terdapat perubahan kontrak atau behavior.
+- Lokasi seluruh dokumen hasil.
+
+Jangan menyatakan refactoring berhasil secara penuh jika masih ada fase atau golden workflow yang belum terverifikasi.
+
+---
+
+# 11. FINAL DIRECTIVE
+
+Aku memberikanmu wewenang untuk melakukan refactoring aktual berdasarkan blueprint ini.
+
+Namun, wewenang tersebut bukan izin untuk mengorbankan stabilitas aplikasi.
+
+Prioritaskan secara berurutan:
+
+1. Data integrity.
+2. Functional correctness.
+3. Regression prevention.
+4. Runtime compatibility.
+5. Clear module boundaries.
+6. Maintainability.
+7. Performance optimization.
+8. Cosmetic cleanup.
+
+Jangan memulai dengan mengubah folder secara besar-besaran.
+
+Mulailah dengan safety net, tutup bug berisiko tinggi, lalu lakukan modularisasi sedikit demi sedikit.
+
+Jika sebuah modul sudah memiliki desain yang baik, pertahankan. Jika suatu bagian belum cukup dipahami, periksa lebih dalam sebelum memodifikasinya.
+
+Jika perubahan tidak bisa diuji, jangan mengklaim perubahan itu aman.
+
+**Hasil yang kita cari bukan repository yang sekadar terlihat lebih rapi, tetapi aplikasi yang lebih mudah dipahami, lebih mudah diuji, lebih aman terhadap kehilangan data, dan tetap memiliki seluruh kemampuan yang telah dibangun sebelumnya.**
+
+Mulai dari validasi workspace dan Phase 0. Lanjutkan secara berurutan hanya setelah setiap phase gate terpenuhi.
+
+Jika seluruh fase tidak dapat diselesaikan dalam satu sesi, berhenti pada checkpoint stabil terakhir, dokumentasikan progres, dan jangan meninggalkan perubahan yang belum teruji dalam kondisi setengah jadi.

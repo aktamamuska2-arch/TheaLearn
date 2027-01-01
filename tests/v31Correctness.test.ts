@@ -34,7 +34,7 @@ import {
   runLivePipelineBenchmark,
   runSimulationBenchmark,
   SIMULATION_BENCHMARK_KIND,
-} from '../src/utils/pipelineBenchmark.ts';
+} from './benchmarks/pipelineBenchmark.ts';
 import {
   getProductionMetricsSnapshot,
   recordCacheEvent,

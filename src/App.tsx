@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ActiveConceptDrillContext,
@@ -125,23 +125,70 @@ import { computeOverallAuditStatus } from './utils/questionAudit';
 import { exportStudySetJson } from './utils/exportImport';
 import { HomeView } from './components/HomeView';
 import { MaterialsView } from './components/MaterialsView';
-import { SmartStudyView } from './components/SmartStudyView';
-import { StudyGuideView } from './components/StudyGuideView';
-import { FlashcardsView } from './components/FlashcardsView';
-import { TestView } from './components/TestView';
-import { MistakeNotebookView } from './components/MistakeNotebookView';
-import { DeepResearchView } from './components/DeepResearchView';
-import { ProvideMaterialsModal } from './components/ProvideMaterialsModal';
-import { ApiKeyManagerModal } from './components/ApiKeyManagerModal';
 import { DifficultySettingsModal } from './components/DifficultySettingsModal';
 import { ReasoningTraceDrawer } from './components/ReasoningTraceDrawer';
-import { SourceGroundingSplitDrawer } from './components/SourceGroundingSplitDrawer';
-import {
-  OpenStudyGuideSectionPayload,
-  QuestionLearningContextDrawer,
-} from './components/QuestionLearningContextDrawer';
-import { ActiveLearningDrawer } from './components/ActiveLearningDrawer';
+import type { OpenStudyGuideSectionPayload } from './components/QuestionLearningContextDrawer';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { TheaLearnLogoMark } from './components/TheaLearnLogo';
+
+const SmartStudyView = lazy(() =>
+  import('./components/SmartStudyView').then((m) => ({ default: m.SmartStudyView }))
+);
+const StudyGuideView = lazy(() =>
+  import('./components/StudyGuideView').then((m) => ({ default: m.StudyGuideView }))
+);
+const FlashcardsView = lazy(() =>
+  import('./components/FlashcardsView').then((m) => ({ default: m.FlashcardsView }))
+);
+const TestView = lazy(() =>
+  import('./components/TestView').then((m) => ({ default: m.TestView }))
+);
+const MistakeNotebookView = lazy(() =>
+  import('./components/MistakeNotebookView').then((m) => ({ default: m.MistakeNotebookView }))
+);
+const DeepResearchView = lazy(() =>
+  import('./components/DeepResearchView').then((m) => ({ default: m.DeepResearchView }))
+);
+const ProvideMaterialsModal = lazy(() =>
+  import('./components/ProvideMaterialsModal').then((m) => ({ default: m.ProvideMaterialsModal }))
+);
+const ApiKeyManagerModal = lazy(() =>
+  import('./components/ApiKeyManagerModal').then((m) => ({ default: m.ApiKeyManagerModal }))
+);
+const SourceGroundingSplitDrawer = lazy(() =>
+  import('./components/SourceGroundingSplitDrawer').then((m) => ({
+    default: m.SourceGroundingSplitDrawer,
+  }))
+);
+const QuestionLearningContextDrawer = lazy(() =>
+  import('./components/QuestionLearningContextDrawer').then((m) => ({
+    default: m.QuestionLearningContextDrawer,
+  }))
+);
+const ActiveLearningDrawer = lazy(() =>
+  import('./components/ActiveLearningDrawer').then((m) => ({ default: m.ActiveLearningDrawer }))
+);
+
+const PanelLoadingFallback: React.FC<{ label?: string; compact?: boolean }> = ({
+  label,
+  compact = false,
+}) => (
+  <div
+    role="status"
+    aria-live="polite"
+    className={
+      compact
+        ? 'flex items-center justify-center gap-2.5 p-6 text-xs text-[#94969C]'
+        : 'flex min-h-[280px] w-full items-center justify-center gap-2.5 p-8 text-sm text-[#94969C]'
+    }
+  >
+    <span
+      className="h-4 w-4 animate-spin rounded-full border-2 border-[#343840] border-t-[#E8A838]"
+      aria-hidden="true"
+    />
+    <span>{label || 'Memuat panel...'}</span>
+  </div>
+);
 import {
   resolveSectionIndexByIdOrFallback,
   resolveSectionsForConcept,
@@ -162,7 +209,10 @@ import {
 } from './utils/adaptiveOrchestrator';
 import { createActiveLearningContext } from './utils/activeLearning';
 import { computeAllConceptMastery } from './utils/masteryAnalytics';
-import { syncStudySetLearningState } from './utils/learningSync';
+import {
+  reconcileAiRewriteEvaluation,
+  syncStudySetLearningState,
+} from './utils/learningSync';
 import {
   buildContextualDrillRequestParams,
   ContextualDrillTarget,
@@ -1692,6 +1742,7 @@ export default function App() {
       }
 
       const controller = new AbortController();
+      abortSetOwnerRef.current.set(controller, setSnapshot.id);
       remedialAbortRef.current.add(controller);
       setPendingRemedialCount((c) => c + 1);
       generateParaphrasedRemedialQuestion({
@@ -1924,6 +1975,7 @@ export default function App() {
       const rwAnswer = payload.rewriteAnswer || '';
       const targetSetId = activeSet.id;
       const controller = new AbortController();
+      abortSetOwnerRef.current.set(controller, targetSetId);
       remedialAbortRef.current.add(controller);
       void gradeActivePassiveRewriteWithAi({
         userAnswer: rwAnswer,
@@ -1941,25 +1993,9 @@ export default function App() {
       })
         .then((aiEval) => {
           if (controller.signal.aborted || aiEval.gradedBy !== 'ai_rubric') return;
-          updateSetById(targetSetId, (prev) => ({
-            ...prev,
-            questions: prev.questions.map((q) =>
-              q.id === questionId
-                ? {
-                    ...q,
-                    rewriteEvaluation: aiEval,
-                    userIsCorrect: aiEval.isCorrect,
-                  }
-                : q
-            ),
-            mistakes: aiEval.isCorrect
-              ? prev.mistakes.filter((m) => m.question.id !== questionId)
-              : prev.mistakes.map((m) =>
-                  m.question.id === questionId && aiEval.errorTag
-                    ? { ...m, misconceptionTags: [aiEval.errorTag] }
-                    : m
-                ),
-          }));
+          updateSetById(targetSetId, (prev) =>
+            reconcileAiRewriteEvaluation(prev, questionId, aiEval, Date.now(), 'smart_study')
+          );
         })
         .catch(() => {
           // Ignore AbortError or transient failure cleanly (deterministic result remains active)
@@ -3481,7 +3517,9 @@ export default function App() {
               key={`smart-study-${activeSet.id}`}
               className={activeTab === 'smart_study' ? 'min-h-full' : 'hidden'}
             >
-              <SmartStudyView
+              <ErrorBoundary variant="panel" label="Smart Study">
+                <Suspense fallback={<PanelLoadingFallback label={isId ? 'Memuat Smart Study...' : 'Loading Smart Study...'} />}>
+                  <SmartStudyView
                 studySet={activeSet}
                 uiLang={uiLang}
                 currentIndex={questionIndexBySet[activeSet.id] ?? 0}
@@ -3538,7 +3576,9 @@ export default function App() {
                     handleInterventionFeedback(rec, action, activeSmartStudyQuestion.id);
                   }
                 }}
-              />
+                  />
+                </Suspense>
+              </ErrorBoundary>
             </div>
           )}
 
@@ -3547,7 +3587,9 @@ export default function App() {
               key={`test-${activeSet.id}`}
               className={activeTab === 'test' ? 'min-h-full' : 'hidden'}
             >
-              <TestView
+              <ErrorBoundary variant="panel" label="Test">
+                <Suspense fallback={<PanelLoadingFallback label={isId ? 'Memuat Test...' : 'Loading Test...'} />}>
+                  <TestView
                 studySet={activeSet}
                 uiLang={uiLang}
                 slots={slots}
@@ -3601,7 +3643,9 @@ export default function App() {
                 onSyncQuestionFlag={handleSyncQuestionFlagFromTest}
                 onOpenGrounding={handleOpenGrounding}
                 onOpenQuestionContext={handleOpenQuestionContext}
-              />
+                  />
+                </Suspense>
+              </ErrorBoundary>
             </div>
           )}
 
@@ -3707,7 +3751,9 @@ export default function App() {
                 )}
 
                 {activeTab === 'study_guide' && activeSet && (
-                  <StudyGuideView
+                  <ErrorBoundary variant="panel" label="Study Guide">
+                    <Suspense fallback={<PanelLoadingFallback label={isId ? 'Memuat Study Guide...' : 'Loading Study Guide...'} />}>
+                      <StudyGuideView
                     studySet={activeSet}
                     uiLang={uiLang}
                     isGenerating={isGenerating && generationTarget === 'guide'}
@@ -3729,11 +3775,15 @@ export default function App() {
                     returnContext={recoveryReturn?.reason === 'study_guide' ? recoveryReturn : null}
                     onReturnToAssessment={() => handleReturnToAssessment()}
                     onDismissSectionFocus={() => setStudyGuideFocus(null)}
-                  />
+                      />
+                    </Suspense>
+                  </ErrorBoundary>
                 )}
 
                 {activeTab === 'flashcards' && activeSet && (
-                  <FlashcardsView
+                  <ErrorBoundary variant="panel" label="Flashcards">
+                    <Suspense fallback={<PanelLoadingFallback label={isId ? 'Memuat Flashcards...' : 'Loading Flashcards...'} />}>
+                      <FlashcardsView
                     studySet={activeSet}
                     uiLang={uiLang}
                     isGenerating={isGenerating && generationTarget === 'flashcards'}
@@ -3778,11 +3828,15 @@ export default function App() {
                         { mappingSourceHint: 'contextual_drill', count: 4 }
                       );
                     }}
-                  />
+                      />
+                    </Suspense>
+                  </ErrorBoundary>
                 )}
 
                 {activeTab === 'mistakes' && activeSet && (
-                  <MistakeNotebookView
+                  <ErrorBoundary variant="panel" label="Mistake Notebook">
+                    <Suspense fallback={<PanelLoadingFallback label={isId ? 'Memuat Mistake Notebook...' : 'Loading Mistake Notebook...'} />}>
+                      <MistakeNotebookView
                     studySet={activeSet}
                     uiLang={uiLang}
                     isAnalyzing={isAnalyzingMistakes}
@@ -3804,28 +3858,34 @@ export default function App() {
                     onLaunchActiveLearning={(pattern, conceptId, conceptLabel) => {
                       handleLaunchActiveLearning(pattern, conceptId, conceptLabel);
                     }}
-                  />
+                      />
+                    </Suspense>
+                  </ErrorBoundary>
                 )}
 
                 {activeTab === 'research' && (
-                  <DeepResearchView
-                    projects={researchProjects}
-                    activeProjectId={activeResearchId}
-                    slots={slots}
-                    selectedModel={selectedModel}
-                    availableModels={availableModels}
-                    slotModelOverrides={slotModelOverrides}
-                    uiLang={uiLang}
-                    onSelectProject={setActiveResearchId}
-                    onSaveProject={handleSaveResearchProject}
-                    onUpdateProject={handleUpdateResearchProject}
-                    onDeleteProject={handleDeleteResearchProject}
-                    onUpdateSlotModelOverride={handleUpdateSlotModelOverride}
-                    onSlotsChange={syncSlots}
-                    onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
-                    onConvertToStudySet={handleConvertResearchToStudySet}
-                    onToast={showToast}
-                  />
+                  <ErrorBoundary variant="panel" label="Deep Research">
+                    <Suspense fallback={<PanelLoadingFallback label={isId ? 'Memuat Deep Research...' : 'Loading Deep Research...'} />}>
+                      <DeepResearchView
+                        projects={researchProjects}
+                        activeProjectId={activeResearchId}
+                        slots={slots}
+                        selectedModel={selectedModel}
+                        availableModels={availableModels}
+                        slotModelOverrides={slotModelOverrides}
+                        uiLang={uiLang}
+                        onSelectProject={setActiveResearchId}
+                        onSaveProject={handleSaveResearchProject}
+                        onUpdateProject={handleUpdateResearchProject}
+                        onDeleteProject={handleDeleteResearchProject}
+                        onUpdateSlotModelOverride={handleUpdateSlotModelOverride}
+                        onSlotsChange={syncSlots}
+                        onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
+                        onConvertToStudySet={handleConvertResearchToStudySet}
+                        onToast={showToast}
+                      />
+                    </Suspense>
+                  </ErrorBoundary>
                 )}
               </motion.div>
             )}
@@ -3876,7 +3936,9 @@ export default function App() {
           {learningContextRequest &&
             activeSet &&
             learningContextRequest.studySetId === activeSet.id && (
-              <QuestionLearningContextDrawer
+              <ErrorBoundary variant="panel" label="Learning Context">
+                <Suspense fallback={<PanelLoadingFallback compact label={isId ? 'Memuat konteks...' : 'Loading context...'} />}>
+                  <QuestionLearningContextDrawer
                 key={`ctx-${activeSet.id}-${learningContextRequest.question.id}`}
                 studySet={activeSet}
                 request={{
@@ -3913,10 +3975,14 @@ export default function App() {
                     `ctx:${learningContextRequest.question.id}`
                   );
                 }}
-              />
+                  />
+                </Suspense>
+              </ErrorBoundary>
             )}
           {activeLearningContext && activeSet && (
-            <ActiveLearningDrawer
+            <ErrorBoundary variant="panel" label="Active Learning">
+              <Suspense fallback={<PanelLoadingFallback compact label={isId ? 'Memuat sesi...' : 'Loading session...'} />}>
+                <ActiveLearningDrawer
               key={`al-${activeLearningContext.sessionId}`}
               context={activeLearningContext}
               studySet={activeSet}
@@ -3942,10 +4008,14 @@ export default function App() {
                 setActiveLearningContext(null);
                 handleOpenStudyGuideSectionById(sectionId);
               }}
-            />
+                />
+              </Suspense>
+            </ErrorBoundary>
           )}
           {groundingRequest && activeSet && (
-            <SourceGroundingSplitDrawer
+            <ErrorBoundary variant="panel" label="Source Grounding">
+              <Suspense fallback={<PanelLoadingFallback compact label={isId ? 'Memuat sumber...' : 'Loading source...'} />}>
+                <SourceGroundingSplitDrawer
               key={`grounding-${activeSet.id}`}
               studySet={activeSet}
               request={groundingRequest}
@@ -3958,55 +4028,67 @@ export default function App() {
                 setGroundingRequest(null);
                 setReturnToContextAfterGrounding(null);
               }}
-            />
+                />
+              </Suspense>
+            </ErrorBoundary>
           )}
         </AnimatePresence>
         </div>
       </div>
 
       {/* Modals */}
-      {activeSet && (
-        <ProvideMaterialsModal
-          isOpen={isProvideModalOpen}
-          onClose={() => setIsProvideModalOpen(false)}
-          uiLang={uiLang}
-          studyLanguage={activeSet.language}
-          allStudySets={studySets}
-          activeSetId={activeSet.id}
-          slots={slots}
-          activeSlotIndex={activeSlotIndex}
-          selectedModel={selectedModel}
-          onSlotsChange={syncSlots}
-          onActiveSlotChange={syncActiveSlot}
-          onRotationNotice={(msg) => showToast(msg, 'info')}
-          onAddMaterials={handleAddMaterials}
-          onProceedWithoutMaterials={() => {
-            setActiveTab('materials');
-          }}
-        />
+      {activeSet && isProvideModalOpen && (
+        <ErrorBoundary variant="panel" label="Provide Materials">
+          <Suspense fallback={null}>
+            <ProvideMaterialsModal
+              isOpen={isProvideModalOpen}
+              onClose={() => setIsProvideModalOpen(false)}
+              uiLang={uiLang}
+              studyLanguage={activeSet.language}
+              allStudySets={studySets}
+              activeSetId={activeSet.id}
+              slots={slots}
+              activeSlotIndex={activeSlotIndex}
+              selectedModel={selectedModel}
+              onSlotsChange={syncSlots}
+              onActiveSlotChange={syncActiveSlot}
+              onRotationNotice={(msg) => showToast(msg, 'info')}
+              onAddMaterials={handleAddMaterials}
+              onProceedWithoutMaterials={() => {
+                setActiveTab('materials');
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
-      <ApiKeyManagerModal
-        isOpen={isApiKeyModalOpen}
-        onClose={() => setIsApiKeyModalOpen(false)}
-        slots={slots}
-        activeSlotIndex={activeSlotIndex}
-        selectedModel={selectedModel}
-        availableModels={availableModels}
-        slotModelOverrides={slotModelOverrides}
-        isLoadingModels={isLoadingModels}
-        modelsError={modelsError}
-        uiLang={uiLang}
-        onUpdateSlot={handleUpdateSlot}
-        onUpdateAllSlots={syncSlots}
-        onSetActiveSlot={handleSetActiveSlot}
-        onResetAllExhausted={handleResetAllExhausted}
-        onSelectModel={setSelectedModel}
-        onUpdateSlotModelOverride={handleUpdateSlotModelOverride}
-        onUpdateAllSlotModelOverrides={handleUpdateAllSlotModelOverrides}
-        onApplyOptimalPreset={handleApplyOptimalModelPreset}
-        onRefreshModels={handleRefreshModels}
-      />
+      {isApiKeyModalOpen && (
+        <ErrorBoundary variant="panel" label="API Key Manager">
+          <Suspense fallback={null}>
+            <ApiKeyManagerModal
+              isOpen={isApiKeyModalOpen}
+              onClose={() => setIsApiKeyModalOpen(false)}
+              slots={slots}
+              activeSlotIndex={activeSlotIndex}
+              selectedModel={selectedModel}
+              availableModels={availableModels}
+              slotModelOverrides={slotModelOverrides}
+              isLoadingModels={isLoadingModels}
+              modelsError={modelsError}
+              uiLang={uiLang}
+              onUpdateSlot={handleUpdateSlot}
+              onUpdateAllSlots={syncSlots}
+              onSetActiveSlot={handleSetActiveSlot}
+              onResetAllExhausted={handleResetAllExhausted}
+              onSelectModel={setSelectedModel}
+              onUpdateSlotModelOverride={handleUpdateSlotModelOverride}
+              onUpdateAllSlotModelOverrides={handleUpdateAllSlotModelOverrides}
+              onApplyOptimalPreset={handleApplyOptimalModelPreset}
+              onRefreshModels={handleRefreshModels}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
       {activeSet && (
         <DifficultySettingsModal

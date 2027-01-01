@@ -19,18 +19,33 @@ import {
   detectCustomApiFormat,
   normalizeCustomApiFormat,
   validateCustomBaseUrlSyntax,
-} from './src/utils/customProvider.ts';
+} from './shared/customProvider.ts';
 import {
   buildGeminiGenerationConfig,
   extractGeminiInteractionOutputs,
   extractGeminiThoughtDelta,
   GEMINI_DEFAULT_MODEL,
   GEMINI_PRIORITY_MODELS,
+  normalizeProjectId,
   resolveGeminiModelId,
-} from './src/utils/geminiSmartRouter.ts';
-import { extractNormalizedUsage } from './src/utils/geminiQuotaTime.ts';
+} from './shared/geminiSmartRouter.ts';
+import { extractNormalizedUsage } from './shared/geminiQuotaTime.ts';
 import { sharedServerQuotaLedger } from './server/quotaLedger.ts';
-import { isPrivateIpAddress, toSafeHttpUrl } from './src/utils/safeUrl.ts';
+import { isPrivateIpAddress, toSafeHttpUrl } from './shared/safeUrl.ts';
+import {
+  createApiRateLimiter,
+  securityHeadersMiddleware,
+} from './server/middleware/security.ts';
+import { registerHealthRoutes } from './server/routes/health.ts';
+import { registerQuotaRoutes } from './server/routes/quota.ts';
+import {
+  MAX_UPSTREAM_ERROR_BYTES,
+  MAX_UPSTREAM_JSON_BYTES,
+  readStreamWithLimit,
+  readTextWithLimit,
+  sanitizeErrorPayload,
+  sanitizePublicErrorMessage,
+} from './server/services/httpUtils.ts';
 import type { CustomApiFormat } from './src/types.ts';
 
 dotenv.config();
@@ -325,78 +340,7 @@ function convertMessagesToGeminiInput(messages: unknown[]): {
   };
 }
 
-// Gemini interaction extraction helpers are imported from ./src/utils/geminiSmartRouter.ts
-
-function sanitizePublicErrorMessage(raw: string, maxLen = 400): string {
-  return String(raw || '')
-    .replace(/(AQ\.|AIza|sk-|gsk_|coa_|ca_)[A-Za-z0-9._-]{6,}/gi, '[redacted]')
-    .slice(0, maxLen);
-}
-
-function sanitizeErrorPayload(payload: unknown): unknown {
-  if (!payload || typeof payload !== 'object') {
-    return typeof payload === 'string' ? sanitizePublicErrorMessage(payload) : payload;
-  }
-  const obj = payload as Record<string, unknown>;
-  const errField = obj.error;
-  if (errField && typeof errField === 'object') {
-    const e = errField as Record<string, unknown>;
-    return {
-      ...obj,
-      error: {
-        ...e,
-        ...(typeof e.message === 'string' ? { message: sanitizePublicErrorMessage(e.message) } : {}),
-      },
-    };
-  }
-  if (typeof errField === 'string') {
-    return { ...obj, error: sanitizePublicErrorMessage(errField) };
-  }
-  return obj;
-}
-
-const API_RATE_WINDOW_MS = 60_000;
-const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
-
-function createApiRateLimiter(maxPerMinute: number) {
-  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const ip = (req.ip || req.socket?.remoteAddress || 'local').slice(0, 64);
-    const key = `${ip}:${req.baseUrl || req.path.split('/').slice(0, 3).join('/')}`;
-    const now = Date.now();
-    if (apiRateBuckets.size > 500) {
-      for (const [k, v] of apiRateBuckets.entries()) {
-        if (v.resetAt <= now) apiRateBuckets.delete(k);
-      }
-    }
-    const existing = apiRateBuckets.get(key);
-    if (!existing || existing.resetAt <= now) {
-      apiRateBuckets.set(key, { count: 1, resetAt: now + API_RATE_WINDOW_MS });
-      next();
-      return;
-    }
-    if (existing.count >= maxPerMinute) {
-      const retrySec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
-      res.setHeader('Retry-After', String(retrySec));
-      res.status(429).json({
-        error: {
-          message: `Terlalu banyak permintaan ke server (${retrySec} dtk). Coba sebentar lagi.`,
-          code: 'local_rate_limited',
-        },
-      });
-      return;
-    }
-    existing.count += 1;
-    next();
-  };
-}
-
-async function readTextWithLimit(response: Response, maxBytes: number): Promise<string> {
-  const buf = await readStreamWithLimit(response, maxBytes);
-  return buf.toString('utf-8');
-}
-
-const MAX_UPSTREAM_JSON_BYTES = 4 * 1024 * 1024;
-const MAX_UPSTREAM_ERROR_BYTES = 64 * 1024;
+// Error sanitization, rate limiting, and bounded upstream readers imported from ./server/services/httpUtils.ts and ./server/middleware/security.ts
 
 function parseGeminiSdkError(err: unknown): { status: number; message: string; retryAfterSec?: number } {
   const rawMsg = err instanceof Error ? err.message : String(err || 'Google AI Studio error');
@@ -791,41 +735,7 @@ async function assertSafeCustomUpstreamUrl(cfg: ResolvedUpstreamConfig): Promise
   }
 }
 
-async function readStreamWithLimit(
-  response: Response,
-  maxBytes: number
-): Promise<Buffer> {
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const ab = await response.arrayBuffer();
-    if (ab.byteLength > maxBytes) {
-      return Buffer.from(ab.slice(0, maxBytes));
-    }
-    return Buffer.from(ab);
-  }
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      const remaining = maxBytes - total;
-      if (remaining <= 0) {
-        await reader.cancel().catch(() => {});
-        break;
-      }
-      if (value.byteLength > remaining) {
-        chunks.push(value.subarray(0, remaining));
-        total += remaining;
-        await reader.cancel().catch(() => {});
-        break;
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  }
-  return Buffer.concat(chunks);
-}
+// readStreamWithLimit imported from ./server/services/httpUtils.ts
 
 async function safeFetchWithRedirects(
   rawUrl: string,
@@ -1463,183 +1373,21 @@ async function startServer() {
   const app = express();
   const PORT = resolveServerPort();
 
-  app.use((_req, res, next) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'no-referrer');
-    // Restrict browser features while keeping iframe embedding compatible with preview environments
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-    next();
-  });
+  app.use(securityHeadersMiddleware);
 
   app.use(express.json({ limit: '20mb' }));
   app.use(['/api/coarena', '/api/ai', '/api/research', '/api/extract'], createApiRateLimiter(180));
   app.use('/api/gemini/quota', createApiRateLimiter(600));
 
-  // Health check
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+  registerHealthRoutes(app, {
+    coarenaBaseUrl: COARENA_OPENAI_BASE,
+    groqBaseUrl: GROQ_OPENAI_BASE,
+    groqDefaultModel: GROQ_DEFAULT_MODEL,
+    geminiApiBase: GEMINI_API_BASE,
+    geminiDefaultModel: GEMINI_DEFAULT_MODEL,
   });
 
-  // Cloud Run and container probe endpoint
-  app.get('/healthz', (_req, res) => {
-    res.status(200).json({ ok: true, uptime: process.uptime() });
-  });
-
-  // Provider configuration status (exposes boolean flag only, never secrets)
-  app.get('/api/providers/status', (_req, res) => {
-    res.status(200).json({
-      coarena: {
-        baseUrl: COARENA_OPENAI_BASE,
-      },
-      groq: {
-        baseUrl: GROQ_OPENAI_BASE,
-        serverKeyConfigured: Boolean(process.env.GROQ_API_KEY?.trim()),
-        defaultModel: GROQ_DEFAULT_MODEL,
-      },
-      gemini: {
-        baseUrl: GEMINI_API_BASE,
-        serverKeyConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-        defaultModel: GEMINI_DEFAULT_MODEL,
-      },
-      custom: {
-        supportedFormats: ['openai', 'anthropic'],
-      },
-    });
-  });
-
-  // Shared backend Gemini quota ledger (strictly secret-free metadata only)
-  app.get('/api/gemini/quota/state', async (_req, res) => {
-    try {
-      const state = await sharedServerQuotaLedger.getState();
-      res.status(200).json(state);
-    } catch {
-      res.status(500).json({ error: { message: 'Failed to read quota ledger state.' } });
-    }
-  });
-
-  app.post('/api/gemini/quota/reserve', async (req, res) => {
-    const body = req.body;
-    if (!body || typeof body !== 'object' || typeof body.modelId !== 'string') {
-      res.status(400).json({ error: { message: 'modelId is required.' } });
-      return;
-    }
-    try {
-      const result = await sharedServerQuotaLedger.reserve({
-        projectId: typeof body.projectId === 'string' ? body.projectId : '',
-        modelId: body.modelId,
-        slotIndex: typeof body.slotIndex === 'number' ? body.slotIndex : undefined,
-        leaseId: typeof body.leaseId === 'string' ? body.leaseId : undefined,
-        inputEstimated: typeof body.inputEstimated === 'number' ? body.inputEstimated : undefined,
-      });
-      res.status(result.ok ? 200 : result.httpStatus || 429).json(result);
-    } catch {
-      res.status(500).json({ error: { message: 'Failed to reserve quota bucket.' } });
-    }
-  });
-
-  app.post('/api/gemini/quota/dispatch', async (req, res) => {
-    const body = req.body;
-    if (!body || typeof body !== 'object' || typeof body.modelId !== 'string' || typeof body.leaseId !== 'string') {
-      res.status(400).json({ error: { message: 'modelId and leaseId are required.' } });
-      return;
-    }
-    try {
-      const result = await sharedServerQuotaLedger.dispatch({
-        projectId: typeof body.projectId === 'string' ? body.projectId : '',
-        modelId: body.modelId,
-        slotIndex: typeof body.slotIndex === 'number' ? body.slotIndex : undefined,
-        leaseId: body.leaseId,
-        inputEstimated: typeof body.inputEstimated === 'number' ? body.inputEstimated : undefined,
-      });
-      res.status(result.ok ? 200 : result.httpStatus || 400).json(result);
-    } catch {
-      res.status(500).json({ error: { message: 'Failed to mark quota dispatch.' } });
-    }
-  });
-
-  app.post('/api/gemini/quota/release', async (req, res) => {
-    const body = req.body;
-    if (!body || typeof body !== 'object' || typeof body.modelId !== 'string' || typeof body.leaseId !== 'string') {
-      res.status(400).json({ error: { message: 'modelId and leaseId are required.' } });
-      return;
-    }
-    try {
-      const result = await sharedServerQuotaLedger.release({
-        projectId: typeof body.projectId === 'string' ? body.projectId : '',
-        modelId: body.modelId,
-        slotIndex: typeof body.slotIndex === 'number' ? body.slotIndex : undefined,
-        leaseId: body.leaseId,
-      });
-      res.status(result.ok ? 200 : result.httpStatus || 409).json(result);
-    } catch {
-      res.status(500).json({ error: { message: 'Failed to release quota lease.' } });
-    }
-  });
-
-  app.post('/api/gemini/quota/settle', async (req, res) => {
-    const body = req.body;
-    const validOutcomes = new Set([
-      'success',
-      'failed',
-      'aborted_before_dispatch',
-      'aborted_after_dispatch',
-      'uncertain',
-    ]);
-    if (
-      !body ||
-      typeof body !== 'object' ||
-      typeof body.modelId !== 'string' ||
-      typeof body.leaseId !== 'string' ||
-      !validOutcomes.has(body.outcome)
-    ) {
-      res.status(400).json({ error: { message: 'modelId, leaseId, and valid outcome are required.' } });
-      return;
-    }
-    try {
-      const result = await sharedServerQuotaLedger.settle({
-        projectId: typeof body.projectId === 'string' ? body.projectId : '',
-        modelId: body.modelId,
-        slotIndex: typeof body.slotIndex === 'number' ? body.slotIndex : undefined,
-        leaseId: body.leaseId,
-        outcome: body.outcome,
-        usage: body.usage,
-        inputEstimated: typeof body.inputEstimated === 'number' ? body.inputEstimated : undefined,
-        cooldownMs: typeof body.cooldownMs === 'number' ? body.cooldownMs : undefined,
-        dailyExhausted: Boolean(body.dailyExhausted),
-        errorMsg: typeof body.errorMsg === 'string' ? body.errorMsg : undefined,
-        trace: body.trace && typeof body.trace === 'object' ? body.trace : undefined,
-      });
-      res.status(result.ok ? 200 : result.httpStatus || 400).json(result);
-    } catch {
-      res.status(500).json({ error: { message: 'Failed to settle quota lease.' } });
-    }
-  });
-
-  app.post('/api/gemini/quota/capabilities', async (req, res) => {
-    const body = req.body;
-    if (!body || typeof body !== 'object' || typeof body.projectId !== 'string' || !Array.isArray(body.availableModels)) {
-      res.status(400).json({ error: { message: 'projectId and availableModels array are required.' } });
-      return;
-    }
-    try {
-      const result = await sharedServerQuotaLedger.updateCapabilities({
-        projectId: body.projectId,
-        availableModels: body.availableModels.slice(0, 200),
-      });
-      res.status(200).json(result);
-    } catch {
-      res.status(500).json({ error: { message: 'Failed to update model capabilities.' } });
-    }
-  });
-
-  app.post('/api/gemini/quota/reset', async (_req, res) => {
-    try {
-      const result = await sharedServerQuotaLedger.reset();
-      res.status(200).json(result);
-    } catch {
-      res.status(500).json({ error: { message: 'Failed to reset quota ledger.' } });
-    }
-  });
+  registerQuotaRoutes(app, sharedServerQuotaLedger);
 
   // Live models list proxy (Coarena, Groq, Google AI Studio & Custom)
   app.get(['/api/coarena/models', '/api/ai/models'], async (req, res) => {
@@ -1751,9 +1499,14 @@ async function startServer() {
           }
         }
 
-        const headerProjectId =
+        const rawHeaderProjectId =
           typeof req.headers['x-project-id'] === 'string' ? req.headers['x-project-id'].trim() : '';
-        if (headerProjectId && (liveIds.length > 0 || Object.keys(modelStatuses).length > 0)) {
+        const headerProjectId = rawHeaderProjectId ? normalizeProjectId(rawHeaderProjectId) : '';
+        if (
+          headerProjectId &&
+          /^[a-zA-Z0-9._:-]{1,64}$/.test(headerProjectId) &&
+          (liveIds.length > 0 || Object.keys(modelStatuses).length > 0)
+        ) {
           await sharedServerQuotaLedger
             .updateCapabilities({
               projectId: headerProjectId,
@@ -2519,7 +2272,7 @@ async function startServer() {
         res.write(`event: meta\ndata: ${JSON.stringify({ coarenaRequestId: requestId, provider: 'custom' })}\n\n`);
 
         if (contentType.includes('application/json') || !upstream.body) {
-          const text = await upstream.text();
+          const text = await readTextWithLimit(upstream, MAX_UPSTREAM_JSON_BYTES);
           let parsed: Record<string, unknown> = {};
           try {
             parsed = JSON.parse(text);
@@ -2708,7 +2461,7 @@ async function startServer() {
       res.write(`event: meta\ndata: ${JSON.stringify({ coarenaRequestId, provider: cfg.provider })}\n\n`);
 
       if (contentType.includes('application/json') || !upstream.body) {
-        const text = await upstream.text();
+        const text = await readTextWithLimit(upstream, MAX_UPSTREAM_JSON_BYTES);
         let parsed: Record<string, unknown> | null = null;
         try {
           parsed = JSON.parse(text);
@@ -2828,7 +2581,7 @@ async function startServer() {
         body: JSON.stringify(payload),
       });
 
-      const text = await upstream.text();
+      const text = await readTextWithLimit(upstream, MAX_UPSTREAM_JSON_BYTES);
       let data: unknown;
       try {
         data = JSON.parse(text);
@@ -2840,7 +2593,10 @@ async function startServer() {
     } catch (error) {
       res.status(502).json({
         error: {
-          message: error instanceof Error ? error.message : 'Failed to submit feedback to Coarena',
+          message:
+            error instanceof Error
+              ? sanitizePublicErrorMessage(error.message) || 'Failed to submit feedback to Coarena'
+              : 'Failed to submit feedback to Coarena',
         },
       });
     }
@@ -3012,7 +2768,10 @@ async function startServer() {
         return;
       } catch (err) {
         res.status(500).json({
-          error: err instanceof Error ? err.message : 'Gagal membaca metadata YouTube.',
+          error:
+            err instanceof Error
+              ? sanitizePublicErrorMessage(err.message) || 'Gagal membaca metadata YouTube.'
+              : 'Gagal membaca metadata YouTube.',
         });
         return;
       }
@@ -3090,7 +2849,10 @@ async function startServer() {
       });
     } catch (err) {
       res.status(400).json({
-        error: err instanceof Error ? err.message : 'Gagal mengambil URL target.',
+        error:
+          err instanceof Error
+            ? sanitizePublicErrorMessage(err.message) || 'Gagal mengambil URL target.'
+            : 'Gagal mengambil URL target.',
       });
     }
   });

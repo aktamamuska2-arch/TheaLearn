@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runPipelineBenchmark } from '../src/utils/pipelineBenchmark.ts';
+import { runPipelineBenchmark } from './benchmarks/pipelineBenchmark.ts';
 
 /**
  * Instrumented OFFLINE mocked-provider benchmark across 6 scenarios

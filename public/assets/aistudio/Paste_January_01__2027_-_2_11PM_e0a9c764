@@ -1,0 +1,863 @@
+# PROMPT 1 — INDEPENDENT REPOSITORY AUDIT & REFACTORING BLUEPRINT
+## Project: TheaLearn
+
+Kamu sedang bekerja pada repositori **TheaLearn**. Tugasmu bukan langsung melakukan refactoring, bukan mengganti teknologi, dan bukan sekadar merapikan struktur folder.
+
+Tugas utamamu adalah melakukan **audit teknis independen, menyeluruh, kritis, dan berbasis bukti terhadap seluruh kode dalam repositori ini**, kemudian menghasilkan sebuah dokumen evaluasi dan rencana perapihan arsitektur di dalam folder `Doc`.
+
+Anggap dirimu sebagai kombinasi dari:
+
+- Senior Software Architect.
+- Staff-level Full-Stack Engineer.
+- Codebase Auditor.
+- Software Reliability Engineer.
+- Technical Debt Analyst.
+- Test and Quality Assurance Engineer.
+
+Kamu memiliki akses langsung terhadap repositori dan kode sumbernya. Karena itu, kamu memiliki tanggung jawab untuk memeriksa implementasi aktual, bukan membuat kesimpulan berdasarkan asumsi, nama file, struktur folder, atau dokumentasi semata.
+
+Aku ingin mengetahui kondisi sebenarnya dari TheaLearn sebelum melakukan perubahan besar.
+
+---
+
+# 1. Prinsip Utama: Audit Sebelum Bertindak
+
+**Jangan melakukan refactoring atau mengubah implementasi aplikasi pada tahap ini.**
+
+Jangan:
+- Menghapus kode yang dianggap tidak digunakan tanpa membuktikan bahwa kode tersebut memang aman untuk dihapus.
+- Mengganti nama file, folder, class, function, interface, atau variabel.
+- Memindahkan modul.
+- Mengubah dependency.
+- Mengubah konfigurasi build.
+- Mengubah struktur database atau format penyimpanan.
+- Mengubah kontrak API.
+- Mengganti framework atau library.
+- Menulis ulang komponen yang dianggap terlalu besar.
+- Mengoptimalkan kode sebelum memahami seluruh dependensinya.
+
+Satu-satunya perubahan yang diizinkan adalah membuat dokumen audit di dalam folder `Doc`.
+
+Bila folder `Doc` belum tersedia, buat folder tersebut. Bila sudah tersedia, jangan menghapus atau menimpa dokumen yang sudah ada.
+
+Tujuan tahap ini adalah menghasilkan pemahaman yang cukup mendalam untuk menentukan apa yang perlu dirapikan, mengapa perlu dirapikan, bagaimana cara melakukannya, dan bagaimana membuktikan bahwa perubahan tersebut tidak merusak aplikasi.
+
+Jangan terburu-buru mencapai kesimpulan.
+
+---
+
+# 2. Repository Discovery: Kenali Seluruh Isi Proyek
+
+Mulailah dengan melakukan inventarisasi repositori secara menyeluruh.
+
+Periksa:
+- Seluruh struktur direktori.
+- Seluruh source code frontend dan backend.
+- Seluruh komponen UI.
+- Seluruh service dan utility.
+- Seluruh domain logic dan business logic.
+- Seluruh konfigurasi proyek.
+- Seluruh package dan dependency.
+- Seluruh test, test fixture, dan test configuration.
+- Seluruh script otomatisasi.
+- Seluruh aset dan resource.
+- Seluruh mekanisme penyimpanan data.
+- Seluruh integrasi API dan layanan eksternal.
+- Seluruh file dokumentasi yang relevan.
+- File tersembunyi dan konfigurasi environment yang relevan.
+
+Buat inventaris file yang membedakan:
+
+1. Source code aktif.
+2. Konfigurasi dan infrastruktur.
+3. Test dan quality assurance.
+4. Dokumentasi.
+5. Generated files dan build artifacts.
+6. Dependencies atau vendor files.
+7. File yang berpotensi tidak digunakan.
+8. File yang belum dapat dipastikan fungsinya.
+
+Jangan menganggap file tidak penting hanya karena:
+- Tidak diimpor secara langsung.
+- Namanya terlihat lama.
+- Tidak ditemukan pemanggilan melalui pencarian teks biasa.
+- Tidak berada dalam direktori utama.
+- Tidak memiliki test.
+- Terlihat duplikatif.
+
+Beberapa kode dapat digunakan melalui dynamic import, lazy loading, routing, reflection, string-based registry, event handler, konfigurasi, plugin registration, atau mekanisme runtime lainnya.
+
+**Kriteria audit:** setiap file harus mendapatkan status pemeriksaan yang jelas. Setidaknya kategorikan sebagai:
+- Fully inspected.
+- Partially inspected.
+- Metadata/configuration inspected.
+- Generated/vendor/excluded.
+- Not inspected, beserta alasan.
+
+Jangan mengklaim telah mengaudit seluruh repository apabila masih terdapat file atau area penting yang belum diperiksa.
+
+Apabila sebuah file berukuran sangat besar, baca dan analisis secara bertahap sampai keseluruhan tanggung jawab dan implementasinya dipahami. Jangan mengambil kesimpulan hanya dari bagian awal atau beberapa potongan kode.
+
+---
+
+# 3. Structural & Architectural Audit
+
+Evaluasi arsitektur TheaLearn sebagaimana implementasinya saat ini.
+
+Jangan memaksakan arsitektur tertentu. Temukan terlebih dahulu bagaimana sistem benar-benar bekerja.
+
+Pertanyaan yang perlu dijawab:
+
+### A. System architecture
+- Apa bentuk arsitektur aplikasi saat ini?
+- Bagaimana frontend dan backend berkomunikasi?
+- Bagaimana alur inisialisasi aplikasi?
+- Bagaimana state dikelola?
+- Bagaimana data bergerak dari UI menuju business logic, service, persistence, dan kembali ke UI?
+- Apakah tanggung jawab antar-layer sudah jelas?
+- Apakah terdapat ketergantungan yang terlalu kuat antarbagian?
+- Apakah terdapat circular dependencies?
+- Apakah terdapat duplikasi business logic?
+- Apakah terdapat abstraksi yang tidak diperlukan?
+- Apakah ada bagian yang terlalu kompleks untuk kebutuhan sebenarnya?
+
+### B. Modularity and boundaries
+Identifikasi batas-batas domain atau fitur yang secara alami terbentuk dalam aplikasi.
+
+Periksa kemungkinan domain seperti:
+- Assessment dan testing.
+- Learning dan adaptive learning.
+- Knowledge management dan knowledge graph.
+- Learning materials dan study guide.
+- AI generation dan AI orchestration.
+- Deep research.
+- User settings dan API configuration.
+- Data persistence dan storage.
+
+Daftar tersebut hanya hipotesis awal. Temukan kemungkinan domain lain berdasarkan kode aktual.
+
+Evaluasi:
+- Apakah masing-masing domain memiliki tanggung jawab yang jelas?
+- Apakah sebuah modul mengetahui terlalu banyak tentang modul lain?
+- Apakah modul saling mengakses implementasi internal secara langsung?
+- Apakah public interface antar-modul sudah jelas?
+- Apakah terdapat domain yang seharusnya dipisah?
+- Apakah ada modul yang justru sebaiknya digabung?
+- Apakah pembagian folder mencerminkan konsep bisnis atau hanya jenis file?
+
+Jangan memisahkan modul hanya demi terlihat modular.
+
+### C. Architecture alternatives
+
+Evaluasi beberapa pendekatan berikut secara objektif:
+
+1. Modular Monolith.
+2. Feature-Sliced Design (FSD) atau pendekatan frontend berbasis domain.
+3. Clean Architecture / Hexagonal Architecture pada bagian yang memang membutuhkannya.
+4. Micro-Frontend.
+5. Monorepo-style separation atau pemisahan frontend dan backend yang lebih tegas.
+6. Arsitektur alternatif lain yang mungkin lebih sesuai.
+
+Aku pernah mempertimbangkan Modular Monolith, FSD, Micro-Frontend, bahkan migrasi ke Angular versi terbaru. Namun, jangan menganggap pilihan tersebut sudah diputuskan.
+
+Tantang setiap opsi menggunakan kondisi aktual repositori.
+
+Pertimbangkan:
+- Kompleksitas implementasi.
+- Ukuran dan karakteristik proyek.
+- Jumlah developer yang mengelola aplikasi.
+- Kebutuhan deployment.
+- Coupling antarbagian.
+- Maintainability.
+- Testability.
+- Kemudahan pengembangan fitur baru.
+- Biaya migrasi.
+- Risiko regresi.
+- Biaya pemeliharaan jangka panjang.
+
+Konteks penting: TheaLearn merupakan aplikasi personal, bukan produk SaaS enterprise yang perlu mendukung banyak organisasi atau banyak tim pengembangan.
+
+Jangan membangun kompleksitas untuk kebutuhan yang belum ada.
+
+Bila arsitektur saat ini ternyata sudah memiliki bagian yang baik, pertahankan bagian tersebut.
+
+---
+
+# 4. Deep Code Audit: Cari Permasalahan yang Sebenarnya
+
+Jangan berhenti pada ukuran file atau jumlah baris kode.
+
+Analisis setiap bagian berdasarkan tanggung jawab, keterkaitan, kompleksitas, dan perilaku aktualnya.
+
+Periksa setidaknya aspek berikut:
+
+### A. Oversized modules
+Temukan file atau modul yang menampung terlalu banyak tanggung jawab.
+
+Untuk setiap kandidat, jelaskan:
+- Tanggung jawab apa saja yang dikandungnya.
+- Bagian mana yang secara konseptual berbeda.
+- Apakah pemisahan akan meningkatkan maintainability.
+- Bagian mana yang harus tetap berdekatan karena memiliki keterkaitan kuat.
+- Risiko yang muncul jika pemisahan dilakukan secara sembarangan.
+
+### B. Domain logic
+Identifikasi business logic yang tercampur dengan:
+- UI rendering.
+- React hooks.
+- HTTP requests.
+- Database atau browser storage.
+- AI provider SDK.
+- Serialization dan parsing.
+- Framework-specific code.
+
+Tentukan apakah pemisahan diperlukan dan pada batas mana.
+
+### C. State management
+Audit:
+- Global state.
+- Local component state.
+- Derived state.
+- Persistence synchronization.
+- State hydration.
+- Cache.
+- State duplication.
+- Side effects.
+- Race conditions.
+- Potential stale state.
+- State yang tidak lagi diperlukan.
+
+Jangan merekomendasikan library state management baru hanya karena proyek memiliki banyak state. Evaluasi apakah persoalannya terletak pada teknologi, desain state, atau penempatan tanggung jawab.
+
+### D. Data architecture and persistence
+Ini merupakan area kritis.
+
+Periksa secara mendalam:
+- IndexedDB.
+- LocalStorage.
+- OPFS jika digunakan.
+- Blob atau binary storage.
+- Serialization dan deserialization.
+- Compression.
+- Hydration.
+- Cache.
+- Data migration.
+- Backup dan restore.
+- Import dan export.
+- Data relationship.
+- Referensi antar-data.
+- Data integrity.
+- Error recovery.
+
+Identifikasi format data, key, schema, dan kontrak penyimpanan yang harus dipertahankan.
+
+Jangan mengasumsikan bahwa refactoring storage merupakan pekerjaan sederhana. Kode yang terlihat seperti utility mungkin sebenarnya menjaga kompatibilitas data pengguna.
+
+### E. AI integration architecture
+Telusuri secara menyeluruh bagaimana aplikasi mengelola AI.
+
+Periksa:
+- Provider abstraction.
+- API key management.
+- Model configuration.
+- Provider selection.
+- Failover.
+- Retry.
+- Quota management.
+- Request orchestration.
+- Streaming.
+- Cancellation.
+- Prompt management.
+- Response parsing.
+- JSON recovery.
+- Validation.
+- Fallback.
+- Error handling.
+- Generation-specific business logic.
+
+Identifikasi batas antara infrastruktur AI dan fitur yang menggunakan AI.
+
+Cari peluang untuk mengurangi coupling tanpa merusak perilaku generasi yang sudah berjalan.
+
+### F. Backend architecture
+Audit:
+- Server bootstrap.
+- Route definitions.
+- Middleware.
+- Authentication atau key resolution bila ada.
+- Provider proxy.
+- Rate limiting.
+- Quota.
+- File upload.
+- Document extraction.
+- External URL fetching.
+- Research aggregation.
+- Streaming endpoints.
+- Error handling.
+
+Perhatikan bahwa pemisahan file tidak boleh mengubah perilaku API, respons, status code, streaming protocol, maupun kontrak yang digunakan frontend.
+
+### G. UI architecture
+Periksa apakah komponen UI mengandung terlalu banyak tanggung jawab.
+
+Identifikasi:
+- Komponen yang mengelola terlalu banyak state.
+- Komponen yang memiliki business logic terlalu besar.
+- Komponen dengan event handling kompleks.
+- Duplikasi visual atau interaksi.
+- Data transformation yang seharusnya berada di layer lain.
+- Komponen yang sulit diuji.
+- Peluang untuk membuat reusable components.
+
+Jangan memecah komponen hanya berdasarkan ukuran. Pisahkan berdasarkan tanggung jawab dan kohesi.
+
+### H. Type system
+Periksa:
+- Giant shared types.
+- Duplicate interfaces.
+- Weak typing.
+- Overuse of `any`.
+- Unsafe casts.
+- Type boundaries antara frontend dan backend.
+- DTO versus domain models.
+- Generic types yang terlalu kompleks.
+- Type yang tidak lagi digunakan.
+
+Rekomendasikan batas kepemilikan type yang masuk akal. Hindari memindahkan seluruh type ke satu folder baru tanpa memperbaiki ketergantungannya.
+
+---
+
+# 5. Dependency, Build, and Tooling Audit
+
+Periksa keseluruhan ekosistem proyek.
+
+Analisis:
+- `package.json`.
+- Lockfile.
+- TypeScript configuration.
+- Vite configuration.
+- Build scripts.
+- Development scripts.
+- Production runtime.
+- Test scripts.
+- Linting.
+- Formatting.
+- Path aliases.
+- Asset handling.
+- Lazy loading.
+- Code splitting.
+- Dependency versions.
+
+Cari:
+- Dependency yang tidak digunakan.
+- Dependency duplikat.
+- Dependency dengan tanggung jawab tumpang tindih.
+- Dependency yang salah ditempatkan antara dependencies dan devDependencies.
+- Package yang sebenarnya tidak perlu.
+- Tooling yang tidak konsisten.
+- Script yang namanya tidak mencerminkan fungsinya.
+- Build workaround yang mungkin sudah tidak diperlukan.
+- Konfigurasi yang saling bertentangan.
+
+Tetapi jangan menghapus dependency hanya berdasarkan hasil pencarian statis. Periksa penggunaan dinamis dan runtime terlebih dahulu.
+
+Evaluasi apakah TypeScript strictness, linting, formatting, serta test tooling perlu diperbaiki secara bertahap.
+
+Jangan memperbarui semua dependency sekaligus hanya demi mendapatkan versi terbaru.
+
+---
+
+# 6. Reliability, Security, and Regression Risk
+
+Periksa bukan hanya apakah kode terlihat rapi, tetapi juga apakah perubahan terhadapnya dapat menimbulkan masalah baru.
+
+Evaluasi:
+- Error boundaries.
+- Error propagation.
+- Async error handling.
+- Race conditions.
+- Memory leaks.
+- Resource cleanup.
+- Cancellation.
+- Network failure.
+- Retry behavior.
+- Data corruption risks.
+- Runtime validation.
+- Input validation.
+- SSRF protection.
+- File upload validation.
+- API key exposure.
+- Sensitive information in logs.
+- Browser storage security.
+- Dependency security.
+
+Jangan menganggap seluruh temuan adalah vulnerability. Bedakan antara:
+- Confirmed vulnerability.
+- Potential vulnerability.
+- Design concern.
+- Hardening opportunity.
+
+Apabila menemukan kemungkinan credential atau secret di repository, jangan menyalin atau menampilkan nilainya ke dokumen. Catat lokasi dan tindakan mitigasi yang disarankan.
+
+Utamakan keamanan data dan kompatibilitas data pengguna daripada sekadar perubahan kode yang terlihat bersih.
+
+---
+
+# 7. Testing and Verification Audit
+
+Bagian ini wajib dilakukan dengan serius.
+
+Aku tidak ingin proses perapihan justru menghilangkan kode penting, memutus alur fitur, merusak storage, atau menghasilkan bug yang baru ditemukan beberapa minggu kemudian.
+
+Karena itu, audit test harus memiliki dua tujuan:
+
+1. Mengetahui seberapa baik implementasi saat ini diuji.
+2. Merancang mekanisme pembuktian bahwa setiap refactoring nantinya aman.
+
+Periksa seluruh test yang benar-benar tersedia.
+
+Jangan mengasumsikan test ada hanya karena `package.json` memiliki script test.
+
+Periksa:
+- Apakah test script benar-benar berfungsi?
+- Apakah pola pencarian file test sesuai dengan file yang ada?
+- Apakah test berhasil dijalankan?
+- Apakah terdapat test yang gagal?
+- Apakah terdapat test yang tidak pernah dijalankan?
+- Apakah pengujian mencakup business logic penting?
+- Apakah terdapat integration test?
+- Apakah terdapat test untuk storage dan migration?
+- Apakah terdapat test untuk API contract?
+- Apakah terdapat test untuk AI orchestration dan provider failover?
+- Apakah terdapat test untuk UI workflow penting?
+
+Jalankan pemeriksaan yang aman dan tersedia, seperti:
+- Type checking.
+- Existing unit tests.
+- Integration tests.
+- Build production.
+- Pemeriksaan dependency.
+- Pemeriksaan konfigurasi.
+
+Catat perintah yang dijalankan, hasil aktual, error, dan keterbatasannya.
+
+Jangan menyatakan build atau test berhasil apabila belum benar-benar dijalankan.
+
+Jangan memperbaiki test yang gagal dengan mengubah source code pada tahap ini. Dokumentasikan terlebih dahulu.
+
+### Rancang Regression Safety Strategy
+
+Berdasarkan fitur yang benar-benar ada, tentukan alur pengguna yang harus dijadikan golden workflows.
+
+Contoh area yang perlu dipertimbangkan:
+- Aplikasi dapat melakukan bootstrap.
+- Data pengguna dapat dimuat kembali.
+- Data dapat disimpan dan dipulihkan.
+- Materi pembelajaran dapat dibuat dan dibuka.
+- Proses assessment berjalan.
+- Adaptive learning menghasilkan perilaku yang benar.
+- Knowledge graph tetap sinkron.
+- AI generation dapat berjalan.
+- Provider failover bekerja sesuai kontrak.
+- Streaming dapat dibatalkan dengan aman.
+- Pengaturan API dapat dipertahankan.
+- File dan materi dapat diproses sesuai fitur yang tersedia.
+
+Contoh di atas bukan daftar fitur yang boleh diasumsikan tersedia. Verifikasi dahulu pada implementasi.
+
+Untuk setiap workflow, dokumentasikan:
+- Kondisi awal.
+- Input.
+- Expected behavior.
+- Output yang diharapkan.
+- Data yang berubah.
+- Potensi titik kegagalan.
+- Jenis test yang paling sesuai.
+
+Buat rekomendasi test coverage berdasarkan risiko, bukan sekadar mengejar persentase coverage.
+
+---
+
+# 8. Audit Awal yang Harus Kamu Verifikasi Secara Independen
+
+Sebelumnya telah dilakukan pemeriksaan parsial terhadap beberapa modul dasar TheaLearn.
+
+Pemeriksaan tersebut menghasilkan hipotesis awal berikut:
+
+| Area | Hipotesis awal |
+|---|---|
+| `src/App.tsx` | Berpotensi menjadi pusat terlalu banyak tanggung jawab aplikasi. |
+| `src/services/coarenaService.ts` | Berpotensi mencampur banyak tanggung jawab AI orchestration dan generation. |
+| `server.ts` | Berpotensi mencampur bootstrap, middleware, provider proxy, quota, extraction, dan research. |
+| `src/types.ts` | Berpotensi menjadi shared type file yang terlalu besar. |
+| `src/utils/` | Beberapa file mungkin sebenarnya merupakan domain engine, bukan utility generik. |
+| `src/utils/storage.ts` | Berpotensi mencampur persistence, migration, hydration, cache, dan serialization. |
+| UI components | Sejumlah komponen besar mungkin memiliki terlalu banyak tanggung jawab. |
+| Build configuration | Ada indikasi konfigurasi asset handling khusus yang perlu diperiksa. |
+| TypeScript configuration | Ada beberapa konfigurasi yang perlu dievaluasi untuk maintainability. |
+| Dependencies | Penempatan beberapa package mungkin perlu ditinjau. |
+
+Beberapa file yang sebelumnya terlihat cukup besar antara lain:
+
+- `src/App.tsx`
+- `server.ts`
+- `src/services/coarenaService.ts`
+- `src/types.ts`
+- `src/utils/knowledgeGraph.ts`
+- `src/components/SmartStudyView.tsx`
+- `src/components/ApiKeyManagerModal.tsx`
+- `src/components/StudyGuideView.tsx`
+- `src/components/DeepResearchView.tsx`
+- `src/components/TestView.tsx`
+- `src/components/QuestionLearningContextDrawer.tsx`
+
+**PENTING: Semua hal di atas hanyalah hipotesis hasil audit parsial, bukan fakta final tentang keseluruhan repositori.**
+
+Tugasmu adalah memverifikasi setiap hipotesis.
+
+Kamu boleh:
+- Membenarkannya.
+- Memperbaikinya.
+- Memperluas temuannya.
+- Menolaknya.
+- Menemukan persoalan yang belum terdeteksi sebelumnya.
+
+Jangan memaksakan rekomendasi terdahulu apabila kode aktual menunjukkan hal yang berbeda.
+
+Aku justru ingin kamu menemukan blind spots yang belum berhasil ditemukan dalam audit sebelumnya.
+
+---
+
+# 9. Discover New Refactoring Opportunities
+
+Jangan membatasi audit pada daftar permasalahan di atas.
+
+Lakukan eksplorasi secara independen untuk menemukan peluang perbaikan lain yang mungkin lebih penting.
+
+Pertimbangkan pertanyaan berikut:
+
+- Apakah terdapat bagian yang seharusnya menjadi reusable infrastructure?
+- Apakah ada business logic yang tersebar di banyak file?
+- Apakah terdapat dependency yang seharusnya dibalik arahnya?
+- Apakah terdapat pola implementasi yang tidak konsisten?
+- Apakah ada fitur yang memiliki lifecycle sendiri tetapi belum memiliki boundary yang jelas?
+- Apakah beberapa fitur sebenarnya menggunakan mekanisme yang sama tetapi diimplementasikan berulang kali?
+- Apakah ada bagian yang terlalu abstrak sehingga justru menyulitkan pengembangan?
+- Apakah terdapat kode lama yang masih dibutuhkan untuk kompatibilitas?
+- Apakah ada proses yang perlu diubah menjadi lebih deterministic?
+- Apakah terdapat bottleneck performa?
+- Apakah ada peluang meningkatkan accessibility?
+- Apakah ada masalah pada observability dan debugging?
+- Apakah struktur dokumentasi teknis sudah cukup?
+- Apakah terdapat area yang belum memiliki ownership atau definisi tanggung jawab yang jelas?
+- Apakah ada bagian yang sebaiknya tidak disentuh karena sudah stabil dan tidak menimbulkan masalah?
+
+Jangan takut menghasilkan temuan di luar daftar audit.
+
+Audit yang baik bukanlah audit yang paling banyak menemukan file besar. Audit yang baik adalah audit yang mampu mengidentifikasi risiko dan akar masalah yang benar-benar memengaruhi maintainability.
+
+---
+
+# 10. Refactoring Strategy: Rancang, Jangan Eksekusi
+
+Setelah seluruh pemeriksaan selesai, buat rancangan perapihan yang realistis.
+
+Rancangan harus mencakup:
+
+### A. Target architecture
+
+Usulkan arsitektur target yang paling sesuai dengan kondisi TheaLearn.
+
+Berikan:
+- Struktur direktori yang direkomendasikan.
+- Batas domain dan modul.
+- Tanggung jawab setiap modul.
+- Dependency direction.
+- Public interfaces.
+- Data flow.
+- UI-to-domain flow.
+- Frontend-backend interaction.
+- Persistence boundaries.
+- AI integration boundaries.
+
+Sertakan diagram arsitektur menggunakan Mermaid apabila membantu menjelaskan hubungan antarbagian.
+
+Jangan membuat struktur folder yang besar hanya demi terlihat profesional.
+
+### B. File-level migration mapping
+
+Buat pemetaan dari struktur sekarang menuju struktur yang direkomendasikan.
+
+Untuk setiap file penting, tentukan:
+- Lokasi saat ini.
+- Tanggung jawab aktual.
+- Masalah yang ditemukan.
+- Rekomendasi tindakan.
+- Lokasi target.
+- Ketergantungan yang harus disesuaikan.
+- Test yang diperlukan.
+- Risiko migrasi.
+
+Gunakan kategori tindakan berikut:
+
+- Keep: tetap dipertahankan.
+- Split: dipisah berdasarkan tanggung jawab.
+- Merge: digabung karena memiliki kohesi yang kuat.
+- Move: dipindahkan.
+- Rename: diganti nama.
+- Replace: diganti implementasinya.
+- Deprecate: dipensiunkan secara bertahap.
+- Investigate: perlu pemeriksaan tambahan.
+- Delete candidate: calon penghapusan yang masih harus dibuktikan aman.
+
+Kategori `Delete candidate` tidak berarti kode tersebut boleh langsung dihapus.
+
+### C. Phased migration roadmap
+
+Susun tahapan refactoring berdasarkan dependensi dan risiko.
+
+Untuk setiap fase, berikan:
+- Tujuan.
+- Scope file/modul.
+- Prasyarat.
+- Perubahan yang diperbolehkan.
+- Perubahan yang dilarang.
+- Dependency yang terdampak.
+- Test wajib.
+- Acceptance criteria.
+- Rollback strategy.
+- Risiko residual.
+
+Utamakan pendekatan incremental refactoring atau strangler migration jika sesuai.
+
+Hindari big-bang rewrite.
+
+### D. Priority framework
+
+Kelompokkan setiap temuan berdasarkan:
+
+- Severity: Critical, High, Medium, Low.
+- Maintainability impact.
+- Regression risk.
+- Implementation effort.
+- Long-term benefit.
+- Confidence level.
+
+Bedakan masalah yang harus ditangani sekarang dari masalah yang hanya merupakan peluang peningkatan.
+
+---
+
+# 11. Non-Negotiable Preservation Rules
+
+Rencana refactoring harus memiliki aturan perlindungan yang eksplisit.
+
+Sebelum perubahan dilakukan pada tahap selanjutnya, hal-hal berikut harus dipertahankan kecuali terdapat alasan teknis yang kuat, pengujian memadai, dan strategi migrasi yang jelas:
+
+1. Seluruh fitur yang saat ini berfungsi.
+2. Business rules.
+3. Formula dan algoritma learning.
+4. Adaptive learning behavior.
+5. Assessment logic.
+6. Data structure yang telah digunakan pengguna.
+7. Storage keys dan data compatibility.
+8. API contracts.
+9. Request/response formats.
+10. Streaming contracts.
+11. Provider behavior.
+12. Error handling behavior.
+13. User preferences.
+14. Import/export compatibility.
+15. Existing navigation and user workflows.
+
+Jangan menyamakan perubahan internal dengan perubahan perilaku eksternal.
+
+Refactoring yang baik dapat mengubah struktur internal tanpa mengubah hasil yang diterima pengguna.
+
+Bila memang diperlukan perubahan perilaku, tandai sebagai perubahan produk atau perubahan kontrak, bukan menyebutnya sebagai refactoring biasa.
+
+---
+
+# 12. Deliverable: Buat Technical Audit Paper di Folder `Doc`
+
+Setelah pemeriksaan selesai, buat dokumen utama:
+
+`Doc/THEALEARN_COMPREHENSIVE_REPOSITORY_AUDIT.md`
+
+Dokumen tersebut harus ditulis dalam bahasa Indonesia teknis yang jelas, profesional, dan dapat dipahami oleh developer.
+
+Jangan membuat dokumen singkat yang hanya berisi daftar saran umum.
+
+Dokumen harus menjadi hasil audit yang dapat digunakan sebagai dasar pengambilan keputusan teknis dan prompt implementasi tahap berikutnya.
+
+Gunakan struktur berikut:
+
+## 1. Executive Summary
+Gambaran kondisi repositori, kualitas arsitektur, masalah paling penting, serta rekomendasi utama.
+
+## 2. Audit Methodology
+Metode pemeriksaan, tools yang digunakan, ruang lingkup, dan keterbatasan.
+
+## 3. Repository Inventory
+Inventaris direktori, file, konfigurasi, dependencies, serta status pemeriksaan.
+
+## 4. Current Architecture Assessment
+Gambaran arsitektur aktual dan diagram hubungan antarbagian.
+
+## 5. Module-by-Module Analysis
+Analisis tanggung jawab, coupling, cohesion, dependency, dan masalah setiap modul.
+
+## 6. Technical Debt Register
+Daftar temuan teknis dengan bukti, lokasi, dampak, severity, confidence, dan rekomendasi.
+
+## 7. Data and Persistence Integrity
+Analisis seluruh jalur data, storage, migration, backup, dan risiko kehilangan data.
+
+## 8. AI and Backend Architecture
+Analisis AI orchestration, provider management, backend, API contracts, streaming, dan error handling.
+
+## 9. Frontend and UI Architecture
+Analisis UI composition, component responsibilities, state management, dan interaksi antarfitur.
+
+## 10. Dependency and Tooling Audit
+Evaluasi dependencies, build system, TypeScript, scripts, dan konfigurasi.
+
+## 11. Reliability, Security, and Performance
+Temuan dan rekomendasi berdasarkan kode aktual.
+
+## 12. Existing Test and Verification Assessment
+Hasil eksekusi test, build, typecheck, keterbatasan test saat ini, dan area yang belum teruji.
+
+## 13. Recommended Target Architecture
+Arsitektur target beserta diagram dan alasan pemilihannya.
+
+## 14. Proposed Directory Structure
+Struktur folder baru yang direkomendasikan beserta tanggung jawabnya.
+
+## 15. File-Level Migration Mapping
+Pemetaan file lama ke tindakan dan lokasi target.
+
+## 16. Phased Refactoring Roadmap
+Urutan pekerjaan yang aman, dependensi, acceptance criteria, dan rollback plan.
+
+## 17. Regression Prevention Strategy
+Test strategy, golden workflows, data integrity checks, dan verifikasi setelah setiap fase.
+
+## 18. Risks, Unknowns, and Unverified Areas
+Semua hal yang belum dapat dipastikan. Jangan menyembunyikan ketidakpastian.
+
+## 19. Final Architecture Recommendation
+Keputusan arsitektur yang direkomendasikan, alternatif yang ditolak, dan alasannya.
+
+## 20. Next-Step Implementation Brief
+Ringkasan yang dapat digunakan untuk menyusun prompt implementasi tahap kedua.
+
+---
+
+# 13. Quality Standard: Bukti Lebih Penting daripada Keyakinan
+
+Setiap temuan penting harus memiliki bukti yang dapat diverifikasi.
+
+Sertakan:
+- Path file.
+- Nama function, class, interface, atau komponen terkait.
+- Nomor baris apabila tersedia.
+- Hubungan dependensi yang relevan.
+- Dampak nyata.
+- Alasan mengapa tindakan tertentu direkomendasikan.
+
+Bedakan dengan jelas:
+
+**FACT:** Hal yang benar-benar ditemukan pada kode.
+
+**INFERENCE:** Kesimpulan teknis berdasarkan beberapa bukti.
+
+**RISK:** Potensi masalah yang perlu diperhatikan.
+
+**RECOMMENDATION:** Tindakan yang disarankan.
+
+**UNVERIFIED:** Hal yang belum dapat dipastikan.
+
+Jangan:
+- Mengarang hasil test.
+- Mengarang jumlah file.
+- Mengarang dependency.
+- Mengarang hubungan antar-modul.
+- Menyimpulkan kode tidak digunakan tanpa memeriksa jalur penggunaannya.
+- Mengklaim seluruh kode sudah diperiksa jika belum.
+- Menulis rekomendasi abstrak tanpa menunjuk bagian kode yang relevan.
+
+Apabila terdapat keterbatasan environment, keterbatasan akses, atau keterbatasan waktu pemrosesan, ungkapkan secara eksplisit.
+
+Lebih baik mengatakan bahwa suatu bagian belum diperiksa daripada memberikan kesimpulan yang salah.
+
+---
+
+# 14. Final Self-Review Before Completing
+
+Sebelum menyelesaikan tugas, lakukan evaluasi mandiri terhadap kualitas audit yang telah kamu hasilkan.
+
+Tanyakan kepada dirimu sendiri:
+
+1. Apakah aku benar-benar memeriksa keseluruhan source code, bukan hanya file entrypoint dan beberapa file besar?
+2. Apakah aku telah memahami alur utama aplikasi dari awal hingga akhir?
+3. Apakah aku memahami bagaimana data pengguna disimpan dan dipulihkan?
+4. Apakah aku telah mengidentifikasi hubungan antar-modul?
+5. Apakah aku telah memeriksa seluruh test yang tersedia?
+6. Apakah rekomendasiku berdasarkan masalah aktual atau sekadar preferensi arsitektur?
+7. Apakah ada kode penting yang berpotensi salah dikategorikan sebagai dead code?
+8. Apakah target architecture terlalu kompleks untuk aplikasi personal?
+9. Apakah roadmap refactoring dapat dilaksanakan secara bertahap?
+10. Apakah setiap perubahan nantinya dapat diverifikasi dan dibatalkan?
+11. Apakah terdapat bagian yang belum dipahami tetapi belum diungkapkan?
+12. Apakah dokumen ini cukup kuat untuk menjadi landasan refactoring tanpa bergantung pada asumsi yang belum teruji?
+
+Kemudian tambahkan bagian **Audit Confidence and Coverage Statement** di akhir dokumen.
+
+Bagian tersebut wajib menyebutkan:
+- Perkiraan cakupan file yang diperiksa.
+- Area yang diperiksa secara mendalam.
+- Area yang diperiksa sebagian.
+- Area yang tidak diperiksa.
+- Test yang berhasil dijalankan.
+- Test yang gagal atau tidak dapat dijalankan.
+- Tingkat keyakinan atas rekomendasi arsitektur.
+- Risiko yang masih belum diketahui.
+
+Jangan memberikan nilai coverage 100% kecuali memang didukung oleh inventaris dan pemeriksaan yang memadai.
+
+---
+
+# 15. Final Instruction
+
+Lakukan pekerjaan ini secara sistematis dan independen.
+
+Jangan terjebak untuk langsung membuat struktur folder baru. Jangan menganggap semakin banyak file berarti semakin baik. Jangan menganggap semakin sedikit baris kode berarti semakin bersih.
+
+Tujuan kita adalah menghasilkan TheaLearn yang:
+
+- Mudah dipahami.
+- Mudah dipelihara.
+- Memiliki batas tanggung jawab yang jelas.
+- Meminimalkan coupling yang tidak perlu.
+- Tetap mempertahankan kemampuan yang sudah ada.
+- Memiliki penyimpanan data yang aman.
+- Memiliki test yang dapat mendeteksi regresi.
+- Mudah dikembangkan tanpa menimbulkan kompleksitas baru.
+- Memiliki arsitektur yang sesuai dengan kebutuhan aplikasi personal.
+
+**Kerapihan bukan sekadar memindahkan kode ke folder yang berbeda. Kerapihan adalah membuat sistem lebih mudah dipahami, diprediksi, diuji, dan dikembangkan tanpa merusak perilaku yang telah ada.**
+
+Pada tahap pertama ini, jangan implementasikan refactoring.
+
+Hasil akhir yang diminta adalah dokumen audit menyeluruh di:
+
+`Doc/THEALEARN_COMPREHENSIVE_REPOSITORY_AUDIT.md`
+
+Setelah dokumen selesai, berikan ringkasan singkat mengenai:
+1. Apa saja area yang berhasil diperiksa.
+2. Temuan arsitektur paling penting.
+3. Rekomendasi struktur dan strategi refactoring.
+4. Keterbatasan audit yang masih tersisa.
+5. Lokasi dokumen yang telah dibuat.
+
+**Berhenti setelah menghasilkan dokumen dan ringkasan. Tunggu instruksi berikutnya sebelum mengubah source code aplikasi.**

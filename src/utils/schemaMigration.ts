@@ -19,21 +19,9 @@ import { isValidErrorCategory } from './learningDiagnosis';
 import { classifyAndMigrateLegacyEvidence } from './learningEvidence';
 import { rebuildRetentionStatesFromEvidence } from './knowledgeRetention';
 import { computeAllConceptMastery } from './masteryAnalytics';
+import { VALID_SUBJECT_FOCUSES } from '../constants/subjectFocuses';
 
 export const CURRENT_STUDY_SET_SCHEMA_VERSION = 3;
-
-const VALID_SUBJECT_FOCUSES = new Set<SubjectFocus>([
-  'general',
-  'chemistry',
-  'english',
-  'mathematics',
-  'physics',
-  'biology',
-  'indonesian',
-  'history',
-  'economics',
-  'upcoming',
-]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);

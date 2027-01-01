@@ -5,12 +5,12 @@ import {
   extractNormalizedUsage,
   getPacificDateKey,
   getPacificQuotaWindowInfo,
-} from '../src/utils/geminiQuotaTime.ts';
+} from '../shared/geminiQuotaTime.ts';
 import {
   GEMINI_MODEL_QUOTAS,
   normalizeGeminiCoreModel,
   normalizeProjectId,
-} from '../src/utils/geminiSmartRouter.ts';
+} from '../shared/geminiSmartRouter.ts';
 
 export type LedgerLeaseState = 'reserved' | 'dispatched' | 'released' | 'uncertain' | 'settled';
 export type QuotaPolicyProvenance =

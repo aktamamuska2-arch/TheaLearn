@@ -1,5 +1,7 @@
 # THEALEARN — ARCHITECTURE BASELINE REPORT
 
+> **HISTORICAL SNAPSHOT (2026-12-18):** Dokumen ini dipertahankan sebagai arsip baseline historis P0–P1 (`v1.7`, 15 file test / 154 test). Angka file, baris, dan status temuan tidak lagi mencerminkan kondisi repositori terkini. Untuk audit dan blueprint refactoring aktif, rujuk `Doc/THEALEARN_COMPREHENSIVE_REPOSITORY_AUDIT.md`.
+
 **Audit Date:** 2026-12-18  
 **Baseline Release:** P0 + P1 (`v1.7` — Learning Recovery System)  
 **Git Metadata:** **Tidak tersedia** — workspace sandbox ini tidak memiliki direktori `.git` (`git status` mengembalikan `fatal: not a git repository`). Semua inspeksi dilakukan langsung terhadap working tree aktual.  

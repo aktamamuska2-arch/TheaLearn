@@ -1,5 +1,5 @@
 import * as fflate from 'fflate';
-import { FlashcardItem, LikertLevel, MistakeRecord, QuestionItem, StudySet, SubjectFocus } from '../types';
+import { FlashcardItem, LikertLevel, MistakeRecord, QuestionItem, StudySet } from '../types';
 import { getDefaultIndicatorsForLikert } from '../constants/variability';
 import { normalizeAuditSummary } from './questionAudit';
 import {
@@ -10,6 +10,7 @@ import {
 import { buildDocumentHierarchy, saveDocumentHierarchy } from './documentHierarchy';
 import { isSafeZipEntryPath } from './safeUrl';
 import { migrateStudySetSchema } from './schemaMigration';
+import { isValidSubjectFocus } from '../constants/subjectFocuses';
 
 interface ZipBinaryManifestEntry {
   materialId: string;
@@ -240,6 +241,96 @@ export async function exportStudySetZip(
 const MAX_ZIP_FILE_BYTES = 200 * 1024 * 1024;
 const MAX_ZIP_UNCOMPRESSED_BYTES = 250 * 1024 * 1024;
 const MAX_STUDYSET_MANIFEST_BYTES = 25 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 500;
+
+/**
+ * Safely unpacks a ZIP archive using streaming decompression so actual
+ * uncompressed byte sizes (not spoofable ZIP header `originalSize` fields)
+ * and entry counts are strictly enforced before allocating memory.
+ */
+function unpackZipSafely(rawBytes: Uint8Array): Record<string, Uint8Array> {
+  const files: Record<string, Uint8Array> = {};
+  let entryCount = 0;
+  let totalActualBytes = 0;
+  let fatalError: Error | null = null;
+
+  const unzipper = new fflate.Unzip((file) => {
+    if (fatalError) return;
+    entryCount += 1;
+    if (entryCount > MAX_ZIP_ENTRIES) {
+      fatalError = new Error(`Jumlah berkas di dalam arsip ZIP melebihi batas maksimum ${MAX_ZIP_ENTRIES}.`);
+      return;
+    }
+    if (!isSafeZipEntryPath(file.name)) {
+      fatalError = new Error(`Jalur berkas di dalam arsip ZIP tidak aman: ${file.name}`);
+      return;
+    }
+    const headerSize =
+      typeof file.originalSize === 'number' && file.originalSize > 0 ? file.originalSize : 0;
+    if (file.name === 'studyset.json' && headerSize > MAX_STUDYSET_MANIFEST_BYTES) {
+      fatalError = new Error('Ukuran studyset.json di dalam arsip ZIP melebihi batas 25 MB.');
+      return;
+    }
+    if (totalActualBytes + headerSize > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      fatalError = new Error('Total ukuran ekstrak arsip ZIP melebihi batas maksimum 250 MB.');
+      return;
+    }
+
+    const isManifest = file.name === 'studyset.json';
+    const chunks: Uint8Array[] = [];
+    let fileActualBytes = 0;
+
+    file.ondata = (err, data, final) => {
+      if (fatalError) return;
+      if (err) {
+        fatalError = err;
+        return;
+      }
+      if (data && data.byteLength > 0) {
+        fileActualBytes += data.byteLength;
+        totalActualBytes += data.byteLength;
+        if (isManifest && fileActualBytes > MAX_STUDYSET_MANIFEST_BYTES) {
+          fatalError = new Error('Ukuran aktual studyset.json di dalam arsip ZIP melebihi batas 25 MB.');
+          return;
+        }
+        if (totalActualBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+          fatalError = new Error('Total ukuran aktual ekstrak arsip ZIP melebihi batas maksimum 250 MB.');
+          return;
+        }
+        chunks.push(new Uint8Array(data));
+      }
+      if (final) {
+        const merged = new Uint8Array(fileActualBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        files[file.name] = merged;
+      }
+    };
+
+    file.start();
+  });
+  unzipper.register(fflate.UnzipInflate);
+
+  // Feed in 256 KB slices so decompression bombs trip limits immediately
+  const FEED_CHUNK = 256 * 1024;
+  for (let offset = 0; offset < rawBytes.byteLength; offset += FEED_CHUNK) {
+    const end = Math.min(offset + FEED_CHUNK, rawBytes.byteLength);
+    unzipper.push(rawBytes.subarray(offset, end), end >= rawBytes.byteLength);
+    if (fatalError) {
+      throw fatalError;
+    }
+  }
+  if (rawBytes.byteLength === 0) {
+    unzipper.push(new Uint8Array(0), true);
+  }
+  if (fatalError) {
+    throw fatalError;
+  }
+  return files;
+}
 
 export async function importStudySetZip(
   file: File,
@@ -250,23 +341,7 @@ export async function importStudySetZip(
   }
   onProgress?.('Membuka arsip ZIP...');
   const buffer = await file.arrayBuffer();
-  let totalOriginalSize = 0;
-  const unzipped = fflate.unzipSync(new Uint8Array(buffer), {
-    filter: (info) => {
-      if (!isSafeZipEntryPath(info.name)) {
-        throw new Error(`Jalur berkas di dalam arsip ZIP tidak aman: ${info.name}`);
-      }
-      const entrySize = typeof info.originalSize === 'number' && info.originalSize > 0 ? info.originalSize : 0;
-      if (info.name === 'studyset.json' && entrySize > MAX_STUDYSET_MANIFEST_BYTES) {
-        throw new Error('Ukuran studyset.json di dalam arsip ZIP melebihi batas 25 MB.');
-      }
-      totalOriginalSize += entrySize;
-      if (totalOriginalSize > MAX_ZIP_UNCOMPRESSED_BYTES) {
-        throw new Error('Total ukuran ekstrak arsip ZIP melebihi batas maksimum 250 MB.');
-      }
-      return true;
-    },
-  });
+  const unzipped = unpackZipSafely(new Uint8Array(buffer));
 
   const manifestBytes = unzipped['studyset.json'];
   if (!manifestBytes) {
@@ -359,22 +434,12 @@ export function parseImportedStudySetJson(rawJson: string): StudySet {
       candidate.explanationLanguage === 'id' || candidate.explanationLanguage === 'en' || candidate.explanationLanguage === 'auto'
         ? candidate.explanationLanguage
         : 'auto',
-    subjectFocus: (
-      [
-        'general',
-        'chemistry',
-        'english',
-        'mathematics',
-        'physics',
-        'biology',
-        'indonesian',
-        'history',
-        'economics',
-        'upcoming',
-      ] as SubjectFocus[]
-    ).includes(candidate.subjectFocus as SubjectFocus)
-      ? (candidate.subjectFocus as SubjectFocus)
+    subjectFocus: isValidSubjectFocus(candidate.subjectFocus)
+      ? candidate.subjectFocus
       : 'general',
+    ...(typeof candidate.customSubjectLabel === 'string' && candidate.customSubjectLabel.trim()
+      ? { customSubjectLabel: candidate.customSubjectLabel.trim().slice(0, 120) }
+      : {}),
     materials: Array.isArray(candidate.materials) ? candidate.materials : [],
     questions: Array.isArray(candidate.questions)
       ? (candidate.questions as QuestionItem[]).map((q) =>

@@ -14,7 +14,7 @@ import {
   PdfScanSession,
   scanPdfWithTransparency,
 } from '../utils/pdfVisionScanner';
-import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
+import { extractYouTubeTranscriptApi } from '../infrastructure/api/apiClient';
 import {
   cloneMaterialBinary,
   saveMaterialBinary,
@@ -399,28 +399,11 @@ export const ProvideMaterialsModal: React.FC<ProvideMaterialsModalProps> = ({
     setIsProcessing(true);
 
     try {
-      const res = await fetch('/api/extract/youtube', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: youtubeUrl.trim() }),
-      });
-      const parsed = await parseJsonResponseSafe<{
-        error?: string;
-        transcriptAvailable?: boolean;
-        extractedText?: string;
-        title?: string;
-        canonicalUrl?: string;
-        charCount?: number;
-      }>(res);
-
-      if (parsed.isHtml) {
-        throw new Error(formatHtmlBackendError('/api/extract/youtube', parsed.status));
+      const result = await extractYouTubeTranscriptApi(youtubeUrl.trim());
+      if (!result.ok || !result.data) {
+        throw new Error(result.error || `Gagal mengambil video YouTube (HTTP ${result.status})`);
       }
-
-      const data = parsed.data;
-      if (!parsed.ok || !data) {
-        throw new Error(data?.error || `Gagal mengambil video YouTube (HTTP ${res.status})`);
-      }
+      const data = result.data;
 
       if (!data.transcriptAvailable || !data.extractedText) {
         setErrorMsg(

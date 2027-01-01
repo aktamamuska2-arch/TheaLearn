@@ -9,7 +9,11 @@ import {
   UiLanguage,
 } from '../types';
 import { SIX_AGENT_ROLES, DEFAULT_SLOT_MODEL_OVERRIDES } from '../constants/agentRoles';
-import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
+import {
+  fetchProviderModelsProbe,
+  fetchProviderStatus,
+  sendProviderChatPing,
+} from '../infrastructure/api/apiClient';
 import {
   applyExtractedKeysToSlots,
   extractApiKeysFromText,
@@ -217,18 +221,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     let cancelled = false;
-    fetch('/api/providers/status')
-      .then((r) => (r.ok ? r.json() : null))
+    void fetchProviderStatus()
       .then((data) => {
         if (!cancelled) {
           setServerGroqConfigured(Boolean(data?.groq?.serverKeyConfigured));
           setServerGeminiConfigured(Boolean(data?.gemini?.serverKeyConfigured));
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setServerGroqConfigured(false);
-          setServerGeminiConfigured(false);
         }
       });
     return () => {
@@ -480,51 +477,38 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       const safeProject = normalizeProjectId(slot.projectId);
       if (safeProject) headers['x-project-id'] = safeProject;
     }
-    const res = await fetch('/api/ai/models', { headers });
-    const parsed = await parseJsonResponseSafe<{
-      error?: { message?: string };
-      data?: unknown;
-      availableIds?: string[];
-    }>(res);
-    if (parsed.isHtml) {
-      return { ok: false, status: parsed.status, error: formatHtmlBackendError('/api/ai/models', parsed.status) };
-    }
-    if (parsed.ok && parsed.data) {
-      if (provider === 'gemini' && Array.isArray(parsed.data?.availableIds) && parsed.data.availableIds.length > 0) {
-        setProjectModelCapabilities(slot, parsed.data.availableIds);
+    const probe = await fetchProviderModelsProbe(headers);
+    if (probe.ok && probe.data) {
+      if (provider === 'gemini' && Array.isArray(probe.data?.availableIds) && probe.data.availableIds.length > 0) {
+        setProjectModelCapabilities(slot, probe.data.availableIds);
       }
-      return { ok: true, status: res.status };
+      return { ok: true, status: probe.status };
+    }
+    if (probe.error?.includes('HTML')) {
+      return { ok: false, status: probe.status, error: probe.error };
     }
 
     // Some custom OpenAI/Anthropic-compatible gateways omit GET /models (404/405); verify with a tiny chat ping if a model is configured
     const modelToPing = (slot.customModel || slotModelOverrides[slot.slotIndex] || '').trim();
-    if (provider === 'custom' && (res.status === 404 || res.status === 405) && modelToPing) {
-      const pingRes = await fetch('/api/ai/chat', {
-        method: 'POST',
-        headers: buildProviderRequestHeaders(slot, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          model: modelToPing,
-          messages: [{ role: 'user', content: 'Reply OK' }],
-          max_tokens: 128,
-          reasoning_mode: 'disabled',
-          temperature: 0,
-        }),
-      });
-      const pingParsed = await parseJsonResponseSafe<{ error?: { message?: string } }>(pingRes);
-      if (pingParsed.ok && !pingParsed.isHtml) {
-        return { ok: true, status: pingRes.status, viaChatPing: true };
+    if (provider === 'custom' && (probe.status === 404 || probe.status === 405) && modelToPing) {
+      const ping = await sendProviderChatPing(
+        buildProviderRequestHeaders(slot, { 'Content-Type': 'application/json' }),
+        modelToPing
+      );
+      if (ping.ok) {
+        return { ok: true, status: ping.status, viaChatPing: true };
       }
       return {
         ok: false,
-        status: pingRes.status,
-        error: pingParsed.data?.error?.message || `HTTP ${pingRes.status}`,
+        status: ping.status,
+        error: ping.error || `HTTP ${ping.status}`,
       };
     }
 
     return {
       ok: false,
-      status: res.status,
-      error: parsed.data?.error?.message || `HTTP ${res.status}`,
+      status: probe.status,
+      error: probe.error || `HTTP ${probe.status}`,
     };
   };
 
