@@ -29,14 +29,40 @@ export interface StorageErrorEvent {
   occurredAt: number;
 }
 
+export type StorageRecoveryStatus =
+  | 'normal'
+  | 'read_failed'
+  | 'write_failed'
+  | 'recovering'
+  | 'conflict'
+  | 'recovered'
+  | 'recovery_failed';
+
 export interface StorageRecoveryState {
+  status: StorageRecoveryStatus;
   idbReadFailedKeys: string[];
+  idbWriteFailedKeys: string[];
+  dirtyKeys: string[];
   studySetsReadFailed: boolean;
   studySetsUsingFallbackPreview: boolean;
   writesBlockedForKeys: string[];
+  hasUnsavedChanges: boolean;
+  isRecovering: boolean;
+  conflictDetected: boolean;
+  inMemoryStudySetCount: number;
+  persistedStudySetCount: number;
+  lastErrorCode: StorageErrorEvent['code'] | null;
+  lastErrorMessage: string | null;
+}
+
+export interface StorageFlushResult {
+  ok: boolean;
+  failedKeys: string[];
+  error?: StorageErrorEvent;
 }
 
 const storageErrorListeners = new Set<(event: StorageErrorEvent) => void>();
+const storageRecoveryListeners = new Set<(state: StorageRecoveryState) => void>();
 let lastStorageError: StorageErrorEvent | null = null;
 let lastMigrationReports: StudySetMigrationReport[] = [];
 
@@ -127,11 +153,18 @@ function openAppStoreDb(): Promise<IDBDatabase> {
   });
 }
 
-const idbWriteQueues: Map<string, Promise<void>> = new Map();
+const idbWriteQueues: Map<string, Promise<StorageFlushResult>> = new Map();
 const idbPendingPayloads: Map<string, unknown> = new Map();
 const idbDebounceTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
 const idbReadFailedKeys: Set<string> = new Set();
+const idbWriteFailedKeys: Set<string> = new Set();
+const dirtyUnsavedKeys: Set<string> = new Set();
 let studySetsUsingFallbackPreview = false;
+let isRecoveringStorage = false;
+let lastRetryFailed = false;
+let recoveryJustSucceeded = false;
+let pendingConflictStudySets: StudySet[] | null = null;
+let inFlightRetryPromise: Promise<StorageRecoveryState> | null = null;
 
 const IDB_WRITE_DEBOUNCE_MS = 120;
 
@@ -139,17 +172,69 @@ export function hasStudySetsReadError(): boolean {
   return idbReadFailedKeys.has(KEYS.STUDY_SETS);
 }
 
+function computeRecoveryStatus(): StorageRecoveryStatus {
+  if (isRecoveringStorage) return 'recovering';
+  if (pendingConflictStudySets !== null) return 'conflict';
+  if (lastRetryFailed && idbReadFailedKeys.size > 0) return 'recovery_failed';
+  if (idbReadFailedKeys.size > 0) return 'read_failed';
+  if (idbWriteFailedKeys.size > 0) return 'write_failed';
+  if (recoveryJustSucceeded) return 'recovered';
+  return 'normal';
+}
+
 export function getStorageRecoveryState(): StorageRecoveryState {
   const failed = Array.from(idbReadFailedKeys);
+  const writeFailed = Array.from(idbWriteFailedKeys);
+  const dirty = Array.from(dirtyUnsavedKeys);
   return {
+    status: computeRecoveryStatus(),
     idbReadFailedKeys: failed,
+    idbWriteFailedKeys: writeFailed,
+    dirtyKeys: dirty,
     studySetsReadFailed: idbReadFailedKeys.has(KEYS.STUDY_SETS),
     studySetsUsingFallbackPreview,
     writesBlockedForKeys: failed,
+    hasUnsavedChanges: dirty.length > 0 || writeFailed.length > 0,
+    isRecovering: isRecoveringStorage,
+    conflictDetected: pendingConflictStudySets !== null,
+    inMemoryStudySetCount: cachedStudySets?.length ?? 0,
+    persistedStudySetCount: pendingConflictStudySets?.length ?? 0,
+    lastErrorCode: lastStorageError?.code ?? null,
+    lastErrorMessage: lastStorageError?.message ?? null,
   };
 }
 
-async function writeCompressedIdbNow(key: string, data: unknown): Promise<void> {
+function notifyRecoveryListeners(): void {
+  const snapshot = getStorageRecoveryState();
+  storageRecoveryListeners.forEach((cb) => {
+    try {
+      cb(snapshot);
+    } catch {
+      // Never break storage operations due to listener errors
+    }
+  });
+}
+
+export function onStorageRecoveryStateChange(
+  cb: (state: StorageRecoveryState) => void
+): () => void {
+  storageRecoveryListeners.add(cb);
+  return () => {
+    storageRecoveryListeners.delete(cb);
+  };
+}
+
+export function dismissRecoverySuccessBanner(): void {
+  if (recoveryJustSucceeded) {
+    recoveryJustSucceeded = false;
+    notifyRecoveryListeners();
+  }
+}
+
+async function writeCompressedIdbNow(
+  key: string,
+  data: unknown
+): Promise<{ ok: boolean; error?: StorageErrorEvent }> {
   try {
     const compressed = await compressGzip(data);
     const db = await openAppStoreDb();
@@ -172,35 +257,66 @@ async function writeCompressedIdbNow(key: string, data: unknown): Promise<void> 
       tx.onerror = () => done(() => reject(tx.error || new Error('IndexedDB transaction error')));
       tx.onabort = () => done(() => reject(tx.error || new Error('IndexedDB transaction aborted')));
     });
+    const hadWriteFailure = idbWriteFailedKeys.delete(key);
+    dirtyUnsavedKeys.delete(key);
+    if (hadWriteFailure) {
+      if (idbWriteFailedKeys.size === 0 && idbReadFailedKeys.size === 0) {
+        lastStorageError = null;
+      }
+      notifyRecoveryListeners();
+    }
+    return { ok: true };
   } catch (err) {
     console.warn(`Gagal menulis compressed IndexedDB untuk ${key}:`, err);
-    emitStorageError({
+    const event: StorageErrorEvent = {
       code: isQuotaExceededError(err) ? 'quota_exceeded' : 'idb_write_failed',
       key,
       message: err instanceof Error ? err.message : 'Gagal menulis data ke IndexedDB.',
       occurredAt: Date.now(),
-    });
+    };
+    idbWriteFailedKeys.add(key);
+    dirtyUnsavedKeys.add(key);
+    recoveryJustSucceeded = false;
+    emitStorageError(event);
+    notifyRecoveryListeners();
+    return { ok: false, error: event };
   }
 }
 
-function enqueueIdbWriteNow(key: string): Promise<void> {
+function enqueueIdbWriteNow(key: string): Promise<StorageFlushResult> {
   if (idbReadFailedKeys.has(key)) {
     idbPendingPayloads.delete(key);
-    return Promise.resolve();
+    return Promise.resolve({
+      ok: false,
+      failedKeys: [key],
+      error: lastStorageError ?? undefined,
+    });
   }
-  const prev = idbWriteQueues.get(key) ?? Promise.resolve();
-  const next = prev
-    .catch(() => undefined)
+  const prev = idbWriteQueues.get(key) ?? Promise.resolve<StorageFlushResult>({ ok: true, failedKeys: [] });
+  const next: Promise<StorageFlushResult> = prev
+    .catch(() => ({ ok: false, failedKeys: [key] }))
     .then(async () => {
+      const failedKeys = new Set<string>();
+      let lastErr: StorageErrorEvent | undefined;
       while (idbPendingPayloads.has(key)) {
         if (idbReadFailedKeys.has(key)) {
           idbPendingPayloads.delete(key);
-          return;
+          failedKeys.add(key);
+          return { ok: false, failedKeys: Array.from(failedKeys), error: lastStorageError ?? undefined };
         }
         const latest = idbPendingPayloads.get(key);
         idbPendingPayloads.delete(key);
-        await writeCompressedIdbNow(key, latest);
+        const res = await writeCompressedIdbNow(key, latest);
+        if (!res.ok) {
+          failedKeys.add(key);
+          lastErr = res.error;
+        }
       }
+      return {
+        ok: failedKeys.size === 0,
+        failedKeys: Array.from(failedKeys),
+        ...(lastErr ? { error: lastErr } : {}),
+      };
     });
   const tracked = next.finally(() => {
     if (idbWriteQueues.get(key) === tracked) {
@@ -215,16 +331,19 @@ function writeCompressedIdb(
   key: string,
   data: unknown,
   options?: { immediate?: boolean }
-): Promise<void> {
+): Promise<StorageFlushResult> {
   if (idbReadFailedKeys.has(key)) {
-    emitStorageError({
+    dirtyUnsavedKeys.add(key);
+    const event: StorageErrorEvent = {
       code: 'idb_read_failed',
       key,
       message:
         'Penulisan otomatis ke IndexedDB ditahan sementara karena pembacaan awal gagal agar data asli tidak tertimpa.',
       occurredAt: Date.now(),
-    });
-    return Promise.resolve();
+    };
+    emitStorageError(event);
+    notifyRecoveryListeners();
+    return Promise.resolve({ ok: false, failedKeys: [key], error: event });
   }
 
   idbPendingPayloads.set(key, data);
@@ -243,10 +362,10 @@ function writeCompressedIdb(
     void enqueueIdbWriteNow(key);
   }, IDB_WRITE_DEBOUNCE_MS);
   idbDebounceTimers.set(key, timer);
-  return idbWriteQueues.get(key) ?? Promise.resolve();
+  return idbWriteQueues.get(key) ?? Promise.resolve({ ok: true, failedKeys: [] });
 }
 
-export async function flushPendingStorageWrites(): Promise<void> {
+export async function flushPendingStorageWrites(): Promise<StorageFlushResult> {
   const timerEntries = Array.from(idbDebounceTimers.entries());
   for (const [key, timer] of timerEntries) {
     clearTimeout(timer);
@@ -260,9 +379,22 @@ export async function flushPendingStorageWrites(): Promise<void> {
       void enqueueIdbWriteNow(key);
     }
   }
+  const failedKeys = new Set<string>();
+  let lastError: StorageErrorEvent | undefined;
   while (idbWriteQueues.size > 0) {
-    await Promise.all(Array.from(idbWriteQueues.values()));
+    const results = await Promise.all(Array.from(idbWriteQueues.values()));
+    for (const res of results) {
+      if (!res.ok) {
+        for (const k of res.failedKeys) failedKeys.add(k);
+        if (res.error) lastError = res.error;
+      }
+    }
   }
+  return {
+    ok: failedKeys.size === 0 && idbWriteFailedKeys.size === 0,
+    failedKeys: Array.from(new Set([...failedKeys, ...idbWriteFailedKeys])),
+    ...(lastError ? { error: lastError } : {}),
+  };
 }
 
 type IdbReadResult<T> =
@@ -321,7 +453,14 @@ export function resetAppStorageStateForTests(): void {
   idbPendingPayloads.clear();
   idbWriteQueues.clear();
   idbReadFailedKeys.clear();
+  idbWriteFailedKeys.clear();
+  dirtyUnsavedKeys.clear();
   studySetsUsingFallbackPreview = false;
+  isRecoveringStorage = false;
+  lastRetryFailed = false;
+  recoveryJustSucceeded = false;
+  pendingConflictStudySets = null;
+  inFlightRetryPromise = null;
   cachedStudySets = null;
   cachedExamHistory = null;
   cachedResearchProjects = null;
@@ -329,6 +468,7 @@ export function resetAppStorageStateForTests(): void {
   initStoragePromise = null;
   lastStorageError = null;
   hydrationListeners.clear();
+  storageRecoveryListeners.clear();
 }
 
 export function onStorageHydrated(cb: () => void): () => void {
@@ -455,6 +595,7 @@ export async function initAppStorage(): Promise<void> {
           console.error('Error in storage hydration listener:', err);
         }
       }
+      notifyRecoveryListeners();
     } catch (err) {
       console.error('initAppStorage error:', err);
       idbReadFailedKeys.add(KEYS.STUDY_SETS);
@@ -478,6 +619,8 @@ export async function initAppStorage(): Promise<void> {
           console.error('Error in storage hydration listener:', listenerErr);
         }
       }
+      // Notify UI listeners after initialization finishes
+      notifyRecoveryListeners();
     } finally {
       initStoragePromise = null;
     }
@@ -487,9 +630,208 @@ export async function initAppStorage(): Promise<void> {
 }
 
 export async function retryInitAppStorage(): Promise<StorageRecoveryState> {
-  isStorageHydrated = false;
-  initStoragePromise = null;
-  await initAppStorage();
+  if (inFlightRetryPromise) {
+    return inFlightRetryPromise;
+  }
+
+  const run = (async (): Promise<StorageRecoveryState> => {
+    const hadReadFailure = idbReadFailedKeys.size > 0;
+    const hadDirtyStudySets = dirtyUnsavedKeys.has(KEYS.STUDY_SETS);
+    const prevInMemoryStudySets = cachedStudySets ? [...cachedStudySets] : null;
+    const hadDirtyExams = dirtyUnsavedKeys.has(KEYS.EXAM_HISTORY);
+    const prevInMemoryExams = cachedExamHistory ? [...cachedExamHistory] : null;
+    const hadDirtyProjects = dirtyUnsavedKeys.has(KEYS.RESEARCH_PROJECTS);
+    const prevInMemoryProjects = cachedResearchProjects ? [...cachedResearchProjects] : null;
+
+    isRecoveringStorage = true;
+    lastRetryFailed = false;
+    recoveryJustSucceeded = false;
+    notifyRecoveryListeners();
+
+    try {
+      // 1. Re-check Study Sets without discarding unsaved in-memory edits
+      const idbSetsRes = await readCompressedIdbResult<StudySet[]>(KEYS.STUDY_SETS);
+      if (idbSetsRes.status === 'found' && Array.isArray(idbSetsRes.data) && idbSetsRes.data.length > 0) {
+        const persistedSets = sanitizeLoadedStudySets(idbSetsRes.data);
+        if (hadDirtyStudySets && prevInMemoryStudySets) {
+          // Conflict: preserve in-memory changes and let user choose explicitly
+          cachedStudySets = prevInMemoryStudySets;
+          pendingConflictStudySets = persistedSets;
+          idbReadFailedKeys.add(KEYS.STUDY_SETS);
+        } else {
+          pendingConflictStudySets = null;
+          idbReadFailedKeys.delete(KEYS.STUDY_SETS);
+          studySetsUsingFallbackPreview = false;
+          cachedStudySets = persistedSets;
+        }
+      } else if (idbSetsRes.status === 'error') {
+        idbReadFailedKeys.add(KEYS.STUDY_SETS);
+        if (prevInMemoryStudySets) cachedStudySets = prevInMemoryStudySets;
+        emitStorageError({
+          code: 'idb_read_failed',
+          key: KEYS.STUDY_SETS,
+          message:
+            idbSetsRes.error instanceof Error
+              ? `Percobaan ulang gagal membaca IndexedDB (${idbSetsRes.error.message}). Penulisan otomatis tetap ditahan.`
+              : 'Percobaan ulang gagal membaca IndexedDB. Penulisan otomatis tetap ditahan.',
+          occurredAt: Date.now(),
+        });
+      } else {
+        // Missing in IDB: never overwrite unsaved in-memory sets with catalog preview
+        idbReadFailedKeys.delete(KEYS.STUDY_SETS);
+        pendingConflictStudySets = null;
+        if (hadDirtyStudySets && prevInMemoryStudySets) {
+          cachedStudySets = prevInMemoryStudySets;
+          studySetsUsingFallbackPreview = false;
+          await writeCompressedIdb(KEYS.STUDY_SETS, prevInMemoryStudySets, { immediate: true });
+        } else if (prevInMemoryStudySets && prevInMemoryStudySets.length > 0) {
+          cachedStudySets = prevInMemoryStudySets;
+          if (!studySetsUsingFallbackPreview) {
+            await writeCompressedIdb(KEYS.STUDY_SETS, prevInMemoryStudySets, { immediate: true });
+          }
+        }
+      }
+
+      // 2. Re-check Exam History
+      const idbExamsRes = await readCompressedIdbResult<ExamSession[]>(KEYS.EXAM_HISTORY);
+      if (idbExamsRes.status === 'found' && Array.isArray(idbExamsRes.data)) {
+        if (hadDirtyExams && prevInMemoryExams) {
+          cachedExamHistory = prevInMemoryExams;
+          idbReadFailedKeys.delete(KEYS.EXAM_HISTORY);
+          await writeCompressedIdb(KEYS.EXAM_HISTORY, prevInMemoryExams, { immediate: true });
+        } else {
+          idbReadFailedKeys.delete(KEYS.EXAM_HISTORY);
+          cachedExamHistory = idbExamsRes.data.map((ex) => ({
+            ...ex,
+            questions: normalizeQuestionListAudit(ex.questions),
+          }));
+        }
+      } else if (idbExamsRes.status === 'error') {
+        idbReadFailedKeys.add(KEYS.EXAM_HISTORY);
+      } else {
+        idbReadFailedKeys.delete(KEYS.EXAM_HISTORY);
+        if (hadDirtyExams && prevInMemoryExams) {
+          await writeCompressedIdb(KEYS.EXAM_HISTORY, prevInMemoryExams, { immediate: true });
+        }
+      }
+
+      // 3. Re-check Research Projects
+      const idbProjectsRes = await readCompressedIdbResult<ResearchProject[]>(KEYS.RESEARCH_PROJECTS);
+      if (idbProjectsRes.status === 'found' && Array.isArray(idbProjectsRes.data)) {
+        if (hadDirtyProjects && prevInMemoryProjects) {
+          cachedResearchProjects = prevInMemoryProjects;
+          idbReadFailedKeys.delete(KEYS.RESEARCH_PROJECTS);
+          await writeCompressedIdb(KEYS.RESEARCH_PROJECTS, prevInMemoryProjects, { immediate: true });
+        } else {
+          idbReadFailedKeys.delete(KEYS.RESEARCH_PROJECTS);
+          cachedResearchProjects = idbProjectsRes.data;
+        }
+      } else if (idbProjectsRes.status === 'error') {
+        idbReadFailedKeys.add(KEYS.RESEARCH_PROJECTS);
+      } else {
+        idbReadFailedKeys.delete(KEYS.RESEARCH_PROJECTS);
+        if (hadDirtyProjects && prevInMemoryProjects) {
+          await writeCompressedIdb(KEYS.RESEARCH_PROJECTS, prevInMemoryProjects, { immediate: true });
+        }
+      }
+
+      // Also retry any keys that failed writing previously (not in conflict/read-failed)
+      if (idbWriteFailedKeys.has(KEYS.STUDY_SETS) && !idbReadFailedKeys.has(KEYS.STUDY_SETS) && cachedStudySets) {
+        await writeCompressedIdb(KEYS.STUDY_SETS, cachedStudySets, { immediate: true });
+      }
+      if (idbWriteFailedKeys.has(KEYS.EXAM_HISTORY) && !idbReadFailedKeys.has(KEYS.EXAM_HISTORY) && cachedExamHistory) {
+        await writeCompressedIdb(KEYS.EXAM_HISTORY, cachedExamHistory, { immediate: true });
+      }
+      if (idbWriteFailedKeys.has(KEYS.RESEARCH_PROJECTS) && !idbReadFailedKeys.has(KEYS.RESEARCH_PROJECTS) && cachedResearchProjects) {
+        await writeCompressedIdb(KEYS.RESEARCH_PROJECTS, cachedResearchProjects, { immediate: true });
+      }
+
+      isStorageHydrated = true;
+      if (pendingConflictStudySets !== null) {
+        lastRetryFailed = false;
+        recoveryJustSucceeded = false;
+      } else if (idbReadFailedKeys.size > 0 || idbWriteFailedKeys.size > 0) {
+        lastRetryFailed = hadReadFailure || idbReadFailedKeys.size > 0;
+        recoveryJustSucceeded = false;
+      } else {
+        lastRetryFailed = false;
+        recoveryJustSucceeded = true;
+        lastStorageError = null;
+      }
+    } catch (err) {
+      lastRetryFailed = true;
+      recoveryJustSucceeded = false;
+      emitStorageError({
+        code: 'idb_read_failed',
+        key: KEYS.STUDY_SETS,
+        message:
+          err instanceof Error
+            ? `Pemulihan penyimpanan gagal (${err.message}). Data memori sementara tetap aman.`
+            : 'Pemulihan penyimpanan gagal. Data memori sementara tetap aman.',
+        occurredAt: Date.now(),
+      });
+    } finally {
+      isRecoveringStorage = false;
+      inFlightRetryPromise = null;
+      notifyRecoveryListeners();
+    }
+
+    return getStorageRecoveryState();
+  })();
+
+  inFlightRetryPromise = run;
+  return run;
+}
+
+/**
+ * Explicit user conflict resolution: discard unsaved in-memory StudySets
+ * and adopt the persisted IndexedDB snapshot.
+ */
+export function resolveStorageConflictUsePersisted(): {
+  studySets: StudySet[] | null;
+  state: StorageRecoveryState;
+} {
+  if (!pendingConflictStudySets) {
+    return { studySets: cachedStudySets, state: getStorageRecoveryState() };
+  }
+  cachedStudySets = pendingConflictStudySets;
+  pendingConflictStudySets = null;
+  idbReadFailedKeys.delete(KEYS.STUDY_SETS);
+  idbWriteFailedKeys.delete(KEYS.STUDY_SETS);
+  dirtyUnsavedKeys.delete(KEYS.STUDY_SETS);
+  studySetsUsingFallbackPreview = false;
+  lastRetryFailed = false;
+  if (idbReadFailedKeys.size === 0 && idbWriteFailedKeys.size === 0) {
+    recoveryJustSucceeded = true;
+    lastStorageError = null;
+  }
+  notifyRecoveryListeners();
+  return { studySets: cachedStudySets, state: getStorageRecoveryState() };
+}
+
+/**
+ * Explicit user conflict resolution: keep unsaved in-memory StudySets
+ * and immediately persist them to IndexedDB (verifying actual write success).
+ */
+export async function resolveStorageConflictKeepInMemory(): Promise<StorageRecoveryState> {
+  if (!cachedStudySets) {
+    return getStorageRecoveryState();
+  }
+  const setsToPersist = cachedStudySets;
+  pendingConflictStudySets = null;
+  idbReadFailedKeys.delete(KEYS.STUDY_SETS);
+  studySetsUsingFallbackPreview = false;
+
+  const res = await writeCompressedIdb(KEYS.STUDY_SETS, setsToPersist, { immediate: true });
+  if (res.ok && idbReadFailedKeys.size === 0 && idbWriteFailedKeys.size === 0) {
+    lastRetryFailed = false;
+    recoveryJustSucceeded = true;
+    lastStorageError = null;
+  } else {
+    lastRetryFailed = true;
+    recoveryJustSucceeded = false;
+  }
+  notifyRecoveryListeners();
   return getStorageRecoveryState();
 }
 
@@ -632,6 +974,7 @@ export function computeMaterialFingerprint(
 export function saveStudySets(sets: StudySet[]): void {
   cachedStudySets = sets;
   if (idbReadFailedKeys.has(KEYS.STUDY_SETS)) {
+    dirtyUnsavedKeys.add(KEYS.STUDY_SETS);
     emitStorageError({
       code: 'idb_read_failed',
       key: KEYS.STUDY_SETS,
@@ -639,6 +982,7 @@ export function saveStudySets(sets: StudySet[]): void {
         'Perubahan disimpan hanya di memori sementara karena pembacaan IndexedDB gagal. Data asli tidak ditimpa.',
       occurredAt: Date.now(),
     });
+    notifyRecoveryListeners();
     return;
   }
   // Primary persistence: gzip-compressed IndexedDB (coalesced sequential writes)
@@ -866,12 +1210,14 @@ export function saveExamHistory(exams: ExamSession[]): void {
   const trimmed = exams.slice(0, 30);
   cachedExamHistory = trimmed;
   if (idbReadFailedKeys.has(KEYS.EXAM_HISTORY)) {
+    dirtyUnsavedKeys.add(KEYS.EXAM_HISTORY);
     emitStorageError({
       code: 'idb_read_failed',
       key: KEYS.EXAM_HISTORY,
       message: 'Riwayat ujian disimpan sementara di memori karena pembacaan IndexedDB gagal.',
       occurredAt: Date.now(),
     });
+    notifyRecoveryListeners();
     return;
   }
   void writeCompressedIdb(KEYS.EXAM_HISTORY, trimmed);
@@ -898,12 +1244,14 @@ export function saveResearchProjects(projects: ResearchProject[]): void {
   const trimmed = projects.slice(0, 20);
   cachedResearchProjects = trimmed;
   if (idbReadFailedKeys.has(KEYS.RESEARCH_PROJECTS)) {
+    dirtyUnsavedKeys.add(KEYS.RESEARCH_PROJECTS);
     emitStorageError({
       code: 'idb_read_failed',
       key: KEYS.RESEARCH_PROJECTS,
       message: 'Proyek riset disimpan sementara di memori karena pembacaan IndexedDB gagal.',
       occurredAt: Date.now(),
     });
+    notifyRecoveryListeners();
     return;
   }
   void writeCompressedIdb(KEYS.RESEARCH_PROJECTS, trimmed);

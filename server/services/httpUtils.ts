@@ -33,8 +33,20 @@ export async function readStreamWithLimit(
   response: Response,
   maxBytes: number
 ): Promise<Buffer> {
+  if (maxBytes <= 0) {
+    await response.body?.cancel().catch(() => {});
+    return Buffer.alloc(0);
+  }
   const reader = response.body?.getReader();
   if (!reader) {
+    const contentLengthHeader = response.headers.get('content-length');
+    const declaredLength = contentLengthHeader ? Number(contentLengthHeader) : NaN;
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      throw new Error(`Ukuran respons melebihi batas maksimum (${maxBytes} byte).`);
+    }
+    if (declaredLength === 0) {
+      return Buffer.alloc(0);
+    }
     const ab = await response.arrayBuffer();
     if (ab.byteLength > maxBytes) {
       return Buffer.from(ab.slice(0, maxBytes));

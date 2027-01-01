@@ -1,5 +1,6 @@
 import type express from 'express';
 import { sharedServerQuotaLedger } from '../quotaLedger.ts';
+import { canAccessPrivilegedQuotaRoute } from '../services/securityGuards.ts';
 
 const VALID_SETTLE_OUTCOMES = new Set([
   'success',
@@ -115,6 +116,15 @@ export function registerQuotaRoutes(
   });
 
   app.post('/api/gemini/quota/capabilities', async (req, res) => {
+    if (!canAccessPrivilegedQuotaRoute(req)) {
+      res.status(403).json({
+        error: {
+          message: 'Pembaruan kapabilitas kuota hanya diizinkan dari akses lokal (loopback).',
+          code: 'remote_quota_admin_blocked',
+        },
+      });
+      return;
+    }
     const body = req.body;
     if (!body || typeof body !== 'object' || typeof body.projectId !== 'string' || !Array.isArray(body.availableModels)) {
       res.status(400).json({ error: { message: 'projectId and availableModels array are required.' } });
@@ -131,7 +141,16 @@ export function registerQuotaRoutes(
     }
   });
 
-  app.post('/api/gemini/quota/reset', async (_req, res) => {
+  app.post('/api/gemini/quota/reset', async (req, res) => {
+    if (!canAccessPrivilegedQuotaRoute(req)) {
+      res.status(403).json({
+        error: {
+          message: 'Reset ledger kuota hanya diizinkan dari akses lokal (loopback).',
+          code: 'remote_quota_admin_blocked',
+        },
+      });
+      return;
+    }
     try {
       const result = await ledger.reset();
       res.status(200).json(result);

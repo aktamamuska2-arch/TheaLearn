@@ -62,6 +62,8 @@ import {
 } from './utils/barProgress';
 import {
   computeMaterialFingerprint,
+  dismissRecoverySuccessBanner,
+  getStorageRecoveryState,
   initAppStorage,
   isAppStorageHydrated,
   loadActiveSetId,
@@ -77,6 +79,10 @@ import {
   loadStudySets,
   loadUiLanguage,
   onStorageHydrated,
+  onStorageRecoveryStateChange,
+  resolveStorageConflictKeepInMemory,
+  resolveStorageConflictUsePersisted,
+  retryInitAppStorage,
   saveActiveSetId,
   saveActiveSlotIndex,
   saveApiKeySlots,
@@ -129,6 +135,7 @@ import { DifficultySettingsModal } from './components/DifficultySettingsModal';
 import { ReasoningTraceDrawer } from './components/ReasoningTraceDrawer';
 import type { OpenStudyGuideSectionPayload } from './components/QuestionLearningContextDrawer';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { StorageRecoveryBanner } from './components/StorageRecoveryBanner';
 import { TheaLearnLogoMark } from './components/TheaLearnLogo';
 
 const SmartStudyView = lazy(() =>
@@ -294,6 +301,9 @@ export default function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : false
   );
+  const [storageRecoveryState, setStorageRecoveryState] = useState(() =>
+    getStorageRecoveryState()
+  );
   const [groundingRequest, setGroundingRequest] = useState<GroundingRequest | null>(null);
   const [learningContextRequest, setLearningContextRequest] =
     useState<QuestionLearningContextRequest | null>(null);
@@ -391,16 +401,41 @@ export default function App() {
     };
 
     const unsub = onStorageHydrated(applyHydratedState);
+    const unsubRecovery = onStorageRecoveryStateChange((next) => {
+      if (mounted) setStorageRecoveryState(next);
+    });
     void initAppStorage().then(() => {
       if (mounted && isAppStorageHydrated()) {
         applyHydratedState();
+        setStorageRecoveryState(getStorageRecoveryState());
       }
     });
     return () => {
       mounted = false;
       unsub();
+      unsubRecovery();
     };
   }, []);
+
+  useEffect(() => {
+    const handleResize = () => {
+      if (window.innerWidth < 1024) {
+        setIsSidebarOpen(false);
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  useEffect(() => {
+    if (!storageRecoveryState.hasUnsavedChanges) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [storageRecoveryState.hasUnsavedChanges]);
 
   useEffect(() => {
     slotsRef.current = slots;
@@ -3342,11 +3377,12 @@ export default function App() {
         </button>
 
         {/* Right: Quiet Ghost Actions + Calibration Trigger */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setIsApiKeyModalOpen(true)}
-            className="md:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#17191C] border border-[#272A30] text-xs font-mono text-[#E8A838] whitespace-nowrap shrink-0"
+            className="md:hidden inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-[#17191C] border border-[#272A30] text-[11px] font-mono text-[#E8A838] whitespace-nowrap shrink-0"
+            aria-label={isId ? 'Kelola API Key' : 'Manage API Keys'}
           >
             <KeyRound className="w-3.5 h-3.5" />
             {configuredKeyCount}/6
@@ -3355,7 +3391,8 @@ export default function App() {
           <button
             type="button"
             onClick={handleShare}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+            aria-label="Share"
           >
             <Share2 className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Share</span>
@@ -3364,7 +3401,8 @@ export default function App() {
           <button
             type="button"
             onClick={() => setIsFeedbackModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] text-[#D4D3CE] hover:text-[#F4F3EF] text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+            aria-label="Feedback"
           >
             <MessageSquare className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Feedback</span>
@@ -3373,10 +3411,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => setIsDifficultyModalOpen(true)}
-            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-xs font-mono tabular-nums text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1 sm:gap-2 px-2 sm:px-3 py-1.5 rounded-lg bg-[#17191C] hover:bg-[#1E2025] border border-[#272A30] hover:border-[#E8A838]/60 text-[11px] sm:text-xs font-mono tabular-nums text-[#F4F3EF] transition-colors whitespace-nowrap shrink-0"
             title={`Level ${activeSet?.level ?? 1} · Likert ${activeSet?.likertLevel ?? 3}/6`}
           >
-            <SlidersHorizontal className="w-3.5 h-3.5 text-[#E8A838]" />
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[#E8A838] hidden sm:inline" />
             <span>Lv.{activeSet?.level ?? 1}</span>
             <span className="text-[#686B73]" aria-hidden="true">·</span>
             <span className="text-[#94969C]">L{activeSet?.likertLevel ?? 3}/6</span>
@@ -3511,6 +3549,42 @@ export default function App() {
         {/* Main Content Workspace + Bi-directional Source Grounding Split Pane */}
         <div className="flex-1 flex flex-col lg:flex-row min-w-0 min-h-0">
           <main className="flex-1 overflow-y-auto bg-[#111214] relative min-w-0">
+          <StorageRecoveryBanner
+            recoveryState={storageRecoveryState}
+            uiLang={uiLang}
+            onRetry={() => {
+              void retryInitAppStorage().then((next) => {
+                setStorageRecoveryState(next);
+                if (next.status === 'recovered') {
+                  const sets = loadStudySets();
+                  setStudySets(sets);
+                  setActiveSetId(loadActiveSetId(sets));
+                  setExamHistory(loadExamHistory());
+                  setResearchProjects(loadResearchProjects());
+                }
+              });
+            }}
+            onExportBackup={() => {
+              const target = activeSet || studySets[0];
+              if (target) {
+                exportStudySetJson(target);
+              }
+            }}
+            onKeepInMemory={() => {
+              void resolveStorageConflictKeepInMemory().then((next) => {
+                setStorageRecoveryState(next);
+              });
+            }}
+            onUsePersisted={() => {
+              const res = resolveStorageConflictUsePersisted();
+              setStorageRecoveryState(res.state);
+              if (res.studySets && res.studySets.length > 0) {
+                setStudySets(res.studySets);
+                setActiveSetId(loadActiveSetId(res.studySets));
+              }
+            }}
+            onDismissSuccess={() => dismissRecoverySuccessBanner()}
+          />
           {/* Keep SmartStudyView & TestView mounted per activeSet.id so learning recovery preserves session state & exam timer */}
           {activeSet && (
             <div

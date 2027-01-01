@@ -4,8 +4,6 @@ import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import dns from 'dns/promises';
-import net from 'net';
 import multer from 'multer';
 import mammoth from 'mammoth';
 import { PDFParse } from 'pdf-parse';
@@ -31,7 +29,7 @@ import {
 } from './shared/geminiSmartRouter.ts';
 import { extractNormalizedUsage } from './shared/geminiQuotaTime.ts';
 import { sharedServerQuotaLedger } from './server/quotaLedger.ts';
-import { isPrivateIpAddress, toSafeHttpUrl } from './shared/safeUrl.ts';
+import { toSafeHttpUrl } from './shared/safeUrl.ts';
 import {
   createApiRateLimiter,
   securityHeadersMiddleware,
@@ -46,6 +44,12 @@ import {
   sanitizeErrorPayload,
   sanitizePublicErrorMessage,
 } from './server/services/httpUtils.ts';
+import {
+  assertPublicHttpUrl,
+  resolveServerHost,
+  resolveTrustProxy,
+  safeFetchWithRedirects,
+} from './server/services/securityGuards.ts';
 import type { CustomApiFormat } from './src/types.ts';
 
 dotenv.config();
@@ -665,59 +669,7 @@ const upload = multer({
   },
 });
 
-// Private/reserved IP validation is imported from ./src/utils/safeUrl.ts (shared & unit-tested).
-
-async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim() || rawUrl.length > 2000) {
-    throw new Error('URL tidak valid.');
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    throw new Error('Format URL tidak valid.');
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Hanya protokol http:// dan https:// yang diizinkan.');
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('URL dengan kredensial tersemat tidak diizinkan.');
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    !host ||
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host.endsWith('.arpa')
-  ) {
-    throw new Error('Host lokal atau internal tidak diizinkan.');
-  }
-
-  if (net.isIP(host) !== 0) {
-    if (isPrivateIpAddress(host)) {
-      throw new Error('Alamat IP privat atau loopback diblokir.');
-    }
-    return parsed;
-  }
-
-  let resolved: Array<{ address: string; family: number }>;
-  try {
-    resolved = await dns.lookup(host, { all: true });
-  } catch {
-    throw new Error(`Domain tidak dapat di-resolve: ${host}`);
-  }
-  if (!resolved || resolved.length === 0) {
-    throw new Error(`Domain tidak memiliki alamat publik: ${host}`);
-  }
-  for (const entry of resolved) {
-    if (isPrivateIpAddress(entry.address)) {
-      throw new Error('Domain mengarah ke alamat jaringan internal dan diblokir.');
-    }
-  }
-  return parsed;
-}
+// SSRF validation (assertPublicHttpUrl, safeFetchWithRedirects) imported from ./server/services/securityGuards.ts
 
 async function assertSafeCustomUpstreamUrl(cfg: ResolvedUpstreamConfig): Promise<string | null> {
   if (cfg.provider !== 'custom') return null;
@@ -736,65 +688,7 @@ async function assertSafeCustomUpstreamUrl(cfg: ResolvedUpstreamConfig): Promise
 }
 
 // readStreamWithLimit imported from ./server/services/httpUtils.ts
-
-async function safeFetchWithRedirects(
-  rawUrl: string,
-  opts?: {
-    maxRedirects?: number;
-    maxBytes?: number;
-    timeoutMs?: number;
-    accept?: string;
-  }
-): Promise<{ finalUrl: string; contentType: string; buffer: Buffer; status: number }> {
-  const maxRedirects = opts?.maxRedirects ?? 4;
-  const maxBytes = opts?.maxBytes ?? 5 * 1024 * 1024;
-  const timeoutMs = opts?.timeoutMs ?? 10000;
-  let currentUrl = rawUrl;
-
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    const validated = await assertPublicHttpUrl(currentUrl);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let response: Response;
-    try {
-      response = await fetch(validated.toString(), {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (compatible; TheaLearnResearchBot/1.0; +https://thealearn.local)',
-          Accept:
-            opts?.accept ||
-            'text/html,application/xhtml+xml,application/xml,application/pdf,text/plain;q=0.9,*/*;q=0.5',
-          'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
-        },
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
-      if (!location) {
-        throw new Error(`Redirect tanpa header Location (${response.status})`);
-      }
-      currentUrl = new URL(location, validated.toString()).toString();
-      continue;
-    }
-
-    const contentType = (response.headers.get('content-type') || '').toLowerCase();
-    const buffer = await readStreamWithLimit(response, maxBytes);
-    return {
-      finalUrl: validated.toString(),
-      contentType,
-      buffer,
-      status: response.status,
-    };
-  }
-
-  throw new Error('Terlalu banyak redirect pada URL tujuan.');
-}
+// safeFetchWithRedirects imported from ./server/services/securityGuards.ts
 
 function decodeBasicHtmlEntities(text: string): string {
   return text
@@ -1372,7 +1266,9 @@ function resolveServerPort(): number {
 async function startServer() {
   const app = express();
   const PORT = resolveServerPort();
+  const bindCfg = resolveServerHost();
 
+  app.set('trust proxy', resolveTrustProxy());
   app.use(securityHeadersMiddleware);
 
   app.use(express.json({ limit: '20mb' }));
@@ -3025,8 +2921,10 @@ async function startServer() {
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`TheaLearn server successfully listening on 0.0.0.0:${PORT} (mode: ${useViteDev ? 'development' : 'production'})`);
+  httpServer.listen(PORT, bindCfg.host, () => {
+    console.log(
+      `TheaLearn server listening on ${bindCfg.host}:${PORT} (mode: ${useViteDev ? 'development' : 'production'}, bind: ${bindCfg.mode})`
+    );
   });
 
   httpServer.on('error', (err) => {

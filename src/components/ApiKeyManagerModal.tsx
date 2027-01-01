@@ -234,6 +234,18 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     };
   }, [isOpen]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const target = event.target as HTMLElement | null;
+      if (target && target.tagName === 'SELECT') return;
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   // Synchronous, deterministic parsing without AI
   const parseResult: ParseApiKeysResult = useMemo(() => {
     return extractApiKeysFromText(batchInput);

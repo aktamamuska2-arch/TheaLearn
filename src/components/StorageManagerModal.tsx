@@ -12,7 +12,11 @@ import {
   clearExpiredCaches,
   clearLastStorageError,
   getLastStorageError,
+  getStorageRecoveryState,
+  onStorageRecoveryStateChange,
+  retryInitAppStorage,
   StorageErrorEvent,
+  StorageRecoveryState,
 } from '../utils/storage';
 import { StudySet, UiLanguage } from '../types';
 import {
@@ -52,6 +56,9 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
   const [storageError, setStorageError] = useState<StorageErrorEvent | null>(() =>
     getLastStorageError()
   );
+  const [recoveryState, setRecoveryState] = useState<StorageRecoveryState>(() =>
+    getStorageRecoveryState()
+  );
 
   const isId = uiLang === 'id';
 
@@ -63,18 +70,23 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
       const inv = await getStorageInventory(allStudySets);
       setInventory(inv);
       setStorageError(getLastStorageError());
+      setRecoveryState(getStorageRecoveryState());
     } finally {
       setIsLoading(false);
     }
   };
 
   useEffect(() => {
-    if (isOpen) {
-      refreshData();
-      setActionNotice(null);
-      setConfirmDeleteHash(null);
+    if (!isOpen) return;
+    refreshData();
+    setActionNotice(null);
+    setConfirmDeleteHash(null);
+    setStorageError(getLastStorageError());
+    setRecoveryState(getStorageRecoveryState());
+    return onStorageRecoveryStateChange((next) => {
+      setRecoveryState(next);
       setStorageError(getLastStorageError());
-    }
+    });
   }, [isOpen, allStudySets]);
 
   if (!isOpen) return null;
@@ -209,13 +221,21 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
 
         {/* Content Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          {storageError && (
+          {(storageError || recoveryState.status !== 'normal') && (
             <div className="rounded-lg bg-[#2A1718] border border-red-500/40 p-3 text-xs text-red-200 flex items-start justify-between gap-3">
               <div className="flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
                 <div>
                   <div className="font-semibold text-red-100">
-                    {storageError.code === 'quota_exceeded'
+                    {recoveryState.status === 'conflict'
+                      ? isId
+                        ? 'Ditemukan konflik antara memori dan penyimpanan'
+                        : 'Conflict detected between memory and stored data'
+                      : recoveryState.status === 'read_failed' || recoveryState.status === 'recovery_failed'
+                      ? isId
+                        ? 'Pembacaan IndexedDB gagal — penulisan otomatis ditahan'
+                        : 'IndexedDB read failed — automatic writes paused'
+                      : storageError?.code === 'quota_exceeded'
                       ? isId
                         ? 'Kuota penyimpanan lokal penuh'
                         : 'Local storage quota reached'
@@ -223,20 +243,40 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
                       ? 'Terjadi kendala saat menyimpan data lokal'
                       : 'Local storage write issue detected'}
                   </div>
-                  <p className="text-red-200/80 mt-0.5">{storageError.message}</p>
+                  <p className="text-red-200/80 mt-0.5">
+                    {storageError?.message || recoveryState.lastErrorMessage || (isId ? 'Gunakan tombol coba lagi untuk memeriksa status IndexedDB.' : 'Use retry to recheck IndexedDB health.')}
+                  </p>
+                  {recoveryState.status !== 'normal' && recoveryState.status !== 'recovered' && (
+                    <button
+                      type="button"
+                      disabled={recoveryState.isRecovering}
+                      onClick={() => {
+                        void retryInitAppStorage().then((next) => {
+                          setRecoveryState(next);
+                          onStorageChanged?.();
+                        });
+                      }}
+                      className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-[#E8A838] hover:bg-[#f0b449] disabled:opacity-60 px-2.5 py-1 text-[11px] font-semibold text-[#111214] cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${recoveryState.isRecovering ? 'animate-spin' : ''}`} />
+                      {isId ? 'Coba Pulihkan IndexedDB' : 'Retry IndexedDB Recovery'}
+                    </button>
+                  )}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  clearLastStorageError();
-                  setStorageError(null);
-                }}
-                className="p-1 rounded text-red-300 hover:text-white hover:bg-red-500/20"
-                title={isId ? 'Tutup peringatan' : 'Dismiss warning'}
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+              {recoveryState.idbReadFailedKeys.length === 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearLastStorageError();
+                    setStorageError(null);
+                  }}
+                  className="p-1 rounded text-red-300 hover:text-white hover:bg-red-500/20"
+                  title={isId ? 'Tutup peringatan' : 'Dismiss warning'}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           )}
 
