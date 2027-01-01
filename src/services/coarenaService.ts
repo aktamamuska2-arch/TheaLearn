@@ -1,6 +1,7 @@
 import {
   ActivePassiveRewriteConfig,
   AgentRoleId6,
+  AiActivityKind,
   ApiKeySlot,
   Calculus3DSpec,
   CanonicalSourceSegment,
@@ -231,6 +232,17 @@ import {
   SlotMutateFn,
   SlotPoolCoordinator,
 } from '../utils/slotState';
+import {
+  beginAiActivity,
+  emitAiTraceEvent,
+  endAiActivity,
+  getAiActivityDisplayLabel,
+  inferAiActivityKindFromArtifact,
+  resolveSmartReasoningMode,
+  shouldEnableGeminiThinkingSummaries,
+  updateAiActivity,
+  updateLiveThinking,
+} from '../utils/aiActivityTracker';
 
 const SLOT_COOLDOWN_MS = 45_000;
 const GROQ_MODEL_DEFAULT_COOLDOWN_MS = 12_000;
@@ -371,6 +383,11 @@ interface FailoverCallOptions {
   taskTier?: GeminiTaskTier;
   operationId?: string;
   artifactType?: GeminiArtifactType;
+  activityKind?: AiActivityKind;
+  activityId?: string;
+  activityLabel?: string;
+  activityPhase?: string;
+  thinkingSummaries?: boolean;
   maxAttempts?: number;
   messages: ChatMessagePayload[];
   temperature?: number;
@@ -843,6 +860,11 @@ export async function callCoarenaWithFailover({
   taskTier,
   operationId,
   artifactType = 'other',
+  activityKind,
+  activityId,
+  activityLabel,
+  activityPhase,
+  thinkingSummaries,
   maxAttempts,
   messages,
   temperature = 0.7,
@@ -861,6 +883,55 @@ export async function callCoarenaWithFailover({
 }: FailoverCallOptions): Promise<CoarenaCallResult> {
   const effectiveOperationId = operationId || makeOperationId(artifactType);
   throwIfAborted(signal);
+
+  const resolvedActivityKind = activityKind ?? inferAiActivityKindFromArtifact(artifactType);
+  const resolvedActivityLabelId =
+    activityLabel || getAiActivityDisplayLabel(resolvedActivityKind, 'id');
+  const resolvedActivityLabelEn =
+    activityLabel || getAiActivityDisplayLabel(resolvedActivityKind, 'en');
+  const defaultPhaseLabelId =
+    activityPhase ||
+    (agentRole
+      ? `Menjalankan ${agentRole}...`
+      : `Memproses ${resolvedActivityLabelId}...`);
+  const defaultPhaseLabelEn =
+    activityPhase ||
+    (agentRole ? `Running ${agentRole}...` : `Running ${resolvedActivityLabelEn}...`);
+
+  const emitTrace = (evt: GenerationTraceEvent) => {
+    const normalized: GenerationTraceEvent = {
+      ...evt,
+      artifactType: evt.artifactType ?? artifactType,
+      activityKind: evt.activityKind ?? resolvedActivityKind,
+      activityLabel: evt.activityLabel ?? resolvedActivityLabelId,
+    };
+    emitAiTraceEvent(normalized);
+    onTraceEvent?.(normalized);
+  };
+
+  let ownedActivityId: string | null = null;
+  const activeTrackId =
+    activityId ||
+    (ownedActivityId = beginAiActivity({
+      kind: resolvedActivityKind,
+      labelId: resolvedActivityLabelId,
+      labelEn: resolvedActivityLabelEn,
+      phaseLabelId: defaultPhaseLabelId,
+      phaseLabelEn: defaultPhaseLabelEn,
+      slotIndex: activeSlotIndex,
+      modelId: resolveModelForSlot(activeSlotIndex, model, slotModelOverrides),
+    }));
+
+  if (activityId) {
+    updateAiActivity(activityId, {
+      phaseLabelId: defaultPhaseLabelId,
+      phaseLabelEn: defaultPhaseLabelEn,
+      slotIndex: activeSlotIndex,
+      modelId: resolveModelForSlot(activeSlotIndex, model, slotModelOverrides),
+    });
+  }
+
+  try {
 
   const refreshedSlots = refreshCooledDownSlots(slots);
   const coordinator =
@@ -1080,7 +1151,7 @@ export async function callCoarenaWithFailover({
         onRotationNotice?.(
           `Cooldown selesai — menguji ulang ${effectiveModel} di Slot ${candidate.slotIndex}...`
         );
-        onTraceEvent?.({
+        emitTrace({
           id: makeTraceId(),
           timestamp: Date.now(),
           phase: 'model_fallback',
@@ -1094,7 +1165,7 @@ export async function callCoarenaWithFailover({
         onRotationNotice?.(
           `Semua key pada prioritas atas sedang limit — beralih otomatis ke ${effectiveModel} (Slot ${candidate.slotIndex})`
         );
-        onTraceEvent?.({
+        emitTrace({
           id: makeTraceId(),
           timestamp: Date.now(),
           phase: 'model_fallback',
@@ -1108,7 +1179,7 @@ export async function callCoarenaWithFailover({
         onRotationNotice?.(
           `Model utama gagal merespons — beralih ke model cadangan (tahap ${mIdx + 1})`
         );
-        onTraceEvent?.({
+        emitTrace({
           id: makeTraceId(),
           timestamp: Date.now(),
           phase: 'model_fallback',
@@ -1368,10 +1439,29 @@ export async function callCoarenaWithFailover({
 
       const shouldSendJsonFormat = useJsonMode && !isJsonModeKnownUnsupported(effectiveModel);
       const isReasoningHeavy = provider !== 'groq' && isReasoningHeavyModelId(effectiveModel);
+      const smartPolicyMode = resolveSmartReasoningMode({
+        activityKind,
+        artifactType,
+        agentRole,
+        requestedMode: reasoningMode,
+      });
       const effectiveReasoningMode: ReasoningControlMode | undefined =
         provider === 'groq'
           ? undefined
-          : reasoningMode ?? (useJsonMode && maxTokens <= 4000 ? 'disabled' : isReasoningHeavy ? 'low' : undefined);
+          : smartPolicyMode === 'default' && isReasoningHeavy
+          ? 'low'
+          : smartPolicyMode === 'default'
+          ? undefined
+          : smartPolicyMode;
+      const sendThinkingSummaries =
+        provider === 'gemini' &&
+        shouldEnableGeminiThinkingSummaries({
+          reasoningMode: effectiveReasoningMode,
+          activityKind,
+          artifactType,
+          agentRole,
+          requestedSummaries: thinkingSummaries,
+        });
       const effectiveStream =
         stream || (provider === 'custom' && isReasoningHeavy && !hasVisionContent);
       const effectiveMaxTokens =
@@ -1382,6 +1472,35 @@ export async function callCoarenaWithFailover({
       const startedAt = Date.now();
       let endpointPermitRelease: (() => void) | null = null;
 
+      updateAiActivity(activeTrackId, {
+        phaseLabelId: defaultPhaseLabelId,
+        phaseLabelEn: defaultPhaseLabelEn,
+        slotIndex: candidate.slotIndex,
+        modelId: effectiveModel,
+      });
+
+      const handleTrackedStreamUpdate: NonNullable<FailoverCallOptions['onStreamUpdate']> = (evt) => {
+        updateAiActivity(activeTrackId, {
+          slotIndex: evt.slotIndex,
+          modelId: evt.modelId,
+          hasThinking: Boolean(evt.thinkingText),
+          thinkingChars: evt.thinkingText.length,
+          outputChars: evt.contentPreview.length,
+        });
+        updateLiveThinking({
+          text: evt.thinkingText || evt.contentPreview || '',
+          activityId: activeTrackId,
+          activityKind: resolvedActivityKind,
+          activityLabelId: resolvedActivityLabelId,
+          activityLabelEn: resolvedActivityLabelEn,
+          slotIndex: evt.slotIndex,
+          modelId: evt.modelId,
+          isWritingOutput: !evt.thinkingText && Boolean(evt.contentPreview),
+          updatedAt: Date.now(),
+        });
+        onStreamUpdate?.(evt);
+      };
+
       try {
         if (provider === 'custom') {
           endpointPermitRelease = await acquireEndpointConcurrencyPermit(
@@ -1390,6 +1509,17 @@ export async function callCoarenaWithFailover({
             signal
           );
         }
+
+        emitTrace({
+          id: makeTraceId(),
+          timestamp: Date.now(),
+          phase: 'dispatch',
+          agentRole,
+          slotIndex: candidate.slotIndex,
+          modelId: effectiveModel,
+          title: `${resolvedActivityLabelId}: mengirim ke Slot ${candidate.slotIndex} (${effectiveModel})`,
+          detail: defaultPhaseLabelId,
+        });
 
         const runAttemptRequest = async (
           reqStream: boolean,
@@ -1426,6 +1556,10 @@ export async function callCoarenaWithFailover({
             leaseDispatched = true;
             geminiLease.markDispatched();
           }
+          const attemptSummaries =
+            provider === 'gemini' &&
+            reqReasoningMode !== 'disabled' &&
+            sendThinkingSummaries;
           const response = await fetch(endpoint, {
             method: 'POST',
             signal,
@@ -1439,6 +1573,7 @@ export async function callCoarenaWithFailover({
               max_tokens: reqMaxTokens,
               ...(shouldSendJsonFormat ? { response_format: { type: 'json_object' } } : {}),
               ...(reqReasoningMode ? { reasoning_mode: reqReasoningMode } : {}),
+              ...(provider === 'gemini' ? { thinking_summaries: attemptSummaries } : {}),
             }),
           });
           return { endpoint, response };
@@ -1463,7 +1598,7 @@ export async function callCoarenaWithFailover({
             slotIndex: candidate.slotIndex,
             modelId: effectiveModel,
             signal,
-            onStreamUpdate,
+            onStreamUpdate: handleTrackedStreamUpdate,
           });
 
           // Self-heal thinking-token starvation on reasoning models: retry once with thinking disabled
@@ -1485,7 +1620,7 @@ export async function callCoarenaWithFailover({
                 slotIndex: candidate.slotIndex,
                 modelId: effectiveModel,
                 signal,
-                onStreamUpdate,
+                onStreamUpdate: handleTrackedStreamUpdate,
               });
             }
           }
@@ -1517,6 +1652,32 @@ export async function callCoarenaWithFailover({
           }
 
           const thinking = extractThinkingFromRaw(sseRes.content, sseRes.reasoning);
+          if (thinking) {
+            emitTrace({
+              id: makeTraceId(),
+              timestamp: Date.now(),
+              phase: 'stream_thinking',
+              agentRole,
+              slotIndex: candidate.slotIndex,
+              modelId: effectiveModel,
+              title: `Ringkasan berpikir ${resolvedActivityLabelId} (${thinking.length} karakter)`,
+              detail: thinking.slice(0, 260),
+              latencyMs: totalLatency,
+            });
+          }
+          emitTrace({
+            id: makeTraceId(),
+            timestamp: Date.now(),
+            phase: 'complete',
+            agentRole,
+            slotIndex: candidate.slotIndex,
+            modelId: effectiveModel,
+            title: `${resolvedActivityLabelId} selesai via Slot ${candidate.slotIndex} (${effectiveModel})`,
+            detail: `${(totalLatency / 1000).toFixed(1)}d · output ${sseRes.content.length} kar.${
+              thinking ? ` · thinking ${thinking.length} kar.` : ''
+            }`,
+            latencyMs: totalLatency,
+          });
           recordSlotModelCall({
             slotIndex: candidate.slotIndex,
             modelId: effectiveModel,
@@ -1651,14 +1812,38 @@ export async function callCoarenaWithFailover({
           }
 
           const thinking = extractThinkingFromRaw(content, extraReasoning);
-          if (thinking && onStreamUpdate) {
-            onStreamUpdate({
-              thinkingText: thinking,
-              contentPreview: content.slice(-300),
+          handleTrackedStreamUpdate({
+            thinkingText: thinking,
+            contentPreview: content.slice(-420),
+            slotIndex: candidate.slotIndex,
+            modelId: effectiveModel,
+          });
+          if (thinking) {
+            emitTrace({
+              id: makeTraceId(),
+              timestamp: Date.now(),
+              phase: 'stream_thinking',
+              agentRole,
               slotIndex: candidate.slotIndex,
               modelId: effectiveModel,
+              title: `Ringkasan berpikir ${resolvedActivityLabelId} (${thinking.length} karakter)`,
+              detail: thinking.slice(0, 260),
+              latencyMs: finalLatency,
             });
           }
+          emitTrace({
+            id: makeTraceId(),
+            timestamp: Date.now(),
+            phase: 'complete',
+            agentRole,
+            slotIndex: candidate.slotIndex,
+            modelId: effectiveModel,
+            title: `${resolvedActivityLabelId} selesai via Slot ${candidate.slotIndex} (${effectiveModel})`,
+            detail: `${(finalLatency / 1000).toFixed(1)}d · output ${content.length} kar.${
+              thinking ? ` · thinking ${thinking.length} kar.` : ''
+            }`,
+            latencyMs: finalLatency,
+          });
 
           recordSlotModelCall({
             slotIndex: candidate.slotIndex,
@@ -1719,7 +1904,7 @@ export async function callCoarenaWithFailover({
 
         const failureKind = isQuotaOrAuthFailure(response.status, errMsg);
 
-        onTraceEvent?.({
+        emitTrace({
           id: makeTraceId(),
           timestamp: Date.now(),
           phase: 'error',
@@ -1999,6 +2184,11 @@ export async function callCoarenaWithFailover({
     throw new Error(lastErrorMessage);
   }
   throw new Error(`Semua key/model cadangan gagal. Error terakhir: ${lastErrorMessage}`);
+  } finally {
+    if (ownedActivityId) {
+      endAiActivity(ownedActivityId);
+    }
+  }
 }
 
 export async function sendCoarenaFeedback(params: {
@@ -2090,6 +2280,9 @@ async function repairJsonWithAi<T>(params: {
       activeSlotIndex: standby.slotIndex,
       model: params.model,
       slotModelOverrides: params.slotModelOverrides,
+      artifactType: 'repair',
+      activityKind: 'utility',
+      activityPhase: 'Memperbaiki struktur JSON terpotong...',
       taskTier: 'low',
       temperature: 0.1,
       maxTokens: Math.max(params.maxTokens ?? 6144, 6144),
@@ -3040,6 +3233,8 @@ async function generateSingleQuestionSubBatch(params: {
   onRotationNotice?: (msg: string) => void;
   onTraceEvent?: (evt: GenerationTraceEvent) => void;
   onStreamUpdate?: FailoverCallOptions['onStreamUpdate'];
+  activityKind?: AiActivityKind;
+  activityId?: string;
 }): Promise<{ questions: QuestionItem[]; usedSlotIndex: number; requestId: string; modelId: string }> {
   throwIfAborted(params.signal);
   const { studySet, count, likertLevel, activeIndicators, targetChecklistItems, leanMode } = params;
@@ -3314,8 +3509,19 @@ ${
   )}${avoidBlock}`;
 
   const batchLabel = params.batchLabel || `${count} soal`;
+  const subActKind = params.activityKind ?? 'questions';
 
-  params.onTraceEvent?.({
+  const emitSubTrace = (evt: GenerationTraceEvent) => {
+    const normalized: GenerationTraceEvent = {
+      ...evt,
+      activityKind: evt.activityKind ?? subActKind,
+      activityLabel: evt.activityLabel ?? getAiActivityDisplayLabel(subActKind, 'id'),
+    };
+    emitAiTraceEvent(normalized);
+    params.onTraceEvent?.(normalized);
+  };
+
+  emitSubTrace({
     id: makeTraceId(),
     timestamp: Date.now(),
     phase: 'builder',
@@ -3336,6 +3542,10 @@ ${
     allowModelFallback: false,
     preferLightweightFallback: false,
     agentRole: 'builder',
+    artifactType: 'other',
+    activityKind: subActKind,
+    activityId: params.activityId,
+    activityPhase: `Builder menyusun ${batchLabel}...`,
     temperature: likertLevel >= 4 ? 0.6 : 0.5,
     maxTokens: leanMode ? 6000 : 9000,
     useJsonMode: true,
@@ -3354,20 +3564,6 @@ ${
     onActiveSlotChange: params.onActiveSlotChange,
     onRotationNotice: params.onRotationNotice,
   });
-
-  if (result.thinking) {
-    params.onTraceEvent?.({
-      id: makeTraceId(),
-      timestamp: Date.now(),
-      phase: 'stream_thinking',
-      slotIndex: result.usedSlotIndex,
-      modelId: result.modelId,
-      batchLabel,
-      title: `Jejak berpikir model tertangkap (${result.thinking.length} karakter)`,
-      detail: result.thinking.slice(0, 220),
-      latencyMs: result.latencyMs,
-    });
-  }
 
   let rawQuestions = parseQuestionsWithSalvage(result.content);
 
@@ -3424,7 +3620,7 @@ ${
     modelThinking: result.thinking,
   });
 
-  params.onTraceEvent?.({
+  emitSubTrace({
     id: makeTraceId(),
     timestamp: Date.now(),
     phase: normalized.length > 0 ? 'builder' : 'parse_repair',
@@ -3473,6 +3669,8 @@ async function auditQuestionsWithSixAgentCouncil(params: {
   availableModels?: CoarenaModel[];
   lintWarningsByQId?: Map<string, string[]>;
   labelPrefix?: string;
+  activityKind?: AiActivityKind;
+  activityId?: string;
   signal?: AbortSignal;
   coordinator?: SlotPoolCoordinator;
   syncSlots: (next: ApiKeySlot[]) => void;
@@ -3492,6 +3690,16 @@ async function auditQuestionsWithSixAgentCouncil(params: {
     labelPrefix,
     syncSlots,
   } = params;
+  const auditActivityKind = params.activityKind ?? 'questions';
+  const emitAuditTrace = (evt: GenerationTraceEvent) => {
+    const normalized: GenerationTraceEvent = {
+      ...evt,
+      activityKind: evt.activityKind ?? auditActivityKind,
+      activityLabel: evt.activityLabel ?? getAiActivityDisplayLabel(auditActivityKind, 'id'),
+    };
+    emitAiTraceEvent(normalized);
+    params.onTraceEvent?.(normalized);
+  };
 
   const evidenceContext =
     studySet && studySet.materials.length > 0
@@ -3516,6 +3724,12 @@ async function auditQuestionsWithSixAgentCouncil(params: {
       availableModels: params.availableModels,
       allowModelFallback: false,
       agentRole: 'substance_critic',
+      artifactType: 'audit',
+      activityKind: auditActivityKind,
+      activityId: params.activityId,
+      activityPhase: isPostReconcile
+        ? `Verifikasi ulang buta pasca-rekonsiliasi${tag}`
+        : `Audit Kritikus Ilmu${tag}`,
       temperature: 0.12,
       maxTokens: isPostReconcile ? 3600 : 4500,
       useJsonMode: true,
@@ -3523,6 +3737,7 @@ async function auditQuestionsWithSixAgentCouncil(params: {
       stream: true,
       signal: params.signal,
       _slotCoordinator: params.coordinator,
+      onTraceEvent: params.onTraceEvent,
       messages: [
         {
           role: 'system',
@@ -3603,6 +3818,10 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${substancePay
         availableModels: params.availableModels,
         allowModelFallback: false,
         agentRole: 'psychometric_critic',
+        artifactType: 'audit',
+        activityKind: auditActivityKind,
+        activityId: params.activityId,
+        activityPhase: `Audit Psikometrik Bloom${tag}`,
         temperature: 0.2,
         maxTokens: 4500,
         useJsonMode: true,
@@ -3610,6 +3829,7 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${substancePay
         stream: true,
         signal: params.signal,
         _slotCoordinator: params.coordinator,
+        onTraceEvent: params.onTraceEvent,
         messages: [
           {
             role: 'system',
@@ -3658,6 +3878,10 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
         availableModels: params.availableModels,
         allowModelFallback: false,
         agentRole: 'editorial_critic',
+        artifactType: 'audit',
+        activityKind: auditActivityKind,
+        activityId: params.activityId,
+        activityPhase: `Audit Editor Visual${tag}`,
         temperature: 0.2,
         maxTokens: 4800,
         useJsonMode: true,
@@ -3665,6 +3889,7 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
         stream: true,
         signal: params.signal,
         _slotCoordinator: params.coordinator,
+        onTraceEvent: params.onTraceEvent,
         messages: [
           {
             role: 'system',
@@ -3713,6 +3938,10 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
         availableModels: params.availableModels,
         allowModelFallback: false,
         agentRole: 'arbitrator',
+        artifactType: 'audit',
+        activityKind: auditActivityKind,
+        activityId: params.activityId,
+        activityPhase: `Arbitrasi & Rekonsiliasi${tag}`,
         temperature: 0.15,
         maxTokens: 6144,
         useJsonMode: true,
@@ -3720,6 +3949,7 @@ Return ONLY valid JSON with one entry for EVERY question index 0..${candidates.l
         stream: true,
         signal: params.signal,
         _slotCoordinator: params.coordinator,
+        onTraceEvent: params.onTraceEvent,
         messages: [
           {
             role: 'system',
@@ -3775,7 +4005,7 @@ Return ONLY valid JSON with one entry for EVERY disputed index:
           : info.reviseCount > 0
           ? 'revise'
           : 'pass';
-      params.onTraceEvent?.({
+      emitAuditTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'critic_substance',
@@ -3802,7 +4032,7 @@ Return ONLY valid JSON with one entry for EVERY disputed index:
           : info.reviseCount > 0
           ? 'revise'
           : 'pass';
-      params.onTraceEvent?.({
+      emitAuditTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'critic_psychometric',
@@ -3829,7 +4059,7 @@ Return ONLY valid JSON with one entry for EVERY disputed index:
           : info.reviseCount > 0
           ? 'revise'
           : 'pass';
-      params.onTraceEvent?.({
+      emitAuditTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'critic_editorial',
@@ -3848,7 +4078,7 @@ Return ONLY valid JSON with one entry for EVERY disputed index:
       });
     },
     onArbitratorDone: (info) => {
-      params.onTraceEvent?.({
+      emitAuditTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'arbitrator',
@@ -3869,7 +4099,7 @@ Return ONLY valid JSON with one entry for EVERY disputed index:
       });
     },
     onPostReconcileDone: (info) => {
-      params.onTraceEvent?.({
+      emitAuditTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'verify_hots',
@@ -3931,6 +4161,8 @@ async function runEnglishPostAuditChecks(params: {
   model: string;
   slotModelOverrides?: SlotModelOverrides;
   availableModels?: CoarenaModel[];
+  activityKind?: AiActivityKind;
+  activityId?: string;
   signal?: AbortSignal;
   coordinator?: SlotPoolCoordinator;
   syncSlots: (next: ApiKeySlot[]) => void;
@@ -3983,6 +4215,7 @@ async function runEnglishPostAuditChecks(params: {
     });
   }
 
+  const postActKind = params.activityKind ?? 'questions';
   const runGrammarTask = async () => {
     if (englishGrammarMcqs.length === 0) return;
     try {
@@ -3993,11 +4226,17 @@ async function runEnglishPostAuditChecks(params: {
         slotModelOverrides: params.slotModelOverrides,
         availableModels: params.availableModels,
         allowModelFallback: false,
+        artifactType: 'audit',
+        activityKind: postActKind,
+        activityId: params.activityId,
+        activityPhase: 'Audit keunikan grammar bahasa Inggris',
+        reasoningMode: 'disabled',
         temperature: 0.1,
         maxTokens: 1500,
         useJsonMode: true,
         signal: params.signal,
         _slotCoordinator: params.coordinator,
+        onTraceEvent: params.onTraceEvent,
         messages: [
           {
             role: 'system',
@@ -4092,11 +4331,17 @@ Return ONLY valid JSON:
         slotModelOverrides: params.slotModelOverrides,
         availableModels: params.availableModels,
         allowModelFallback: false,
+        artifactType: 'audit',
+        activityKind: postActKind,
+        activityId: params.activityId,
+        activityPhase: 'Verifikasi passage reading bahasa Inggris',
+        reasoningMode: 'disabled',
         temperature: 0.1,
         maxTokens: 1800,
         useJsonMode: true,
         signal: params.signal,
         _slotCoordinator: params.coordinator,
+        onTraceEvent: params.onTraceEvent,
         messages: [
           {
             role: 'system',
@@ -4241,9 +4486,29 @@ export async function generateAdaptiveQuestions(params: {
     batchQuestions: QuestionItem[],
     meta: { batchIndex: number; totalBatches: number; usedSlotIndex: number; requestId: string }
   ) => void;
+  activityKind?: 'questions' | 'exam';
 }): Promise<{ questions: QuestionItem[]; usedSlotIndex: number; requestId: string }> {
   throwIfAborted(params.signal);
   const { studySet, count, likertLevel, activeIndicators } = params;
+  const activityKind: AiActivityKind = params.activityKind ?? 'questions';
+  const activityId = beginAiActivity({
+    kind: activityKind,
+    phaseLabelId: `Menyiapkan ${count} soal (${studySet.title || 'Materi'})`,
+    phaseLabelEn: `Preparing ${count} questions (${studySet.title || 'Study'})`,
+    modelId: params.model,
+    slotIndex: params.activeSlotIndex,
+  });
+  const emitTrace = (evt: GenerationTraceEvent) => {
+    const enriched: GenerationTraceEvent = {
+      ...evt,
+      activityKind: evt.activityKind ?? activityKind,
+      activityLabel: evt.activityLabel ?? getAiActivityDisplayLabel(activityKind, 'id'),
+    };
+    emitAiTraceEvent(enriched);
+    params.onTraceEvent?.(enriched);
+  };
+
+  try {
 
   const learnerProfile =
     params.learnerProfile ?? buildLearnerAdaptiveProfile(studySet, params.feedbackLogs);
@@ -4309,7 +4574,7 @@ export async function generateAdaptiveQuestions(params: {
     if (searchRes) {
       autonomousGroundingBlock = searchRes.contextBlock;
       fullContext = [fullContext, autonomousGroundingBlock].filter(Boolean).join('\n\n');
-      params.onTraceEvent?.({
+      emitTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'parallel',
@@ -4375,7 +4640,7 @@ export async function generateAdaptiveQuestions(params: {
     return `${r.preferredSlot}. ${r.shortNameId} → Slot ${a.assignedSlotIndex} (${a.modelId})`;
   }).join('\n');
 
-  params.onTraceEvent?.({
+  emitTrace({
     id: makeTraceId(),
     timestamp: Date.now(),
     phase: 'parallel',
@@ -4482,8 +4747,10 @@ export async function generateAdaptiveQuestions(params: {
         onSlotsChange: syncSlots,
         onActiveSlotChange: syncActiveSlot,
         onRotationNotice: params.onRotationNotice,
-        onTraceEvent: params.onTraceEvent,
+        onTraceEvent: emitTrace,
         onStreamUpdate: emitLiveThinkingMerged,
+        activityKind,
+        activityId,
       });
       batchQuestions = res.questions;
       chunkSlot = res.usedSlotIndex;
@@ -4506,7 +4773,7 @@ export async function generateAdaptiveQuestions(params: {
         params.onRotationNotice?.(
           `Batch ${batchTarget} soal dipecah ke mode ringkas (${subCounts.join(' + ')}) agar JSON stabil...`
         );
-        params.onTraceEvent?.({
+        emitTrace({
           id: makeTraceId(),
           timestamp: Date.now(),
           phase: 'model_fallback',
@@ -4545,8 +4812,10 @@ export async function generateAdaptiveQuestions(params: {
             onSlotsChange: syncSlots,
             onActiveSlotChange: syncActiveSlot,
             onRotationNotice: params.onRotationNotice,
-            onTraceEvent: params.onTraceEvent,
+            onTraceEvent: emitTrace,
             onStreamUpdate: emitLiveThinkingMerged,
+            activityKind,
+            activityId,
           });
           batchQuestions = [...batchQuestions, ...subRes.questions];
           chunkSlot = subRes.usedSlotIndex;
@@ -4568,7 +4837,7 @@ export async function generateAdaptiveQuestions(params: {
     );
     seenQuestionsPool.push(...uniqueBatch);
     if (droppedCount > 0) {
-      params.onTraceEvent?.({
+      emitTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'dedupe',
@@ -4593,7 +4862,7 @@ export async function generateAdaptiveQuestions(params: {
         mappingSourceHint: params.mappingSourceHint,
       }).map((fq) => stampLocalFallbackAudit(fq));
       chunkFinal = [...chunkFinal, ...localFill];
-      params.onTraceEvent?.({
+      emitTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'local_fallback',
@@ -4616,7 +4885,7 @@ export async function generateAdaptiveQuestions(params: {
 
     if (allLintFixes.length > 0 || lintWarningsByQId.size > 0) {
       const uniqueFixes = Array.from(new Set(allLintFixes));
-      params.onTraceEvent?.({
+      emitTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'layout_linter',
@@ -4662,7 +4931,9 @@ export async function generateAdaptiveQuestions(params: {
         coordinator,
         syncSlots,
         onRotationNotice: params.onRotationNotice,
-        onTraceEvent: params.onTraceEvent,
+        onTraceEvent: emitTrace,
+        activityKind,
+        activityId,
       });
 
       if (auditRes.rejectedReasons.length > 0) {
@@ -4710,8 +4981,10 @@ export async function generateAdaptiveQuestions(params: {
             onSlotsChange: syncSlots,
             onActiveSlotChange: syncActiveSlot,
             onRotationNotice: params.onRotationNotice,
-            onTraceEvent: params.onTraceEvent,
+            onTraceEvent: emitTrace,
             onStreamUpdate: emitLiveThinkingMerged,
+            activityKind,
+            activityId,
           });
 
           const lintedRebuilt = rebuildRes.questions
@@ -4734,7 +5007,9 @@ export async function generateAdaptiveQuestions(params: {
               coordinator,
               syncSlots,
               onRotationNotice: params.onRotationNotice,
-              onTraceEvent: params.onTraceEvent,
+              onTraceEvent: emitTrace,
+              activityKind,
+              activityId,
             });
             const verifiedRebuilt = rebuiltAudit.auditedQuestions.map((aq) => {
               const notePrefix = `Hasil rebuild Builder (Slot ${rebuildRes.usedSlotIndex}) pengganti soal ditolak. `;
@@ -4786,7 +5061,9 @@ export async function generateAdaptiveQuestions(params: {
       coordinator,
       syncSlots,
       onRotationNotice: params.onRotationNotice,
-      onTraceEvent: params.onTraceEvent,
+      onTraceEvent: emitTrace,
+      activityKind,
+      activityId,
     });
 
     throwIfAborted(params.signal);
@@ -4809,7 +5086,7 @@ export async function generateAdaptiveQuestions(params: {
       .map((_, bIdx) => `B${bIdx + 1}→Slot ${healthyRanked[bIdx % healthyRanked.length].slotIndex}`)
       .join(' · ');
 
-    params.onTraceEvent?.({
+    emitTrace({
       id: makeTraceId(),
       timestamp: Date.now(),
       phase: 'parallel',
@@ -4845,11 +5122,14 @@ export async function generateAdaptiveQuestions(params: {
     }
   }
 
-  return {
-    questions: batchResults.flat().slice(0, count),
-    usedSlotIndex: lastUsedSlot,
-    requestId: lastRequestId,
-  };
+    return {
+      questions: batchResults.flat().slice(0, count),
+      usedSlotIndex: lastUsedSlot,
+      requestId: lastRequestId,
+    };
+  } finally {
+    endAiActivity(activityId);
+  }
 }
 
 /**
@@ -4901,32 +5181,54 @@ export async function reauditUnverifiedQuestions(params: {
     params.slotModelOverrides
   );
   const context = buildMaterialContext(params.studySet);
-
-  const auditRes = await auditQuestionsWithSixAgentCouncil({
-    studySet: params.studySet,
-    candidates: aiOnly,
-    context,
-    likertLevel: params.studySet.likertLevel,
-    liveSlots,
-    roleMap,
-    model: params.model,
-    slotModelOverrides: params.slotModelOverrides,
-    availableModels: params.availableModels,
-    labelPrefix: 'Auto Re-Audit Latar',
-    signal: params.signal,
-    coordinator,
-    syncSlots,
-    onTraceEvent: params.onTraceEvent,
+  const activityId = beginAiActivity({
+    kind: 'questions',
+    phaseLabelId: `Auto re-audit ${aiOnly.length} soal latar`,
+    phaseLabelEn: `Background re-auditing ${aiOnly.length} questions`,
+    modelId: params.model,
+    slotIndex: params.activeSlotIndex,
   });
+  const emitTrace = (evt: GenerationTraceEvent) => {
+    const enriched: GenerationTraceEvent = {
+      ...evt,
+      activityKind: evt.activityKind ?? 'questions',
+      activityLabel: evt.activityLabel ?? getAiActivityDisplayLabel('questions', 'id'),
+    };
+    emitAiTraceEvent(enriched);
+    params.onTraceEvent?.(enriched);
+  };
 
-  for (const aq of auditRes.auditedQuestions) {
-    updatedById.set(aq.id, aq);
-  }
-  for (const rq of auditRes.rejectedQuestions) {
-    updatedById.set(rq.id, rq);
-  }
+  try {
+    const auditRes = await auditQuestionsWithSixAgentCouncil({
+      studySet: params.studySet,
+      candidates: aiOnly,
+      context,
+      likertLevel: params.studySet.likertLevel,
+      liveSlots,
+      roleMap,
+      model: params.model,
+      slotModelOverrides: params.slotModelOverrides,
+      availableModels: params.availableModels,
+      labelPrefix: 'Auto Re-Audit Latar',
+      signal: params.signal,
+      coordinator,
+      syncSlots,
+      onTraceEvent: emitTrace,
+      activityKind: 'questions',
+      activityId,
+    });
 
-  return { updatedById };
+    for (const aq of auditRes.auditedQuestions) {
+      updatedById.set(aq.id, aq);
+    }
+    for (const rq of auditRes.rejectedQuestions) {
+      updatedById.set(rq.id, rq);
+    }
+
+    return { updatedById };
+  } finally {
+    endAiActivity(activityId);
+  }
 }
 
 export async function gradeActivePassiveRewriteWithAi(params: {
@@ -4961,6 +5263,9 @@ export async function gradeActivePassiveRewriteWithAi(params: {
       temperature: 0.1,
       maxTokens: 700,
       useJsonMode: true,
+      reasoningMode: 'disabled',
+      activityKind: 'utility',
+      activityPhase: 'Evaluasi tata bahasa aktif/pasif',
       signal: params.signal,
       onSlotMutate: params.onSlotMutate,
       messages: [
@@ -5096,8 +5401,12 @@ Explanation: ${originalQuestion.explanationBullets.join(' ')}${kgConceptHint}`;
     slotModelOverrides: params.slotModelOverrides,
     taskTier: 'high',
     temperature: 0.55,
-    maxTokens: 2100,
+    maxTokens: 2800,
     useJsonMode: true,
+    reasoningMode: 'low',
+    stream: true,
+    activityKind: 'remedial',
+    activityPhase: 'Menyusun soal remedial adaptif',
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages: [
@@ -5406,6 +5715,8 @@ async function generateStudyGuideChunkResilient(params: {
   onRotationNotice?: (msg: string) => void;
   onTraceEvent?: (evt: GenerationTraceEvent) => void;
   onStreamUpdate?: FailoverCallOptions['onStreamUpdate'];
+  activityKind?: AiActivityKind;
+  activityId?: string;
 }): Promise<{
   overview?: string;
   conceptConnections?: string[];
@@ -5525,6 +5836,9 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
     useJsonMode: true,
     reasoningMode: params.leanMode ? 'disabled' : 'low',
     stream: true,
+    activityKind: params.activityKind ?? 'study_guide',
+    activityId: params.activityId,
+    activityPhase: `Menyusun Study Guide Segmen ${params.segmentIndex + 1}/${params.totalSegments}`,
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     _slotCoordinator: params._slotCoordinator,
@@ -5546,20 +5860,6 @@ MATHEMATICS, MATRIX & CALCULUS (I–III) VISUAL GUIDE RULES:
     onActiveSlotChange: params.onActiveSlotChange,
     onRotationNotice: params.onRotationNotice,
   });
-
-  if (result.thinking) {
-    params.onTraceEvent?.({
-      id: makeTraceId(),
-      timestamp: Date.now(),
-      phase: 'stream_thinking',
-      slotIndex: result.usedSlotIndex,
-      modelId: result.modelId,
-      batchLabel: `Study Guide Segmen ${params.segmentIndex + 1}`,
-      title: `Jejak berpikir Penulis Study Guide (${result.thinking.length} karakter)`,
-      detail: result.thinking.slice(0, 220),
-      latencyMs: result.latencyMs,
-    });
-  }
 
   let parsed = parseStudyGuidePayloadWithSalvage(result.content);
 
@@ -5635,6 +5935,24 @@ export async function generateStudyGuide(params: {
   onLiveThinking?: (text: string) => void;
 }): Promise<StudyGuideData> {
   throwIfAborted(params.signal);
+  const sgActivityId = beginAiActivity({
+    kind: 'study_guide',
+    phaseLabelId: `Menyiapkan Study Guide (${params.studySet.title || 'Materi'})`,
+    phaseLabelEn: `Preparing Study Guide (${params.studySet.title || 'Study'})`,
+    modelId: params.model,
+    slotIndex: params.activeSlotIndex,
+  });
+  const emitTrace = (evt: GenerationTraceEvent) => {
+    const enriched: GenerationTraceEvent = {
+      ...evt,
+      activityKind: evt.activityKind ?? 'study_guide',
+      activityLabel: evt.activityLabel ?? getAiActivityDisplayLabel('study_guide', 'id'),
+    };
+    emitAiTraceEvent(enriched);
+    params.onTraceEvent?.(enriched);
+  };
+
+  try {
   const currentMaterialFp = computeMaterialFingerprint(params.studySet);
   const initialKgFp = params.studySet.knowledgeGraph
     ? computeKnowledgeGraphContentFingerprint(params.studySet.knowledgeGraph)
@@ -5670,7 +5988,7 @@ export async function generateStudyGuide(params: {
       })
     ) {
       recordCacheEvent(true);
-      params.onTraceEvent?.({
+      emitTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'complete',
@@ -5683,7 +6001,7 @@ export async function generateStudyGuide(params: {
     if (cachedSg) {
       recordCacheEvent(true);
       const stats = sharedArtifactCache.getStats();
-      params.onTraceEvent?.({
+      emitTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'complete',
@@ -5701,7 +6019,7 @@ export async function generateStudyGuide(params: {
     structuredSegmentTokenBudget: 18000,
     multiSegmentMaxChars: 18000,
   });
-  params.onTraceEvent?.({
+  emitTrace({
     id: makeTraceId(),
     timestamp: Date.now(),
     phase: 'architect',
@@ -5726,7 +6044,7 @@ export async function generateStudyGuide(params: {
     throwIfAborted(params.signal);
     if (searchRes) {
       segments = segments.map((seg) => `${seg}\n\n${searchRes.contextBlock}`);
-      params.onTraceEvent?.({
+      emitTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'architect',
@@ -5820,7 +6138,7 @@ export async function generateStudyGuide(params: {
         ? `Agen 1 Penulis (Slot ${preferredSlot}) menyusun Study Guide mendalam Segmen ${i + 1}/${segments.length}...`
         : `Agen 1 Penulis (Slot ${preferredSlot}) menyusun Study Guide mendalam & Checklist acuan materi...`;
     params.onProgress?.(segMsg);
-    params.onTraceEvent?.({
+    emitTrace({
       id: makeTraceId(),
       timestamp: Date.now(),
       phase: 'architect',
@@ -5852,8 +6170,10 @@ export async function generateStudyGuide(params: {
         onSlotsChange: syncSlots,
         onActiveSlotChange: keepPrimarySlot,
         onRotationNotice: params.onRotationNotice,
-        onTraceEvent: params.onTraceEvent,
+        onTraceEvent: emitTrace,
         onStreamUpdate: handleStreamUpdate,
+        activityKind: 'study_guide',
+        activityId: sgActivityId,
       });
 
       if (chunkRes.sections.length > 0) {
@@ -5908,8 +6228,10 @@ export async function generateStudyGuide(params: {
             onSlotsChange: syncSlots,
             onActiveSlotChange: keepPrimarySlot,
             onRotationNotice: params.onRotationNotice,
-            onTraceEvent: params.onTraceEvent,
+            onTraceEvent: emitTrace,
             onStreamUpdate: handleStreamUpdate,
+            activityKind: 'study_guide',
+            activityId: sgActivityId,
           });
           if (subRes.sections.length > 0) {
             if (subRes.overview) mergedOverviews.push(subRes.overview);
@@ -5998,7 +6320,7 @@ export async function generateStudyGuide(params: {
     params.onRotationNotice?.(
       'Semua jalur AI Study Guide gagal/limit — menyusun Study Guide Cadangan Lokal langsung dari materi Anda.'
     );
-    params.onTraceEvent?.({
+    emitTrace({
       id: makeTraceId(),
       timestamp: Date.now(),
       phase: 'local_fallback',
@@ -6050,7 +6372,7 @@ export async function generateStudyGuide(params: {
         params.slotModelOverrides
       ),
       onProgress: params.onProgress,
-      onTraceEvent: params.onTraceEvent,
+      onTraceEvent: emitTrace,
       callAgent: async ({ role, preferredSlot, systemPrompt, userPrompt, maxTokens, temperature }) => {
         throwIfAborted(params.signal);
         const roleLabel =
@@ -6075,6 +6397,9 @@ export async function generateStudyGuide(params: {
           useJsonMode: true,
           reasoningMode: role === 'chief_editor' ? 'low' : 'disabled',
           stream: true,
+          activityKind: 'study_guide',
+          activityId: sgActivityId,
+          activityPhase: `${roleLabel} Study Guide`,
           signal: params.signal,
           onSlotMutate: params.onSlotMutate,
           _slotCoordinator: coordinator,
@@ -6090,7 +6415,7 @@ export async function generateStudyGuide(params: {
               );
             }
           },
-          onTraceEvent: params.onTraceEvent,
+          onTraceEvent: emitTrace,
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userPrompt },
@@ -6137,10 +6462,13 @@ export async function generateStudyGuide(params: {
         useJsonMode: true,
         reasoningMode: 'disabled',
         stream: true,
+        activityKind: 'study_guide',
+        activityId: sgActivityId,
+        activityPhase: isRepair ? 'Perbaikan Terarah Study Guide' : 'Evaluasi Kualitas Study Guide',
         signal: params.signal,
         onSlotMutate: params.onSlotMutate,
         _slotCoordinator: coordinator,
-        onTraceEvent: params.onTraceEvent,
+        onTraceEvent: emitTrace,
         messages: [
           { role: 'system', content: req.systemPrompt },
           { role: 'user', content: req.userPrompt },
@@ -6234,7 +6562,7 @@ export async function generateStudyGuide(params: {
       evalSlotIndex = evalRes.usedSlotIndex;
       evaluationSummary = evalRes.evaluation;
 
-      params.onTraceEvent?.({
+      emitTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'critic_substance',
@@ -6323,7 +6651,7 @@ export async function generateStudyGuide(params: {
             ? 'Integritas struktural pasca-perbaikan lulus; verifikasi semantik terarah belum dijalankan.'
             : 'Perbaikan belum lulus integritas struktural; verifikasi semantik menunggu.';
         }
-        params.onTraceEvent?.({
+        emitTrace({
           id: makeTraceId(),
           timestamp: Date.now(),
           phase: 'arbitrator',
@@ -6442,7 +6770,10 @@ export async function generateStudyGuide(params: {
     sharedArtifactCache.set(sgCacheDesc, studyGuideResult);
   }
 
-  return studyGuideResult;
+    return studyGuideResult;
+  } finally {
+    endAiActivity(sgActivityId);
+  }
 }
 
 export async function generateFlashcards(params: {
@@ -6482,8 +6813,10 @@ export async function generateFlashcards(params: {
       temperature: 0.6,
       maxTokens: 5200,
       useJsonMode: true,
-      reasoningMode: 'disabled',
+      reasoningMode: 'low',
       stream: true,
+      activityKind: 'flashcards',
+      activityPhase: `Membuat ${params.count} kartu hafalan`,
       signal: params.signal,
       onSlotMutate: params.onSlotMutate,
       messages: [
@@ -6652,6 +6985,8 @@ If the student asks for a 3D Calculus visualization (3D surface z=f(x,y), tangen
     maxTokens: 4800,
     reasoningMode: 'low',
     stream: true,
+    activityKind: 'tutor',
+    activityPhase: 'Menjawab pertanyaan di Tutor AI',
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages,
@@ -6731,6 +7066,9 @@ export async function generateGraphFromPrompt(params: {
     temperature: 0.35,
     maxTokens: 1800,
     useJsonMode: true,
+    reasoningMode: 'disabled',
+    activityKind: 'visual_lab',
+    activityPhase: 'Membuat grafik ilmiah 2D',
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages: [
@@ -6814,6 +7152,9 @@ export async function generateCalculus3DFromPrompt(params: {
     temperature: 0.35,
     maxTokens: 1800,
     useJsonMode: true,
+    reasoningMode: 'disabled',
+    activityKind: 'visual_lab',
+    activityPhase: 'Membuat visual kalkulus 3D',
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages: [
@@ -6867,6 +7208,7 @@ export async function generateKnowledgeGraph(params: {
   onRotationNotice?: (msg: string) => void;
   onProgress?: (msg: string) => void;
   onTraceEvent?: (evt: GenerationTraceEvent) => void;
+  activityKind?: 'knowledge_graph' | 'mind_map';
 }): Promise<KnowledgeGraphData> {
   throwIfAborted(params.signal);
   const context = buildMaterialContext(params.studySet);
@@ -6874,6 +7216,31 @@ export async function generateKnowledgeGraph(params: {
     throw new Error('Tambahkan materi atau isi topik terlebih dahulu untuk membangun Knowledge Graph.');
   }
 
+  const activityKind: AiActivityKind = params.activityKind ?? 'knowledge_graph';
+  const kgActivityId = beginAiActivity({
+    kind: activityKind,
+    phaseLabelId:
+      activityKind === 'mind_map'
+        ? `Membangun Peta Konsep (${params.studySet.title || 'Materi'})`
+        : `Membangun Knowledge Graph (${params.studySet.title || 'Materi'})`,
+    phaseLabelEn:
+      activityKind === 'mind_map'
+        ? `Building Concept Mind Map (${params.studySet.title || 'Study'})`
+        : `Building Knowledge Graph (${params.studySet.title || 'Study'})`,
+    modelId: params.model,
+    slotIndex: params.activeSlotIndex,
+  });
+  const emitTrace = (evt: GenerationTraceEvent) => {
+    const enriched: GenerationTraceEvent = {
+      ...evt,
+      activityKind: evt.activityKind ?? activityKind,
+      activityLabel: evt.activityLabel ?? getAiActivityDisplayLabel(activityKind, 'id'),
+    };
+    emitAiTraceEvent(enriched);
+    params.onTraceEvent?.(enriched);
+  };
+
+  try {
   const currentFingerprint = computeMaterialFingerprint(params.studySet);
   const kgCacheDesc = {
     materialFingerprint: currentFingerprint,
@@ -6908,7 +7275,7 @@ export async function generateKnowledgeGraph(params: {
     if (cachedKg) {
       recordCacheEvent(true);
       const stats = sharedArtifactCache.getStats();
-      params.onTraceEvent?.({
+      emitTrace({
         id: makeTraceId(),
         timestamp: Date.now(),
         phase: 'complete',
@@ -6922,7 +7289,7 @@ export async function generateKnowledgeGraph(params: {
   }
 
   params.onProgress?.('Mendekomposisi struktur materi & mengekstrak entitas Knowledge Graph 4-Layer...');
-  params.onTraceEvent?.({
+  emitTrace({
     id: makeTraceId(),
     timestamp: Date.now(),
     phase: 'architect',
@@ -6965,7 +7332,7 @@ export async function generateKnowledgeGraph(params: {
       structuredSegmentTokenBudget: 18000,
       multiSegmentMaxChars: 18000,
     });
-    params.onTraceEvent?.({
+    emitTrace({
       id: makeTraceId(),
       timestamp: Date.now(),
       phase: 'architect',
@@ -7131,11 +7498,15 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           temperature: 0.3,
           maxTokens: segments.length > 1 ? 6500 : 8000,
           useJsonMode: true,
-          reasoningMode: 'disabled',
+          reasoningMode: 'low',
           stream: true,
+          activityKind,
+          activityId: kgActivityId,
+          activityPhase: `Ekstraksi KG segmen ${chunkIndex + 1}/${segments.length}`,
           signal: params.signal,
           onSlotMutate: params.onSlotMutate,
           _slotCoordinator: coordinator,
+          onTraceEvent: emitTrace,
           messages: [
             { role: 'system', content: `${UNTRUSTED_SOURCE_DIRECTIVE}\n${systemPrompt}` },
             {
@@ -7275,9 +7646,13 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           useJsonMode: true,
           reasoningMode: 'disabled',
           stream: true,
+          activityKind,
+          activityId: kgActivityId,
+          activityPhase: 'Verifikasi Substansi Knowledge Graph',
           signal: params.signal,
           onSlotMutate: params.onSlotMutate,
           _slotCoordinator: coordinator,
+          onTraceEvent: emitTrace,
           messages: [
             {
               role: 'system',
@@ -7304,9 +7679,13 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
           useJsonMode: true,
           reasoningMode: 'disabled',
           stream: true,
+          activityKind,
+          activityId: kgActivityId,
+          activityPhase: 'Verifikasi Struktur DAG Knowledge Graph',
           signal: params.signal,
           onSlotMutate: params.onSlotMutate,
           _slotCoordinator: coordinator,
+          onTraceEvent: emitTrace,
           messages: [
             {
               role: 'system',
@@ -7430,9 +7809,13 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
             useJsonMode: true,
             reasoningMode: 'disabled',
             stream: false,
+            activityKind,
+            activityId: kgActivityId,
+            activityPhase: 'Resolusi Konflik Knowledge Graph',
             signal: params.signal,
             onSlotMutate: params.onSlotMutate,
             _slotCoordinator: coordinator,
+            onTraceEvent: emitTrace,
             messages: [
               { role: 'system', content: prompt.systemPrompt },
               { role: 'user', content: prompt.userPrompt },
@@ -7480,7 +7863,7 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
     }
 
     const cacheStats = sharedArtifactCache.getStats();
-    params.onTraceEvent?.({
+    emitTrace({
       id: makeTraceId(),
       timestamp: Date.now(),
       phase: 'arbitrator',
@@ -7496,7 +7879,7 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
     params.onRotationNotice?.(
       'Gagal menghasilkan Knowledge Graph via AI — mengaktifkan Knowledge Graph Cadangan Lokal.'
     );
-    params.onTraceEvent?.({
+    emitTrace({
       id: makeTraceId(),
       timestamp: Date.now(),
       phase: 'local_fallback',
@@ -7504,6 +7887,9 @@ ${SUBSTANCE_ONLY_PROMPT_RULE}
       detail: 'Menyusun simpul 4-layer dan relasi prasyarat secara deterministik.',
     });
     return buildFallbackKnowledgeGraph(params.studySet);
+  }
+  } finally {
+    endAiActivity(kgActivityId);
   }
 }
 
@@ -7520,6 +7906,7 @@ export async function generateKnowledgeGraphAndMindMap(params: {
   onRotationNotice?: (msg: string) => void;
   onProgress?: (msg: string) => void;
   onTraceEvent?: (evt: GenerationTraceEvent) => void;
+  activityKind?: 'knowledge_graph' | 'mind_map';
 }): Promise<{ knowledgeGraph: KnowledgeGraphData; mindMap: MindMapData }> {
   throwIfAborted(params.signal);
   const existingKg = params.studySet.knowledgeGraph;
@@ -7548,7 +7935,10 @@ export async function generateConceptMindMap(params: {
   onProgress?: (msg: string) => void;
   onTraceEvent?: (evt: GenerationTraceEvent) => void;
 }): Promise<MindMapData> {
-  const { mindMap } = await generateKnowledgeGraphAndMindMap(params);
+  const { mindMap } = await generateKnowledgeGraphAndMindMap({
+    ...params,
+    activityKind: 'mind_map',
+  });
   return mindMap;
 }
 
@@ -7597,8 +7987,12 @@ export async function analyzeMistakePatterns(params: {
     slotModelOverrides: params.slotModelOverrides,
     taskTier: 'high',
     temperature: 0.4,
-    maxTokens: 2200,
+    maxTokens: 3200,
     useJsonMode: true,
+    reasoningMode: 'low',
+    stream: true,
+    activityKind: 'mistake_analysis',
+    activityPhase: 'Menganalisis pola kesalahan belajar',
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages: [
@@ -7721,24 +8115,36 @@ export async function generateWeakSpotDrillQuestions(params: {
     }
   };
 
-  const result = await callCoarenaWithFailover({
-    slots: coordinator.getSlots(),
-    activeSlotIndex: params.activeSlotIndex,
-    model: params.model,
-    slotModelOverrides: params.slotModelOverrides,
-    taskTier: 'high',
-    temperature: 0.55,
-    maxTokens: 6144,
-    useJsonMode: true,
-    reasoningMode: 'low',
-    stream: true,
-    signal: params.signal,
-    onSlotMutate: params.onSlotMutate,
-    _slotCoordinator: coordinator,
-    messages: [
-      {
-        role: 'system',
-        content: `You are an adaptive remediation designer creating a Weak-Spot Drill.
+  const drillActivityId = beginAiActivity({
+    kind: 'weak_spot_drill',
+    phaseLabelId: `Menyusun ${params.count} soal latihan titik lemah`,
+    phaseLabelEn: `Preparing ${params.count} weak-spot drill questions`,
+    modelId: params.model,
+    slotIndex: params.activeSlotIndex,
+  });
+
+  try {
+    const result = await callCoarenaWithFailover({
+      slots: coordinator.getSlots(),
+      activeSlotIndex: params.activeSlotIndex,
+      model: params.model,
+      slotModelOverrides: params.slotModelOverrides,
+      taskTier: 'high',
+      temperature: 0.55,
+      maxTokens: 6144,
+      useJsonMode: true,
+      reasoningMode: 'low',
+      stream: true,
+      activityKind: 'weak_spot_drill',
+      activityId: drillActivityId,
+      activityPhase: `Merancang ${params.count} soal titik lemah`,
+      signal: params.signal,
+      onSlotMutate: params.onSlotMutate,
+      _slotCoordinator: coordinator,
+      messages: [
+        {
+          role: 'system',
+          content: `You are an adaptive remediation designer creating a Weak-Spot Drill.
 ${buildLanguageInstruction(params.studySet.language)}
 Target difficulty: Likert ${likertLevel}/6.
 Generate ${params.count} fresh questions targeting the misconceptions and Knowledge Graph prerequisite gaps below (keep single_choice dominant, include solutionSteps and targetConceptIds):
@@ -7761,81 +8167,86 @@ Return ONLY valid JSON:
     }
   ]
 }`,
-      },
-      {
-        role: 'user',
-        content: `Study Topic: ${formatSourceLabelForPrompt(params.studySet.title)}\n\nMissed Questions to Drill:\n${weakPrompt}${kgGapBlock}${kgContext}`,
-      },
-    ],
-    onSlotsChange: syncSlots,
-    onActiveSlotChange: params.onActiveSlotChange,
-    onRotationNotice: params.onRotationNotice,
-  });
+        },
+        {
+          role: 'user',
+          content: `Study Topic: ${formatSourceLabelForPrompt(params.studySet.title)}\n\nMissed Questions to Drill:\n${weakPrompt}${kgGapBlock}${kgContext}`,
+        },
+      ],
+      onSlotsChange: syncSlots,
+      onActiveSlotChange: params.onActiveSlotChange,
+      onRotationNotice: params.onRotationNotice,
+    });
 
-  throwIfAborted(params.signal);
+    throwIfAborted(params.signal);
 
-  const knownFilenames = getKnownMaterialFilenames(params.studySet.materials);
-  const rawQuestions = parseQuestionsWithSalvage(result.content);
-  const normalized = normalizeAiQuestionList({
-    rawList: rawQuestions,
-    studySet: params.studySet,
-    likertLevel,
-    activeIndicators,
-    targetItems: [],
-    requestId: result.requestId,
-    usedSlotIndex: result.usedSlotIndex,
-    modelId: result.modelId,
-    modelThinking: result.thinking,
-  })
-    .map((q) => sanitizeAndLintQuestion({ ...q, isRemedial: true }, { knownFilenames }))
-    .filter((r) => r.criticalDefects.length === 0)
-    .map((r) => r.question);
+    const knownFilenames = getKnownMaterialFilenames(params.studySet.materials);
+    const rawQuestions = parseQuestionsWithSalvage(result.content);
+    const normalized = normalizeAiQuestionList({
+      rawList: rawQuestions,
+      studySet: params.studySet,
+      likertLevel,
+      activeIndicators,
+      targetItems: [],
+      requestId: result.requestId,
+      usedSlotIndex: result.usedSlotIndex,
+      modelId: result.modelId,
+      modelThinking: result.thinking,
+    })
+      .map((q) => sanitizeAndLintQuestion({ ...q, isRemedial: true }, { knownFilenames }))
+      .filter((r) => r.criticalDefects.length === 0)
+      .map((r) => r.question);
 
-  if (normalized.length === 0) {
-    throw new Error('Gagal membangkitkan soal Weak-Spot Drill.');
+    if (normalized.length === 0) {
+      throw new Error('Gagal membangkitkan soal Weak-Spot Drill.');
+    }
+
+    const liveSlots = coordinator.getSlots();
+    const roleMap = resolveSixRoleAssignments(
+      liveSlots,
+      params.activeSlotIndex,
+      params.model,
+      params.slotModelOverrides
+    );
+    const drillContext = `${buildMaterialContext(params.studySet)}\n\nMISTAKES TARGETED:\n${weakPrompt}`;
+
+    const auditRes = await auditQuestionsWithSixAgentCouncil({
+      studySet: params.studySet,
+      candidates: normalized,
+      context: drillContext,
+      likertLevel,
+      liveSlots,
+      roleMap,
+      model: params.model,
+      slotModelOverrides: params.slotModelOverrides,
+      labelPrefix: 'Weak-Spot Drill',
+      signal: params.signal,
+      coordinator,
+      syncSlots,
+      onRotationNotice: params.onRotationNotice,
+      activityKind: 'weak_spot_drill',
+      activityId: drillActivityId,
+    });
+
+    const rejectedIds = new Set(auditRes.rejectedQuestions.map((rq) => rq.id));
+    const safeNormalized = normalized.filter((q) => !rejectedIds.has(q.id));
+    const finalDrill =
+      auditRes.auditedQuestions.length > 0
+        ? auditRes.auditedQuestions.map((q) => ({ ...q, isRemedial: true }))
+        : safeNormalized.map((q) => ({
+            ...q,
+            isRemedial: true,
+            auditSummary: normalizeAuditSummary({
+              ...(q.auditSummary || {}),
+              arbitratorDecision: 'unverified',
+              arbitratorNote: 'Soal remedial Weak-Spot Drill (audit belum selesai).',
+            }),
+          }));
+
+    return { questions: finalDrill, usedSlotIndex: result.usedSlotIndex };
+  } finally {
+    endAiActivity(drillActivityId);
   }
-
-  const liveSlots = coordinator.getSlots();
-  const roleMap = resolveSixRoleAssignments(
-    liveSlots,
-    params.activeSlotIndex,
-    params.model,
-    params.slotModelOverrides
-  );
-  const drillContext = `${buildMaterialContext(params.studySet)}\n\nMISTAKES TARGETED:\n${weakPrompt}`;
-
-  const auditRes = await auditQuestionsWithSixAgentCouncil({
-    studySet: params.studySet,
-    candidates: normalized,
-    context: drillContext,
-    likertLevel,
-    liveSlots,
-    roleMap,
-    model: params.model,
-    slotModelOverrides: params.slotModelOverrides,
-    labelPrefix: 'Weak-Spot Drill',
-    signal: params.signal,
-    coordinator,
-    syncSlots,
-    onRotationNotice: params.onRotationNotice,
-  });
-
-  const rejectedIds = new Set(auditRes.rejectedQuestions.map((rq) => rq.id));
-  const safeNormalized = normalized.filter((q) => !rejectedIds.has(q.id));
-  const finalDrill =
-    auditRes.auditedQuestions.length > 0
-      ? auditRes.auditedQuestions.map((q) => ({ ...q, isRemedial: true }))
-      : safeNormalized.map((q) => ({
-          ...q,
-          isRemedial: true,
-          auditSummary: normalizeAuditSummary({
-            ...(q.auditSummary || {}),
-            arbitratorDecision: 'unverified',
-            arbitratorNote: 'Soal remedial Weak-Spot Drill (audit belum selesai).',
-          }),
-        }));
-
-  return { questions: finalDrill, usedSlotIndex: result.usedSlotIndex };
 }
 
 export async function extractImageTextWithVision(params: {
@@ -7861,6 +8272,9 @@ export async function extractImageTextWithVision(params: {
     taskTier: 'medium',
     temperature: 0.2,
     maxTokens: 2000,
+    reasoningMode: 'disabled',
+    activityKind: 'vision',
+    activityPhase: `Mengekstrak teks gambar (${params.filename})`,
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages: [
@@ -7928,6 +8342,9 @@ export async function analyzePdfPageWithVision(params: {
     temperature: 0.2,
     maxTokens: 2200,
     useJsonMode: true,
+    reasoningMode: 'disabled',
+    activityKind: 'vision',
+    activityPhase: `Membaca PDF Hal. ${params.pageNumber}/${params.totalPages}`,
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages: [
@@ -8036,6 +8453,9 @@ export async function summarizeDigitalPdfPagesBatch(params: {
     temperature: 0.25,
     maxTokens: 2200,
     useJsonMode: true,
+    reasoningMode: 'disabled',
+    activityKind: 'vision',
+    activityPhase: `Meringkas ${params.pages.length} halaman PDF`,
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages: [
@@ -8127,8 +8547,11 @@ export async function startFeynmanChallenge(params: {
     slotModelOverrides: params.slotModelOverrides,
     taskTier: 'medium',
     temperature: 0.65,
-    maxTokens: 1200,
-    reasoningMode: 'disabled',
+    maxTokens: 2000,
+    reasoningMode: 'low',
+    stream: true,
+    activityKind: 'feynman',
+    activityPhase: `Memulai sesi Feynman (${params.topicTitle})`,
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages: [
@@ -8191,10 +8614,12 @@ export async function evaluateFeynmanExplanation(params: {
     slotModelOverrides: params.slotModelOverrides,
     taskTier: 'high',
     temperature: 0.4,
-    maxTokens: 3200,
+    maxTokens: 4200,
     useJsonMode: true,
-    reasoningMode: 'disabled',
+    reasoningMode: 'low',
     stream: true,
+    activityKind: 'feynman',
+    activityPhase: `Mengevaluasi penjelasan Feynman (${params.topicTitle})`,
     signal: params.signal,
     onSlotMutate: params.onSlotMutate,
     messages: [

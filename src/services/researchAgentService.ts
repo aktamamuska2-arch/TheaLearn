@@ -20,6 +20,14 @@ import { DEFAULT_SLOT_MODEL_OVERRIDES } from '../constants/agentRoles';
 import { formatHtmlBackendError, parseJsonResponseSafe } from '../utils/apiResponse';
 import { parseJsonResilient } from '../utils/jsonResilient';
 import {
+  beginAiActivity,
+  emitAiTraceEvent,
+  endAiActivity,
+  getAiActivityDisplayLabel,
+  updateAiActivity,
+  updateLiveThinking,
+} from '../utils/aiActivityTracker';
+import {
   buildProviderRequestHeaders,
   getProviderDisplayName,
   resolveEffectiveModelForProvider,
@@ -266,11 +274,14 @@ async function callSlotAgent(params: {
   userPrompt: string;
   temperature?: number;
   maxTokens?: number;
+  reasoningMode?: 'disabled' | 'low' | 'default';
+  activityId?: string;
+  phaseLabel?: string;
   signal?: AbortSignal;
   missionCallCount: Record<number, number>;
   onSlotsChange: (updated: ApiKeySlot[]) => void;
   onRotationNotice?: (msg: string) => void;
-}): Promise<{ content: string; usedSlotIndex: number; modelId: string }> {
+}): Promise<{ content: string; thinking?: string; usedSlotIndex: number; modelId: string }> {
   const ordered = [
     ...params.slots.filter((s) => s.slotIndex === params.preferredSlotIndex),
     ...params.slots.filter((s) => s.slotIndex !== params.preferredSlotIndex),
@@ -326,6 +337,19 @@ async function callSlotAgent(params: {
         continue;
       }
 
+      if (params.activityId) {
+        updateAiActivity(params.activityId, {
+          slotIndex: candidate.slotIndex,
+          modelId: effectiveModel,
+          ...(params.phaseLabel
+            ? { phaseLabelId: params.phaseLabel, phaseLabelEn: params.phaseLabel }
+            : {}),
+        });
+      }
+
+      const effectiveReasoningMode: 'disabled' | 'low' | 'default' =
+        params.reasoningMode ?? ((params.maxTokens ?? 3200) <= 1800 ? 'disabled' : 'low');
+
       try {
       const res = await fetch('/api/coarena/chat', {
         method: 'POST',
@@ -340,7 +364,8 @@ async function callSlotAgent(params: {
             { role: 'user', content: params.userPrompt },
           ],
           temperature: params.temperature ?? 0.35,
-          reasoning_mode: (params.maxTokens ?? 3200) <= 1800 ? 'disabled' : 'low',
+          reasoning_mode: effectiveReasoningMode,
+          thinking_summaries: provider === 'gemini' ? effectiveReasoningMode !== 'disabled' : undefined,
           max_tokens:
             (params.maxTokens ?? 3200) <= 1800
               ? params.maxTokens ?? 1800
@@ -349,7 +374,7 @@ async function callSlotAgent(params: {
       });
 
       const parsed = await parseJsonResponseSafe<{
-        choices?: Array<{ message?: { content?: string } }>;
+        choices?: Array<{ message?: { content?: string; reasoning_content?: string; reasoning?: string } }>;
         error?: { message?: string };
       }>(res);
 
@@ -359,8 +384,46 @@ async function callSlotAgent(params: {
 
       const data = parsed.data;
       if (parsed.ok && data) {
-        const content = data?.choices?.[0]?.message?.content;
+        const messageObj = data?.choices?.[0]?.message;
+        const content = messageObj?.content;
+        const thinkingText = (messageObj?.reasoning_content || messageObj?.reasoning || '').trim();
         if (typeof content === 'string' && content.trim()) {
+          if (thinkingText) {
+            updateLiveThinking({
+              text: thinkingText,
+              activityId: params.activityId,
+              activityKind: 'deep_research',
+              activityLabelId: getAiActivityDisplayLabel('deep_research', 'id'),
+              activityLabelEn: getAiActivityDisplayLabel('deep_research', 'en'),
+              slotIndex: candidate.slotIndex,
+              modelId: effectiveModel,
+              isWritingOutput: false,
+              updatedAt: Date.now(),
+            });
+            if (params.activityId) {
+              updateAiActivity(params.activityId, {
+                hasThinking: true,
+                thinkingChars: thinkingText.length,
+                outputChars: content.length,
+              });
+            }
+            emitAiTraceEvent({
+              id: `dr-think-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: Date.now(),
+              phase: 'stream_thinking',
+              activityKind: 'deep_research',
+              activityLabel: getAiActivityDisplayLabel('deep_research', 'id'),
+              slotIndex: candidate.slotIndex,
+              modelId: effectiveModel,
+              batchLabel: params.phaseLabel,
+              title: `Jejak berpikir Deep Research (${thinkingText.length} karakter)`,
+              detail: thinkingText.slice(0, 220),
+            });
+          } else if (params.activityId) {
+            updateAiActivity(params.activityId, {
+              outputChars: content.length,
+            });
+          }
           params.missionCallCount[candidate.slotIndex] =
             (params.missionCallCount[candidate.slotIndex] || 0) + 1;
           workingSlots = workingSlots.map((s) =>
@@ -376,6 +439,7 @@ async function callSlotAgent(params: {
           params.onSlotsChange(workingSlots);
           return {
             content,
+            thinking: thinkingText || undefined,
             usedSlotIndex: candidate.slotIndex,
             modelId: effectiveModel,
           };
@@ -491,6 +555,7 @@ async function parseWithDeputyRecovery<T>(params: {
         userPrompt: `Skema Target:\n${params.schemaHint}\n\nTeks Mentah:\n${params.rawText.slice(0, 8000)}`,
         temperature: 0.1,
         maxTokens: 3200,
+        reasoningMode: 'disabled',
         signal: params.signal,
         missionCallCount: params.missionCallCount,
         onSlotsChange: params.onSlotsChange,
@@ -1086,9 +1151,53 @@ export async function runDeepResearchMission(
       ? 'MUST write all research prose, diagram labels, and citations in crisp academic English.'
       : 'Match the language of the user research query (Indonesian if Indonesian, English if English).';
 
+  const researchActivityId = beginAiActivity({
+    kind: 'deep_research',
+    phaseLabelId: `Merencanakan riset: ${input.query.slice(0, 48)}`,
+    phaseLabelEn: `Planning research: ${input.query.slice(0, 48)}`,
+    slotIndex: orchestratorRole.slotIndex,
+    modelId: orchestratorRole.modelId,
+  });
+
+  const mapResearchPhaseToTrace = (
+    phase: AgentExecutionStep['phase']
+  ): 'architect' | 'parallel' | 'critic_substance' | 'builder' | 'arbitrator' => {
+    switch (phase) {
+      case 'plan':
+        return 'architect';
+      case 'harvest':
+        return 'parallel';
+      case 'critique':
+      case 'supervise':
+        return 'critic_substance';
+      case 'revise':
+        return 'arbitrator';
+      default:
+        return 'builder';
+    }
+  };
+
+  try {
   const trace: AgentExecutionStep[] = [];
   const pushTrace = (step: AgentExecutionStep) => {
     trace.push(step);
+    updateAiActivity(researchActivityId, {
+      slotIndex: step.slotIndex,
+      modelId: step.modelId,
+      phaseLabelId: step.outputSummary,
+      phaseLabelEn: step.outputSummary,
+    });
+    emitAiTraceEvent({
+      id: `dr-${step.id}`,
+      timestamp: step.timestamp,
+      phase: mapResearchPhaseToTrace(step.phase),
+      activityKind: 'deep_research',
+      activityLabel: getAiActivityDisplayLabel('deep_research', 'id'),
+      slotIndex: step.slotIndex,
+      modelId: step.modelId,
+      batchLabel: step.roleTitle,
+      title: step.outputSummary,
+    });
     input.onProgress({
       agentTrace: [...trace],
       roleAssignments: roster,
@@ -1100,6 +1209,27 @@ export async function runDeepResearchMission(
     const idx = trace.findIndex((t) => t.id === id);
     if (idx !== -1) {
       trace[idx] = { ...trace[idx], ...patch };
+      const step = trace[idx];
+      if (patch.outputSummary) {
+        updateAiActivity(researchActivityId, {
+          phaseLabelId: patch.outputSummary,
+          phaseLabelEn: patch.outputSummary,
+        });
+      }
+      if (step.status !== 'running') {
+        emitAiTraceEvent({
+          id: `dr-${step.id}-${step.status}`,
+          timestamp: Date.now(),
+          phase: step.status === 'warning' ? 'model_fallback' : 'complete',
+          activityKind: 'deep_research',
+          activityLabel: getAiActivityDisplayLabel('deep_research', 'id'),
+          slotIndex: step.slotIndex,
+          modelId: step.modelId,
+          batchLabel: step.roleTitle,
+          title: step.outputSummary,
+          detail: step.warnings?.length ? step.warnings.join('; ') : undefined,
+        });
+      }
       input.onProgress({
         agentTrace: [...trace],
         updatedAt: Date.now(),
@@ -1189,7 +1319,10 @@ Kembalikan JSON ringkas & valid (isi topicAnalysis dulu untuk menjernihkan sudut
       systemPrompt: ORCHESTRATOR_META_PROMPT,
       userPrompt: planUserPrompt,
       temperature: 0.25,
-      maxTokens: 1900,
+      maxTokens: 2200,
+      reasoningMode: 'low',
+      activityId: researchActivityId,
+      phaseLabel: 'Perencanaan Orchestrator',
       signal: input.signal,
       missionCallCount,
       onSlotsChange: handleSlotsUpdate,
@@ -1371,7 +1504,10 @@ Balas JSON:
   }
 }`,
         temperature: 0.2,
-        maxTokens: 1300,
+        maxTokens: 1500,
+        reasoningMode: 'disabled',
+        activityId: researchActivityId,
+        phaseLabel: 'Pengawasan Awal Wakil',
         signal: input.signal,
         missionCallCount,
         onSlotsChange: handleSlotsUpdate,
@@ -1697,7 +1833,10 @@ Kembalikan JSON (WAJIB isi evidenceScan dan evidenceReasoning lebih dulu sebelum
       systemPrompt: explorerSystemPrompt,
       userPrompt: explorerUserPrompt,
       temperature: 0.25,
-      maxTokens: 2600,
+      maxTokens: 2800,
+      reasoningMode: 'low',
+      activityId: researchActivityId,
+      phaseLabel: 'Eksplorasi Sumber Riset',
       signal: input.signal,
       missionCallCount,
       onSlotsChange: handleSlotsUpdate,
@@ -1783,6 +1922,9 @@ Balas HANYA dalam JSON valid.`;
         )}\n\nJSON Output:\n{"summary":"...","visualGraph":null}`,
         temperature: 0.2,
         maxTokens: 1600,
+        reasoningMode: 'disabled',
+        activityId: researchActivityId,
+        phaseLabel: 'Analisis Kuantitatif',
         signal: input.signal,
         missionCallCount,
         onSlotsChange: handleSlotsUpdate,
@@ -1847,7 +1989,10 @@ WAJIB isi "auditReasoning" di paling atas JSON sebelum memutuskan "verdict". Bal
         explorerData
       )}\n\nPaket Sumber Mentah:\n${sourceContext.slice(0, 8000)}\n\nBalas JSON (auditReasoning wajib di baris pertama):\n{\n  "auditReasoning": "Evaluasi objektif kesesuaian tiap temuan vs isi sumber",\n  "verdict": "approved | needs_revision",\n  "gaps": ["celah spesifik yang butuh data tambahan"],\n  "unsupportedClaims": ["klaim yang sitasinya tidak cocok"],\n  "followUpQuery": "query pencarian konkret 3-6 kata bila ada celah, atau kosong"\n}`,
       temperature: 0.15,
-      maxTokens: 1600,
+      maxTokens: 2000,
+      reasoningMode: 'low',
+      activityId: researchActivityId,
+      phaseLabel: 'Audit Kritikus Bukti',
       signal: input.signal,
       missionCallCount,
       onSlotsChange: handleSlotsUpdate,
@@ -1964,7 +2109,10 @@ Balas HANYA JSON valid: {"findings":[...],"openQuestions":[...]}.`,
           explorerData
         )}\n\nCatatan Revisi:\n${JSON.stringify(criticData)}\n\nSumber:\n${updatedSourceContext}`,
         temperature: 0.2,
-        maxTokens: 2400,
+        maxTokens: 2600,
+        reasoningMode: 'low',
+        activityId: researchActivityId,
+        phaseLabel: 'Revisi Mid-Flight',
         signal: input.signal,
         missionCallCount,
         onSlotsChange: handleSlotsUpdate,
@@ -2030,7 +2178,10 @@ Balas HANYA JSON valid.`;
           explorerData.findings || []
         )}\n\nSumber Terfokus:\n${finalSourceContext}\n\nKembalikan JSON:\n{\n  "cellEvidenceReasoning": "Pemetaan cepat tiap aspek/tahap ke [C#] yang relevan",\n  "matrices": [\n    {\n      "title": "Judul Matriks Utama",\n      "columns": ["Aspek/Tahap", "Fakta & Teknologi Teridentifikasi", "Status/Pelaku & Lokasi", "Kesenjangan / Catatan Bukti"],\n      "rows": [["Baris 1", "Ringkasan padat [C1, C2]", "...", "..."]]\n    }\n  ]\n}`,
         temperature: 0.2,
-        maxTokens: 2600,
+        maxTokens: 2800,
+        reasoningMode: 'disabled',
+        activityId: researchActivityId,
+        phaseLabel: 'Penyusunan Matriks Riset',
         signal: input.signal,
         missionCallCount,
         onSlotsChange: handleSlotsUpdate,
@@ -2146,7 +2297,10 @@ Kembalikan JSON:
       systemPrompt: writerSystemPrompt,
       userPrompt: writerUserPrompt,
       temperature: 0.25,
-      maxTokens: 3600,
+      maxTokens: 4200,
+      reasoningMode: 'low',
+      activityId: researchActivityId,
+      phaseLabel: 'Penulisan Dossier Riset',
       signal: input.signal,
       missionCallCount,
       onSlotsChange: handleSlotsUpdate,
@@ -2321,6 +2475,9 @@ Kembalikan JSON:
 }`,
       temperature: 0.25,
       maxTokens: 2400,
+      reasoningMode: 'disabled',
+      activityId: researchActivityId,
+      phaseLabel: 'Arsitektur Diagram Excalidraw',
       signal: input.signal,
       missionCallCount,
       onSlotsChange: handleSlotsUpdate,
@@ -2444,7 +2601,10 @@ Kembalikan JSON:
           .map((s) => `${s.heading}: ${s.content.slice(0, 500)}`)
           .join('\n\n')}\n\nWAJIB isi "stepByStepReasoning" dulu di tiap soal sebelum "options" & "correctIndex" agar kunci jawaban pasti akurat:\nJSON: {"questions":[{"stepByStepReasoning":"Penurunan jawaban dari bukti [C#]...","question":"...","options":["A","B","C","D"],"correctIndex":0,"explanationBullets":["... [C1]"],"glossaryTerms":[{"term":"...","definition":"..."}]}]}`,
         temperature: 0.3,
-        maxTokens: 2600,
+        maxTokens: 2800,
+        reasoningMode: 'low',
+        activityId: researchActivityId,
+        phaseLabel: 'Perancangan Kuis Riset',
         signal: input.signal,
         missionCallCount,
         onSlotsChange: handleSlotsUpdate,
@@ -2499,23 +2659,26 @@ Kembalikan JSON:
     }
   }
 
-  return {
-    id: input.projectId,
-    title: projectTitle,
-    query: input.query,
-    depth: input.depth,
-    language: input.language,
-    enabledChannels: input.enabledChannels,
-    status: 'completed',
-    roleAssignments: roster,
-    sources,
-    executiveSummary,
-    reportSections,
-    diagramNodes,
-    diagramEdges,
-    agentTrace: trace,
-    starterQuizDraft,
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-  };
+    return {
+      id: input.projectId,
+      title: projectTitle,
+      query: input.query,
+      depth: input.depth,
+      language: input.language,
+      enabledChannels: input.enabledChannels,
+      status: 'completed',
+      roleAssignments: roster,
+      sources,
+      executiveSummary,
+      reportSections,
+      diagramNodes,
+      diagramEdges,
+      agentTrace: trace,
+      starterQuizDraft,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+  } finally {
+    endAiActivity(researchActivityId);
+  }
 }

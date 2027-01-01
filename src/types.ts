@@ -1562,6 +1562,51 @@ export type GenerationTracePhase =
   | 'complete'
   | 'error';
 
+export type AiActivityKind =
+  | 'questions'
+  | 'exam'
+  | 'study_guide'
+  | 'knowledge_graph'
+  | 'mind_map'
+  | 'flashcards'
+  | 'tutor'
+  | 'feynman'
+  | 'mistake_analysis'
+  | 'weak_spot_drill'
+  | 'deep_research'
+  | 'remedial'
+  | 'vision'
+  | 'visual_lab'
+  | 'utility';
+
+export interface ActiveAiActivity {
+  id: string;
+  kind: AiActivityKind;
+  labelId: string;
+  labelEn: string;
+  phaseLabelId: string;
+  phaseLabelEn: string;
+  slotIndex?: number;
+  modelId?: string;
+  startedAt: number;
+  updatedAt: number;
+  thinkingChars: number;
+  outputChars: number;
+  hasThinking: boolean;
+}
+
+export interface LiveThinkingSnapshot {
+  text: string;
+  activityId?: string;
+  activityKind?: AiActivityKind;
+  activityLabelId?: string;
+  activityLabelEn?: string;
+  slotIndex?: number;
+  modelId?: string;
+  isWritingOutput?: boolean;
+  updatedAt: number;
+}
+
 export interface GenerationTraceEvent {
   id: string;
   timestamp: number;
@@ -1577,6 +1622,8 @@ export interface GenerationTraceEvent {
   operationId?: string;
   artifactType?: GeminiArtifactType;
   projectId?: string;
+  activityKind?: AiActivityKind;
+  activityLabel?: string;
 }
 
 export interface FeynmanTurn {

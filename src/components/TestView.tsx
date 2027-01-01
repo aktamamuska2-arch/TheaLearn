@@ -286,6 +286,7 @@ export const TestView: React.FC<TestViewProps> = ({
           likertLevel: examLikert,
           activeIndicators: examIndicators,
           feedbackLogs,
+          activityKind: 'exam',
           slots,
           activeSlotIndex,
           model: selectedModel,

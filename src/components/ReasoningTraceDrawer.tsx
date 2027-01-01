@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
+  ActiveAiActivity,
   ApiKeySlot,
   GenerationTraceEvent,
   QuestionItem,
@@ -8,6 +9,11 @@ import {
   UiLanguage,
 } from '../types';
 import { resolveSixRoleAssignments, SIX_AGENT_ROLES } from '../constants/agentRoles';
+import {
+  getAiActivityDisplayLabel,
+  getAiActivitySnapshot,
+  subscribeAiActivity,
+} from '../utils/aiActivityTracker';
 import { clearHealthMetrics, getHealthMetricsList } from '../utils/modelHealth';
 import { computeOverallAuditStatus } from '../utils/questionAudit';
 import {
@@ -68,12 +74,79 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
   const isId = uiLang === 'id';
   const [filter, setFilter] = useState<TraceFilter>('all');
   const [healthMetrics, setHealthMetrics] = useState<SlotModelHealthMetric[]>([]);
+  const aiSnapshot = useSyncExternalStore(
+    subscribeAiActivity,
+    getAiActivitySnapshot,
+    getAiActivitySnapshot
+  );
+
+  const activeActivities = useMemo<ActiveAiActivity[]>(() => {
+    if (aiSnapshot.activities.length > 0) {
+      return aiSnapshot.activities;
+    }
+    if (isGenerating || isBackgroundPrefetching) {
+      const fallbackKind = isGenerating ? 'questions' : 'utility';
+      return [
+        {
+          id: 'legacy-stream-fallback',
+          kind: fallbackKind,
+          labelId: isGenerating
+            ? getAiActivityDisplayLabel('questions', 'id')
+            : 'Pemrosesan Latar AI',
+          labelEn: isGenerating
+            ? getAiActivityDisplayLabel('questions', 'en')
+            : 'Background AI Task',
+          phaseLabelId: isGenerating
+            ? 'Menghubungi model AI...'
+            : 'Menjalankan audit latar...',
+          phaseLabelEn: isGenerating
+            ? 'Contacting AI model...'
+            : 'Running background audit...',
+          slotIndex: activeSlotIndex,
+          modelId: selectedModel !== 'default' ? selectedModel : undefined,
+          startedAt: Date.now(),
+          updatedAt: Date.now(),
+          thinkingChars: 0,
+          outputChars: 0,
+          hasThinking: false,
+        },
+      ];
+    }
+    return [];
+  }, [aiSnapshot.activities, isGenerating, isBackgroundPrefetching, activeSlotIndex, selectedModel]);
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (activeActivities.length === 0) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeActivities.length]);
+
+  const mergedTraces = useMemo<GenerationTraceEvent[]>(() => {
+    const byId = new Map<string, GenerationTraceEvent>();
+    for (const evt of traceEvents) {
+      byId.set(evt.id, evt);
+    }
+    for (const evt of aiSnapshot.traces) {
+      const existing = byId.get(evt.id);
+      if (!existing || Boolean(evt.activityKind || evt.activityLabel)) {
+        byId.set(evt.id, evt);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => b.timestamp - a.timestamp);
+  }, [traceEvents, aiSnapshot.traces]);
+
+  const effectiveLiveThinking =
+    aiSnapshot.liveThinking?.text || liveThinkingText || '';
 
   useEffect(() => {
     if (isOpen) {
       setHealthMetrics(getHealthMetricsList());
     }
-  }, [isOpen, traceEvents.length, isGenerating]);
+  }, [isOpen, mergedTraces.length, activeActivities.length]);
 
   const handleResetHealthMetrics = () => {
     clearHealthMetrics();
@@ -85,8 +158,18 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
     [slots, activeSlotIndex, selectedModel, slotModelOverrides]
   );
 
-  const isStreamingActive = isGenerating || isBackgroundPrefetching;
-  const hasClearableSessionLog = traceEvents.length > 0 || liveThinkingText.length > 0;
+  const isStreamingActive =
+    activeActivities.length > 0 || isGenerating || isBackgroundPrefetching;
+  const hasClearableSessionLog =
+    mergedTraces.length > 0 || effectiveLiveThinking.length > 0;
+
+  const formatElapsed = (startedAt: number) => {
+    const totalSec = Math.max(0, Math.floor((nowMs - startedAt) / 1000));
+    if (totalSec < 60) return `${totalSec}s`;
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${mins}m ${secs}s`;
+  };
 
   const hasQuestionReasoning = Boolean(
     activeQuestion &&
@@ -245,7 +328,7 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
         <section
           ref={sectionRef}
           aria-label={isId ? 'Alur Reasoning dan Pembuatan Soal AI' : 'AI Reasoning & Generation Trace'}
-          className="border-t border-[#272A30] bg-[#0B0C0E] px-6 pt-8 pb-24 mt-10"
+          className="scroll-mt-20 border-t border-[#272A30] bg-[#0B0C0E] px-6 pt-8 pb-24 mt-10"
         >
           <div className="max-w-4xl mx-auto space-y-6">
             {/* Section Header */}
@@ -266,15 +349,19 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>
-                    {traceEvents.length}{' '}
+                    {mergedTraces.length}{' '}
                     {isId ? 'langkah tercatat' : 'logged steps'}
                   </span>
-                  {isStreamingActive && (
+                  {activeActivities.length > 0 && (
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="inline-flex items-center gap-1.5 text-[#E8A838]">
                         <Loader2 className="w-3 h-3 animate-spin" />
-                        {isId ? 'Streaming aktif...' : 'Streaming active...'}
+                        {activeActivities.length === 1
+                          ? `${isId ? activeActivities[0].labelId : activeActivities[0].labelEn} (${formatElapsed(activeActivities[0].startedAt)})`
+                          : isId
+                          ? `${activeActivities.length} aktivitas AI berjalan`
+                          : `${activeActivities.length} AI tasks running`}
                       </span>
                     </>
                   )}
@@ -310,7 +397,7 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
             </div>
 
             {/* Interactive Segmented Filter Controls */}
-            <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-lg bg-[#17191C] border border-[#272A30] w-fit">
+            <div className="scroll-mt-24 flex flex-wrap items-center gap-1.5 p-1 rounded-lg bg-[#17191C] border border-[#272A30] w-fit">
               {(
                 [
                   { id: 'all', label: isId ? 'Semua' : 'All' },
@@ -586,9 +673,79 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
               </div>
             )}
 
-            {/* 2. Live 6-Agent Roster + Live Thinking Stream + Pipeline Execution Steps */}
+            {/* 2. Active Activity Banner + Live 6-Agent Roster + Live Thinking Stream + Pipeline Execution Steps */}
             {(filter === 'all' || filter === 'pipeline') && (
               <div className="space-y-4">
+                {activeActivities.length > 0 && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="rounded-xl bg-[#17191C] border border-[#E8A838]/40 p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-sm font-display font-semibold text-[#F4F3EF] flex items-center gap-2">
+                        <Loader2 className="w-4 h-4 text-[#E8A838] animate-spin shrink-0" />
+                        {activeActivities.length === 1
+                          ? isId
+                            ? 'Aktivitas AI Sedang Berjalan'
+                            : 'Active AI Task'
+                          : isId
+                          ? `${activeActivities.length} Aktivitas AI Berjalan`
+                          : `${activeActivities.length} Active AI Tasks`}
+                      </h3>
+                      <span className="text-[11px] font-mono tabular-nums text-[#E8A838]">
+                        {isId ? 'Pemantauan Real-Time' : 'Real-Time Telemetry'}
+                      </span>
+                    </div>
+
+                    <div className="divide-y divide-[#272A30]">
+                      {activeActivities.map((act) => (
+                        <div
+                          key={act.id}
+                          className="py-2.5 first:pt-0 last:pb-0 flex flex-wrap items-start justify-between gap-3"
+                        >
+                          <div className="space-y-0.5 min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <span className="font-semibold text-[#F4F3EF]">
+                                {isId ? act.labelId : act.labelEn}
+                              </span>
+                              <span aria-hidden="true" className="text-[#686B73]">·</span>
+                              <span className="text-[#38BDF8] truncate max-w-[320px]">
+                                {isId ? act.phaseLabelId : act.phaseLabelEn}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[#94969C] tabular-nums">
+                              {act.slotIndex ? <span>Slot {act.slotIndex}</span> : null}
+                              {act.slotIndex && act.modelId ? (
+                                <span aria-hidden="true">·</span>
+                              ) : null}
+                              {act.modelId ? (
+                                <span className="text-[#D4D3CE] truncate max-w-[240px]">
+                                  {act.modelId}
+                                </span>
+                              ) : null}
+                              {act.hasThinking && act.thinkingChars > 0 ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-[#34D399]">
+                                    {isId
+                                      ? `Reasoning ${act.thinkingChars} kar.`
+                                      : `Reasoning ${act.thinkingChars} chars`}
+                                  </span>
+                                </>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          <div className="text-xs font-mono tabular-nums text-[#E8A838] shrink-0">
+                            {formatElapsed(act.startedAt)}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* 6-Agent Heterogeneous Roster Grid */}
                 <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-5 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -644,27 +801,61 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
                   </div>
                 </div>
 
-                {(liveThinkingText || isStreamingActive) && (
+                {(effectiveLiveThinking || isStreamingActive) && (
                   <div className="rounded-xl bg-[#17191C] border border-[#272A30] p-5 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-sm font-display font-semibold text-[#F4F3EF] flex items-center gap-2">
-                        <Cpu className="w-4 h-4 text-[#E8A838]" />
-                        {isId
-                          ? 'Stream Berpikir AI Langsung'
-                          : 'Live AI Thinking Stream'}
-                      </h3>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <h3 className="text-sm font-display font-semibold text-[#F4F3EF] flex items-center gap-2">
+                          <Cpu className="w-4 h-4 text-[#E8A838]" />
+                          {isId
+                            ? 'Stream Berpikir AI Langsung'
+                            : 'Live AI Thinking Stream'}
+                        </h3>
+                        {(aiSnapshot.liveThinking?.activityLabelId ||
+                          aiSnapshot.liveThinking?.activityLabelEn) && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[#94969C]">
+                            <span aria-hidden="true">·</span>
+                            <span className="text-[#38BDF8]">
+                              {(isId
+                                ? aiSnapshot.liveThinking?.activityLabelId
+                                : aiSnapshot.liveThinking?.activityLabelEn) ||
+                                aiSnapshot.liveThinking?.activityLabelId}
+                            </span>
+                            {aiSnapshot.liveThinking.slotIndex ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Slot {aiSnapshot.liveThinking.slotIndex}</span>
+                              </>
+                            ) : null}
+                            {aiSnapshot.liveThinking.modelId ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="truncate max-w-[180px]">
+                                  {aiSnapshot.liveThinking.modelId}
+                                </span>
+                              </>
+                            ) : null}
+                          </div>
+                        )}
+                      </div>
                       {isStreamingActive && (
                         <span className="inline-flex items-center gap-1.5 text-xs font-mono text-[#E8A838]">
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          {isId ? 'Menerima token...' : 'Streaming...'}
+                          {aiSnapshot.liveThinking?.isWritingOutput
+                            ? isId
+                              ? 'Menyusun keluaran...'
+                              : 'Writing output...'
+                            : isId
+                            ? 'Ringkasan Reasoning...'
+                            : 'Reasoning Summary...'}
                         </span>
                       )}
                     </div>
                     <div className="max-h-64 overflow-y-auto rounded-lg bg-[#0E0F11] border border-[#272A30] p-3.5 text-xs font-mono text-[#D4D3CE] leading-relaxed whitespace-pre-wrap">
-                      {liveThinkingText ||
+                      {effectiveLiveThinking ||
                         (isId
-                          ? 'Menunggu aliran token berpikir atau JSON dari model...'
-                          : 'Waiting for model stream tokens...')}
+                          ? 'Menunggu ringkasan reasoning atau token keluaran dari model...'
+                          : 'Waiting for reasoning summary or model stream tokens...')}
                     </div>
                   </div>
                 )}
@@ -678,19 +869,19 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
                         : 'Multi-Key Pipeline & 6-Agent Audit Trace'}
                     </h3>
                     <span className="text-xs font-mono tabular-nums text-[#94969C]">
-                      {traceEvents.length} {isId ? 'event' : 'events'}
+                      {mergedTraces.length} {isId ? 'event' : 'events'}
                     </span>
                   </div>
 
-                  {traceEvents.length === 0 ? (
+                  {mergedTraces.length === 0 ? (
                     <p className="text-xs text-[#94969C] py-2">
                       {isId
-                        ? 'Belum ada aktivitas generasi soal di sesi ini. Tekan "Soal AI Baru" atau mulai Ujian untuk memantau alur paralel, rotasi key, dan reasoning AI secara langsung.'
-                        : 'No generation activity yet in this session. Generate AI questions to inspect parallel dispatch, key rotation, and reasoning.'}
+                        ? 'Belum ada aktivitas AI di sesi ini. Mulai fitur AI apa saja (Soal, Ujian, Study Guide, Knowledge Graph, Tutor, Feynman, atau Deep Research) untuk memantau alur berpikir dan statusnya secara real-time.'
+                        : 'No AI activity yet in this session. Trigger any AI feature (Questions, Exam, Study Guide, Knowledge Graph, Tutor, Feynman, or Deep Research) to inspect live thinking and phase progress.'}
                     </p>
                   ) : (
                     <div className="max-h-80 overflow-y-auto divide-y divide-[#272A30] pr-1">
-                      {traceEvents.map((evt) => (
+                      {mergedTraces.map((evt) => (
                         <div key={evt.id} className="py-2.5 first:pt-0 last:pb-0 space-y-1">
                           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                             <div className="flex flex-wrap items-center gap-2">
@@ -698,10 +889,12 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
                                 {phaseLabel(evt.phase)}
                               </span>
                               {verdictBadge(evt.critiqueVerdict)}
-                              {evt.artifactType && (
+                              {(evt.activityLabel || evt.artifactType) && (
                                 <>
                                   <span aria-hidden="true" className="text-[#686B73]">·</span>
-                                  <span className="text-[#38BDF8] font-mono text-[11px]">{evt.artifactType}</span>
+                                  <span className="text-[#38BDF8] font-mono text-[11px]">
+                                    {evt.activityLabel || evt.artifactType}
+                                  </span>
                                 </>
                               )}
                               {evt.batchLabel && (
@@ -836,11 +1029,15 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
       <button
         type="button"
         onClick={onToggle}
-        className="fixed bottom-5 right-5 z-40 h-10 px-4 rounded-lg bg-[#17191C]/95 hover:bg-[#1E2025] border border-[#343840] hover:border-[#E8A838] text-[#F4F3EF] text-xs font-medium shadow-xl backdrop-blur-md transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E8A838]"
+        className={`fixed bottom-5 right-5 z-40 h-10 max-w-[calc(100vw-2.5rem)] px-4 rounded-lg bg-[#17191C]/95 hover:bg-[#1E2025] border text-[#F4F3EF] text-xs font-medium shadow-xl backdrop-blur-md transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#E8A838] ${
+          isStreamingActive
+            ? 'border-[#E8A838]/70'
+            : 'border-[#343840] hover:border-[#E8A838]'
+        }`}
         title={
           isId
-            ? 'Tampilkan/sembunyikan alur reasoning AI & pipeline pembuatan soal di bawah halaman'
-            : 'Toggle AI reasoning & question pipeline panel below'
+            ? 'Tampilkan/sembunyikan alur reasoning AI & aktivitas model secara langsung'
+            : 'Toggle live AI reasoning & activity trace panel'
         }
         aria-expanded={isOpen}
       >
@@ -849,8 +1046,14 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
         ) : (
           <Brain className="w-3.5 h-3.5 text-[#E8A838] shrink-0" />
         )}
-        <span>
-          {isStreamingActive
+        <span className="truncate">
+          {activeActivities.length === 1
+            ? `${isId ? activeActivities[0].labelId : activeActivities[0].labelEn} ${
+                isId ? 'berjalan' : 'running'
+              }`
+            : activeActivities.length > 1
+            ? `${activeActivities.length} ${isId ? 'aktivitas AI aktif' : 'AI tasks active'}`
+            : isStreamingActive
             ? isId
               ? 'Alur AI Berjalan'
               : 'AI Streaming'
@@ -858,9 +1061,9 @@ export const ReasoningTraceDrawer: React.FC<ReasoningTraceDrawerProps> = ({
             ? 'Alur Reasoning'
             : 'AI Reasoning'}
         </span>
-        {traceEvents.length > 0 && (
-          <span className="font-mono tabular-nums text-[11px] text-[#E8A838]">
-            · {traceEvents.length}
+        {mergedTraces.length > 0 && (
+          <span className="font-mono tabular-nums text-[11px] text-[#E8A838] shrink-0">
+            · {mergedTraces.length}
           </span>
         )}
         {isOpen ? (

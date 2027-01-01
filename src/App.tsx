@@ -55,6 +55,7 @@ import {
   isQuestionCorrect,
   resetQuestionAnswer,
 } from './utils/questionHelpers';
+import { clearAiTraceLogs } from './utils/aiActivityTracker';
 import {
   buildOfflineRemedialFallback,
   calculateBarPercent,
@@ -3864,6 +3865,7 @@ export default function App() {
             selectedModel={selectedModel}
             slotModelOverrides={slotModelOverrides}
             onClearTrace={() => {
+              clearAiTraceLogs();
               setGenerationTrace([]);
               setLiveThinkingText('');
             }}

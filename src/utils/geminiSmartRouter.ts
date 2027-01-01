@@ -531,6 +531,123 @@ export function resolveGeminiThinkingLevel(
   return undefined;
 }
 
+export function resolveGeminiThinkingSummaries(
+  reasoningMode: 'disabled' | 'low' | 'default' | undefined,
+  requestedSummaries?: boolean
+): 'auto' | undefined {
+  if (requestedSummaries === false) {
+    return undefined;
+  }
+  if (reasoningMode === 'disabled' && requestedSummaries !== true) {
+    return undefined;
+  }
+  return 'auto';
+}
+
+export function buildGeminiGenerationConfig(params: {
+  modelId: string;
+  reasoningMode?: 'disabled' | 'low' | 'default';
+  thinkingSummaries?: boolean;
+  useThinkingLevel?: boolean;
+  useThinkingSummaries?: boolean;
+}): {
+  thinking_level?: 'minimal' | 'low' | 'medium' | 'high';
+  thinking_summaries?: 'auto';
+} | undefined {
+  const thinkingLevel =
+    params.useThinkingLevel !== false
+      ? resolveGeminiThinkingLevel(params.modelId, params.reasoningMode)
+      : undefined;
+  const thinkingSummaries =
+    params.useThinkingSummaries !== false
+      ? resolveGeminiThinkingSummaries(params.reasoningMode, params.thinkingSummaries)
+      : undefined;
+
+  if (!thinkingLevel && !thinkingSummaries) {
+    return undefined;
+  }
+  return {
+    ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
+    ...(thinkingSummaries ? { thinking_summaries: thinkingSummaries } : {}),
+  };
+}
+
+export interface GeminiInteractionLike {
+  output_text?: string;
+  steps?: Array<{
+    type?: string;
+    content?: Array<{ type?: string; text?: string }>;
+    summary?: Array<{ type?: string; text?: string }>;
+  }>;
+}
+
+export function extractGeminiInteractionOutputs(interaction: GeminiInteractionLike): {
+  content: string;
+  thinking: string;
+} {
+  let content = typeof interaction.output_text === 'string' ? interaction.output_text : '';
+  const thinkingChunks: string[] = [];
+  const stepTextChunks: string[] = [];
+
+  if (Array.isArray(interaction.steps)) {
+    for (const step of interaction.steps) {
+      if (step?.type === 'thought') {
+        const sourceParts = Array.isArray(step.summary) && step.summary.length > 0
+          ? step.summary
+          : Array.isArray(step.content)
+          ? step.content
+          : [];
+        const txt = sourceParts
+          .filter((c) => (!c?.type || c.type === 'text') && typeof c?.text === 'string')
+          .map((c) => c.text)
+          .join('');
+        if (txt) thinkingChunks.push(txt);
+      } else if (step?.type === 'model_output' && Array.isArray(step.content)) {
+        const txt = step.content
+          .filter((c) => c?.type === 'text' && typeof c.text === 'string')
+          .map((c) => c.text)
+          .join('');
+        if (txt) stepTextChunks.push(txt);
+      }
+    }
+  }
+
+  if (!content && stepTextChunks.length > 0) {
+    content = stepTextChunks.join('');
+  }
+
+  return {
+    content,
+    thinking: thinkingChunks.join('\n').trim(),
+  };
+}
+
+export function extractGeminiThoughtDelta(delta: {
+  type?: string;
+  text?: string;
+  content?: { type?: string; text?: string } | Array<{ type?: string; text?: string }>;
+}): string {
+  if (!delta || delta.type !== 'thought_summary') return '';
+  if (typeof delta.text === 'string' && delta.text) {
+    return delta.text;
+  }
+  if (Array.isArray(delta.content)) {
+    return delta.content
+      .filter((c) => (!c?.type || c.type === 'text') && typeof c?.text === 'string')
+      .map((c) => c.text)
+      .join('');
+  }
+  if (
+    delta.content &&
+    typeof delta.content === 'object' &&
+    (!delta.content.type || delta.content.type === 'text') &&
+    typeof delta.content.text === 'string'
+  ) {
+    return delta.content.text;
+  }
+  return '';
+}
+
 /**
  * Non-reversible 32-bit FNV-1a key fingerprint used ONLY as fallback bucket disambiguator
  * when explicit `projectId` has not yet been assigned, never exposing raw API keys.

@@ -21,10 +21,12 @@ import {
   validateCustomBaseUrlSyntax,
 } from './src/utils/customProvider.ts';
 import {
+  buildGeminiGenerationConfig,
+  extractGeminiInteractionOutputs,
+  extractGeminiThoughtDelta,
   GEMINI_DEFAULT_MODEL,
   GEMINI_PRIORITY_MODELS,
   resolveGeminiModelId,
-  resolveGeminiThinkingLevel,
 } from './src/utils/geminiSmartRouter.ts';
 import { extractNormalizedUsage } from './src/utils/geminiQuotaTime.ts';
 import { sharedServerQuotaLedger } from './server/quotaLedger.ts';
@@ -323,45 +325,7 @@ function convertMessagesToGeminiInput(messages: unknown[]): {
   };
 }
 
-function extractGeminiInteractionOutputs(interaction: {
-  output_text?: string;
-  steps?: Array<{
-    type?: string;
-    content?: Array<{ type?: string; text?: string }>;
-    summary?: Array<{ type?: string; text?: string }>;
-  }>;
-}): { content: string; thinking: string } {
-  let content = typeof interaction.output_text === 'string' ? interaction.output_text : '';
-  const thinkingChunks: string[] = [];
-  const stepTextChunks: string[] = [];
-
-  if (Array.isArray(interaction.steps)) {
-    for (const step of interaction.steps) {
-      if (step?.type === 'thought' && Array.isArray(step.summary)) {
-        const txt = step.summary
-          .filter((c) => c?.type === 'text' && typeof c.text === 'string')
-          .map((c) => c.text)
-          .join('');
-        if (txt) thinkingChunks.push(txt);
-      } else if (step?.type === 'model_output' && Array.isArray(step.content)) {
-        const txt = step.content
-          .filter((c) => c?.type === 'text' && typeof c.text === 'string')
-          .map((c) => c.text)
-          .join('');
-        if (txt) stepTextChunks.push(txt);
-      }
-    }
-  }
-
-  if (!content && stepTextChunks.length > 0) {
-    content = stepTextChunks.join('');
-  }
-
-  return {
-    content,
-    thinking: thinkingChunks.join('\n').trim(),
-  };
-}
+// Gemini interaction extraction helpers are imported from ./src/utils/geminiSmartRouter.ts
 
 function sanitizePublicErrorMessage(raw: string, maxLen = 400): string {
   return String(raw || '')
@@ -1942,18 +1906,28 @@ async function startServer() {
       const safeInput = input === '' ? ' ' : input;
       const rfType = (responseFormat as { type?: unknown } | undefined)?.type;
       const wantsJson = rfType === 'json_object' || rfType === 'json_schema';
-      const thinkingLevel = resolveGeminiThinkingLevel(resolvedModel, reasoningMode);
+      const requestedSummaries =
+        typeof body.thinking_summaries === 'boolean' ? body.thinking_summaries : undefined;
       const ai = createGeminiClient(cfg.apiKey);
 
-      const runInteraction = async (useJsonFormat: boolean, useThinkingLevel: boolean) => {
+      const runInteraction = async (
+        useJsonFormat: boolean,
+        useThinkingLevel: boolean,
+        useThinkingSummaries: boolean
+      ) => {
+        const genCfg = buildGeminiGenerationConfig({
+          modelId: resolvedModel,
+          reasoningMode,
+          thinkingSummaries: requestedSummaries,
+          useThinkingLevel,
+          useThinkingSummaries,
+        });
         return ai.interactions.create(
           {
             model: resolvedModel,
             input: safeInput as Parameters<typeof ai.interactions.create>[0]['input'],
             ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
-            ...(useThinkingLevel && thinkingLevel
-              ? { generation_config: { thinking_level: thinkingLevel } }
-              : {}),
+            ...(genCfg ? { generation_config: genCfg } : {}),
             ...(useJsonFormat
               ? { response_format: { type: 'text' as const, mime_type: 'application/json' } }
               : {}),
@@ -1966,25 +1940,53 @@ async function startServer() {
       try {
         let interaction;
         let useJson = wantsJson;
-        let useThinking = Boolean(thinkingLevel);
-        try {
-          interaction = await runInteraction(useJson, useThinking);
-        } catch (err) {
-          const parsedErr = parseGeminiSdkError(err);
-          const lowerMsg = parsedErr.message.toLowerCase();
-          if (parsedErr.status === 400) {
-            if (useThinking && (lowerMsg.includes('thinking') || lowerMsg.includes('generation_config'))) {
-              useThinking = false;
-              interaction = await runInteraction(useJson, false);
-            } else if (useJson && (lowerMsg.includes('response_format') || lowerMsg.includes('mime_type'))) {
-              useJson = false;
-              interaction = await runInteraction(false, useThinking);
-            } else {
-              throw err;
+        let useThinking = Boolean(
+          buildGeminiGenerationConfig({
+            modelId: resolvedModel,
+            reasoningMode,
+            thinkingSummaries: false,
+          })?.thinking_level
+        );
+        let useSummaries = Boolean(
+          buildGeminiGenerationConfig({
+            modelId: resolvedModel,
+            reasoningMode,
+            thinkingSummaries: requestedSummaries,
+            useThinkingLevel: false,
+          })?.thinking_summaries
+        );
+
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            interaction = await runInteraction(useJson, useThinking, useSummaries);
+            break;
+          } catch (err) {
+            const parsedErr = parseGeminiSdkError(err);
+            const lowerMsg = parsedErr.message.toLowerCase();
+            if (parsedErr.status === 400 && attempt < 2) {
+              if (useSummaries && lowerMsg.includes('thinking_summaries')) {
+                useSummaries = false;
+                continue;
+              }
+              if (
+                (useThinking || useSummaries) &&
+                (lowerMsg.includes('thinking') || lowerMsg.includes('generation_config'))
+              ) {
+                useThinking = false;
+                useSummaries = false;
+                continue;
+              }
+              if (useJson && (lowerMsg.includes('response_format') || lowerMsg.includes('mime_type'))) {
+                useJson = false;
+                continue;
+              }
             }
-          } else {
             throw err;
           }
+        }
+
+        if (!interaction) {
+          throw new Error('Gemini interaction failed without a response.');
         }
 
         const extracted = extractGeminiInteractionOutputs(
@@ -2274,19 +2276,29 @@ async function startServer() {
       const safeInput = input === '' ? ' ' : input;
       const rfType = (responseFormat as { type?: unknown } | undefined)?.type;
       const wantsJson = rfType === 'json_object' || rfType === 'json_schema';
-      const thinkingLevel = resolveGeminiThinkingLevel(resolvedModel, reasoningMode);
+      const requestedSummaries =
+        typeof body.thinking_summaries === 'boolean' ? body.thinking_summaries : undefined;
       const ai = createGeminiClient(cfg.apiKey);
 
       try {
-        const openGeminiStream = (useJsonFormat: boolean, useThinkingLevel: boolean) =>
-          ai.interactions.create(
+        const openGeminiStream = (
+          useJsonFormat: boolean,
+          useThinkingLevel: boolean,
+          useThinkingSummaries: boolean
+        ) => {
+          const genCfg = buildGeminiGenerationConfig({
+            modelId: resolvedModel,
+            reasoningMode,
+            thinkingSummaries: requestedSummaries,
+            useThinkingLevel,
+            useThinkingSummaries,
+          });
+          return ai.interactions.create(
             {
               model: resolvedModel,
               input: safeInput as Parameters<typeof ai.interactions.create>[0]['input'],
               ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
-              ...(useThinkingLevel && thinkingLevel
-                ? { generation_config: { thinking_level: thinkingLevel } }
-                : {}),
+              ...(genCfg ? { generation_config: genCfg } : {}),
               ...(useJsonFormat
                 ? { response_format: { type: 'text' as const, mime_type: 'application/json' } }
                 : {}),
@@ -2295,26 +2307,51 @@ async function startServer() {
             },
             { signal: controller.signal, timeout: geminiStreamTimeoutMs }
           );
+        };
 
         let stream;
         let useJson = wantsJson;
-        let useThinking = Boolean(thinkingLevel);
-        try {
-          stream = await openGeminiStream(useJson, useThinking);
-        } catch (err) {
-          const parsedErr = parseGeminiSdkError(err);
-          const lowerMsg = parsedErr.message.toLowerCase();
-          if (parsedErr.status === 400) {
-            if (useThinking && (lowerMsg.includes('thinking') || lowerMsg.includes('generation_config'))) {
-              useThinking = false;
-              stream = await openGeminiStream(useJson, false);
-            } else if (useJson && (lowerMsg.includes('response_format') || lowerMsg.includes('mime_type'))) {
-              useJson = false;
-              stream = await openGeminiStream(false, useThinking);
-            } else {
-              throw err;
+        let useThinking = Boolean(
+          buildGeminiGenerationConfig({
+            modelId: resolvedModel,
+            reasoningMode,
+            thinkingSummaries: false,
+          })?.thinking_level
+        );
+        let useSummaries = Boolean(
+          buildGeminiGenerationConfig({
+            modelId: resolvedModel,
+            reasoningMode,
+            thinkingSummaries: requestedSummaries,
+            useThinkingLevel: false,
+          })?.thinking_summaries
+        );
+
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            stream = await openGeminiStream(useJson, useThinking, useSummaries);
+            break;
+          } catch (err) {
+            const parsedErr = parseGeminiSdkError(err);
+            const lowerMsg = parsedErr.message.toLowerCase();
+            if (parsedErr.status === 400 && attempt < 2) {
+              if (useSummaries && lowerMsg.includes('thinking_summaries')) {
+                useSummaries = false;
+                continue;
+              }
+              if (
+                (useThinking || useSummaries) &&
+                (lowerMsg.includes('thinking') || lowerMsg.includes('generation_config'))
+              ) {
+                useThinking = false;
+                useSummaries = false;
+                continue;
+              }
+              if (useJson && (lowerMsg.includes('response_format') || lowerMsg.includes('mime_type'))) {
+                useJson = false;
+                continue;
+              }
             }
-          } else {
             throw err;
           }
         }
@@ -2328,15 +2365,27 @@ async function startServer() {
         res.write(`event: meta\ndata: ${JSON.stringify({ coarenaRequestId: interactionId, provider: 'gemini' })}\n\n`);
 
         let latestUsage: unknown = undefined;
-        for await (const event of stream) {
+        let streamedThinkingChars = 0;
+        let streamedContentChars = 0;
+
+        for await (const event of stream!) {
           if (res.writableEnded) break;
           const ev = event as {
             event_type?: string;
-            interaction?: { id?: string; usage?: unknown };
+            interaction?: {
+              id?: string;
+              usage?: unknown;
+              output_text?: string;
+              steps?: Array<{
+                type?: string;
+                content?: Array<{ type?: string; text?: string }>;
+                summary?: Array<{ type?: string; text?: string }>;
+              }>;
+            };
             delta?: {
               type?: string;
               text?: string;
-              content?: { type?: string; text?: string };
+              content?: { type?: string; text?: string } | Array<{ type?: string; text?: string }>;
             };
           };
           if (ev.interaction?.usage) {
@@ -2345,22 +2394,42 @@ async function startServer() {
           const liveId = ev.interaction?.id || interactionId;
           if (ev.event_type === 'step.delta' && ev.delta) {
             if (ev.delta.type === 'text' && typeof ev.delta.text === 'string' && ev.delta.text) {
+              streamedContentChars += ev.delta.text.length;
               res.write(
                 `data: ${JSON.stringify({
                   id: liveId,
                   choices: [{ delta: { content: ev.delta.text } }],
                 })}\n\n`
               );
-            } else if (
-              ev.delta.type === 'thought_summary' &&
-              ev.delta.content?.type === 'text' &&
-              typeof ev.delta.content.text === 'string' &&
-              ev.delta.content.text
-            ) {
+            } else {
+              const thoughtText = extractGeminiThoughtDelta(ev.delta);
+              if (thoughtText) {
+                streamedThinkingChars += thoughtText.length;
+                res.write(
+                  `data: ${JSON.stringify({
+                    id: liveId,
+                    choices: [{ delta: { reasoning_content: thoughtText } }],
+                  })}\n\n`
+                );
+              }
+            }
+          } else if (ev.event_type === 'interaction.completed' && ev.interaction) {
+            const finalOutputs = extractGeminiInteractionOutputs(ev.interaction);
+            if (streamedThinkingChars === 0 && finalOutputs.thinking) {
+              streamedThinkingChars += finalOutputs.thinking.length;
               res.write(
                 `data: ${JSON.stringify({
                   id: liveId,
-                  choices: [{ delta: { reasoning_content: ev.delta.content.text } }],
+                  choices: [{ delta: { reasoning_content: finalOutputs.thinking } }],
+                })}\n\n`
+              );
+            }
+            if (streamedContentChars === 0 && finalOutputs.content) {
+              streamedContentChars += finalOutputs.content.length;
+              res.write(
+                `data: ${JSON.stringify({
+                  id: liveId,
+                  choices: [{ delta: { content: finalOutputs.content } }],
                 })}\n\n`
               );
             }
